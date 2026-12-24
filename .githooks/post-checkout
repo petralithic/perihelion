@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs after `git worktree add`, `git switch` and `git checkout`.
+#
+# For your own setup (editor files, local settings), put an executable `local-post-checkout` in
+# this clone's .git folder. It gets the same arguments, runs in every worktree and is never
+# committed. Without one this does nothing.
+hook="$(git rev-parse --git-common-dir)/local-post-checkout"
+[ ! -x "$hook" ] || "$hook" "$@"
+exit 0

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="777" height="130" viewBox="-8 -25 1016 170" role="img" aria-label="Perihelion">
+<style>.line{stroke:#4a1f16}.fill{fill:#4a1f16}@media (prefers-color-scheme: dark){.line{stroke:#f3ead7}.fill{fill:#f3ead7}}</style>
+<path class="line" transform="translate(0.0 0)" d="M8.5 120 V8.5 H46 A34 34 0 0 1 46 76.5 H8.5" fill="none" stroke-width="17"/>
+<path class="line" transform="translate(107.0 0)" d="M74 8.5 H8.5 V111.5 H74 M8.5 60 H62" fill="none" stroke-width="17"/>
+<path class="line" transform="translate(208.0 0)" d="M8.5 120 V8.5 H46 A33 33 0 0 1 46 74.5 H8.5" fill="none" stroke-width="17"/>
+<path class="fill" transform="translate(208.0 0)" d="M42 74 H62 L90 120 H69.500 Z"/>
+<path class="line" transform="translate(323.0 0)" d="M8.5 0 V120" fill="none" stroke-width="17"/>
+<path class="line" transform="translate(367.0 0)" d="M8.5 0 V120 M92.5 0 V120 M8.5 60 H92.5" fill="none" stroke-width="17"/>
+<path class="line" transform="translate(495.0 0)" d="M74 8.5 H8.5 V111.5 H74 M8.5 60 H62" fill="none" stroke-width="17"/>
+<path class="line" transform="translate(596.0 0)" d="M8.5 0 V111.5 H74" fill="none" stroke-width="17"/>
+<path class="line" transform="translate(697.0 0)" d="M8.5 0 V120" fill="none" stroke-width="17"/>
+<path class="fill" transform="translate(902.0 0)" d="M0 120 V0 H15 L81 90 V0 H98 V120 H83 L17 30 V120 Z"/>
+<g transform="translate(808.0 60) scale(0.186) rotate(-38)"><ellipse class="line" rx="300" ry="300" fill="none" stroke-width="91" stroke-dasharray="1549.0 336" stroke-dashoffset="-1110.5"/><circle cx="-78" r="104" fill="#e08a1e"/><path class="fill" transform="translate(-300 0) rotate(180) scale(.74)" d="M0 -168 C17 -118 30 -62 35 -8 L132 84 L132 122 L50 98 L30 134 L-30 134 L-50 98 L-132 122 L-132 84 L-35 -8 C-30 -62 -17 -118 0 -168 Z"/></g>
+</svg>

@@ -1,0 +1,12 @@
+[package]
+name = "perihelion-fast-libc"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "memcpy, memset, memcmp and sqrt for the MinGW Windows build, whose own are slow"
+
+[features]
+# AVX2 and BMI1 for the block functions, for a build that checks for them at start. Without it they
+# use SSE2, and `fma` is here too (such a build has no FMA instruction to use).
+avx2 = []

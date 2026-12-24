@@ -1,0 +1,29 @@
+[package]
+name = "perihelion-hdr-probe"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "hdr-probe: which HDR swapchains a Vulkan driver offers on a window-less Metal layer, and what MoltenVK makes of them"
+
+[[bin]]
+name = "hdr-probe"
+path = "src/main.rs"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+perihelion-runtime = { path = "../runtime" }
+ash = "0.38"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSScreen", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+too_many_lines = { level = "allow", priority = 0 }             # straight-line Vulkan setup
+missing_panics_doc = { level = "allow", priority = 0 }         # a probe: a failed Vulkan call ends the run
+
+[lints.cargo]
+unused_dependencies = "warn"

@@ -1,0 +1,66 @@
+@25000385 biz $r5, $r7
+    if (ctx->gpr[5]._u32[0] == 0) { ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25040385 biz $r5, $r7
+    if (ctx->gpr[5]._u32[0] == 0) { ctx->int_enable = 1; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25080385 biz $r5, $r7
+    if (ctx->gpr[5]._u32[0] == 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25080387 biz $r7, $r7
+    if (ctx->gpr[7]._u32[0] == 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25200385 binz $r5, $r7
+    if (ctx->gpr[5]._u32[0] != 0) { ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25240385 binz $r5, $r7
+    if (ctx->gpr[5]._u32[0] != 0) { ctx->int_enable = 1; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25280385 binz $r5, $r7
+    if (ctx->gpr[5]._u32[0] != 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25280387 binz $r7, $r7
+    if (ctx->gpr[7]._u32[0] != 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25400385 bihz $r5, $r7
+    if (ctx->gpr[5]._u16[0] == 0) { ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25440385 bihz $r5, $r7
+    if (ctx->gpr[5]._u16[0] == 0) { ctx->int_enable = 1; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25480385 bihz $r5, $r7
+    if (ctx->gpr[5]._u16[0] == 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25480387 bihz $r7, $r7
+    if (ctx->gpr[7]._u16[0] == 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25600385 bihnz $r5, $r7
+    if (ctx->gpr[5]._u16[0] != 0) { ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25640385 bihnz $r5, $r7
+    if (ctx->gpr[5]._u16[0] != 0) { ctx->int_enable = 1; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25680385 bihnz $r5, $r7
+    if (ctx->gpr[5]._u16[0] != 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@25680387 bihnz $r7, $r7
+    if (ctx->gpr[7]._u16[0] != 0) { ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return; }
+@35000385 bi $r7
+    ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35040100 bi $r2
+    ctx->int_enable = 1; ctx->pc = ctx->gpr[2]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35040385 bi $r7
+    ctx->int_enable = 1; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35080000 bi $r0
+    ctx->int_enable = 0; SPU_RET(ctx);
+@35080380 bi $r7
+    ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35080385 bi $r7
+    ctx->int_enable = 0; ctx->pc = ctx->gpr[7]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35082500 bi $r74
+    ctx->int_enable = 0; ctx->pc = ctx->gpr[74]._u32[0]; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35200385 bisl $r5, $r7
+    { uint32_t _tg = ctx->gpr[7]._u32[0]; ctx->gpr[5] = spu_link(0x4004); int32_t _si = (int32_t)ctx->image_id; ctx->pc = _tg; ctx->host_depth++; spu_call_indirect(ctx); spu_drain_call(ctx, 0x4004); ctx->host_depth--; spu_img_restore(ctx, _si); }
+@35240385 bisl $r5, $r7
+    { uint32_t _tg = ctx->gpr[7]._u32[0]; ctx->gpr[5] = spu_link(0x4004); int32_t _si = (int32_t)ctx->image_id; ctx->int_enable = 1; ctx->pc = _tg; ctx->host_depth++; spu_call_indirect(ctx); spu_drain_call(ctx, 0x4004); ctx->host_depth--; spu_img_restore(ctx, _si); }
+@35280385 bisl $r5, $r7
+    { uint32_t _tg = ctx->gpr[7]._u32[0]; ctx->gpr[5] = spu_link(0x4004); int32_t _si = (int32_t)ctx->image_id; ctx->int_enable = 0; ctx->pc = _tg; ctx->host_depth++; spu_call_indirect(ctx); spu_drain_call(ctx, 0x4004); ctx->host_depth--; spu_img_restore(ctx, _si); }
+@35400385 iret $r5, $r7, $r0
+    ctx->pc = ctx->srr0; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35440385 iret $r5, $r7, $r16
+    ctx->int_enable = 1; ctx->pc = ctx->srr0; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@35480385 iret $r5, $r7, $r32
+    ctx->int_enable = 0; ctx->pc = ctx->srr0; SPU_TRAMP_OF(ctx) = spu_indirect_branch; return;
+@D0614187 fnms $r3, $r3, $r5, $r7
+    ctx->gpr[3] = spu_fnms(ctx->gpr[3], ctx->gpr[5], ctx->gpr[7]);
+@D0A14187 fnms $r5, $r3, $r5, $r7
+    ctx->gpr[5] = spu_fnms(ctx->gpr[3], ctx->gpr[5], ctx->gpr[7]);
+@D0E14187 fnms $r7, $r3, $r5, $r7
+    ctx->gpr[7] = spu_fnms(ctx->gpr[3], ctx->gpr[5], ctx->gpr[7]);
+@D1814187 fnms $r12, $r3, $r5, $r7
+    ctx->gpr[12] = spu_fnms(ctx->gpr[3], ctx->gpr[5], ctx->gpr[7]);

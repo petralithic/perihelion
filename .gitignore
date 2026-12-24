@@ -1,0 +1,14 @@
+/target
+*.elf
+*.ELF
+*.BIN
+*.self
+*.sprx
+*.prx
+*.pkg
+*.iso
+*.dkey
+/user-data/
+/out/
+.DS_Store
+/.worktrees/

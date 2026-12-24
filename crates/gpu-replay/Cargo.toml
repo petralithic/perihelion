@@ -1,0 +1,22 @@
+[package]
+name = "perihelion-gpu-replay"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "rsx-gpu-replay: a GPU capture fed through the RSX walker, draw engine and Vulkan backend with no game"
+
+[lib]
+# ps3recomp/CMakeLists.txt (PS3RECOMP_GPU_REPLAY) links the static library, which brings
+# main() and vm_base, into the rsx-gpu-replay executable in place of crates/ffi.
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+perihelion-runtime = { path = "../runtime" }
+# --texpack: PNG and zstd-compressed DDS images (texpack.rs).
+png = "0.18.1"
+zstd = "0.13"
+# --mesh-dump and --mesh-dir, and the vertex program classes --rigid counts by.
+perihelion-mesh = { path = "../mesh" }

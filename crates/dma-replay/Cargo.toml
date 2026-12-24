@@ -1,0 +1,33 @@
+[package]
+name = "perihelion-dma-replay"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "Replays recorded MFC command streams (PERIHELION_DMA_REC) through ps3recomp's SPU DMA and lock-line path, checked byte for byte and timed"
+publish = false
+
+[dependencies]
+perihelion-runtime = { path = "../runtime" }
+libc = "0.2.191"
+
+[build-dependencies]
+cc = "1.2"
+
+[[bench]]
+name = "dma"
+harness = false
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cast_possible_truncation = { level = "allow", priority = 0 }
+cast_lossless = { level = "allow", priority = 0 }
+cast_precision_loss = { level = "allow", priority = 0 }
+missing_panics_doc = { level = "allow", priority = 0 }
+missing_safety_doc = { level = "allow", priority = 0 }
+# The C runtime's stand-ins are called through FFI only.
+missing_const_for_fn = { level = "allow", priority = 0 }
+
+[lints.cargo]
+unused_dependencies = "warn"

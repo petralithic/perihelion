@@ -1,0 +1,14 @@
+[package]
+name = "perihelion-dev"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "Development tools for Perihelion and the projects built on it"
+
+[[bin]]
+name = "shader-keys"
+path = "src/bin/shader-keys.rs"
+
+[dependencies]
+perihelion-runtime = { path = "../runtime" }

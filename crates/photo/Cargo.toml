@@ -1,0 +1,19 @@
+[package]
+name = "perihelion-photo"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "Photo mode for any game on the runtime: the panel's values, looks, lens and frame packed for one post pass, a free camera and picture names"
+
+[dependencies]
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cast_precision_loss = { level = "allow", priority = 0 }        # pixel sizes and row steps into f32
+cast_possible_truncation = { level = "allow", priority = 0 }   # civil dates and rounded pixel rects
+cast_sign_loss = { level = "allow", priority = 0 }             # rounded non-negative pixel rects
+
+[lints.cargo]
+unused_dependencies = "warn"

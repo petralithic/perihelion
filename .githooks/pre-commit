@@ -1,0 +1,10 @@
+#!/bin/sh
+# Refuses a commit made on main or master: every change reaches main through a pull request
+# (AGENTS.md). A merge's commit and a repository's first one pass. Don't bypass it with --no-verify.
+case "$(git symbolic-ref -q --short HEAD)" in
+  main | master)
+    if git rev-parse -q --verify HEAD >/dev/null && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+      echo "pre-commit: refusing to commit on main. git switch -c NAME keeps your changes; commit there and open a pull request." >&2
+      exit 1
+    fi ;;
+esac

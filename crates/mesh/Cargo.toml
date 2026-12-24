@@ -1,0 +1,48 @@
+[package]
+name = "perihelion-mesh"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "Mesh dumps and mesh packs: draws keyed by content hash, glTF out and in, re-encoded to the draw's vertex layout, and Loop subdivision"
+publish = false
+
+[dependencies]
+# The mesh key: a fixed, documented hash that is the same on every host and run.
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+# Vertex floats as bytes, for the key and the backend.
+bytemuck = "1.25.2"
+# glTF's JSON chunk.
+serde_json = "1.0.157"
+# Cluster LOD hierarchies for dense packs (offline tools only: C++, kept out of the runtime).
+meshopt = { version = "0.7.0", optional = true }
+
+[features]
+# The offline dense-pack builder (`dense::build`).
+build = ["dep:meshopt"]
+
+[[example]]
+name = "foliage_candidates"
+test = true
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# vertex counts and offsets are checked u32 ranges.
+cast_possible_truncation = "allow"
+# normalised integer attributes to float.
+cast_precision_loss = "allow"
+# checked index arithmetic.
+cast_sign_loss = "allow"
+# checked index arithmetic.
+cast_possible_wrap = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+suboptimal_flops = "allow"
+too_many_lines = "allow"
+needless_range_loop = "allow"
+trivially_copy_pass_by_ref = "allow"
+too_long_first_doc_paragraph = "allow"
+
+[lints.cargo]
+unused_dependencies = "warn"

@@ -1,0 +1,33 @@
+[package]
+name = "perihelion-present-probe"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "present-probe: how long a Vulkan present blocks and how late frames reach the display, per present mode"
+
+[[bin]]
+name = "present-probe"
+path = "src/main.rs"
+
+[dependencies]
+ash = "0.38"
+ash-window = "0.13"
+raw-window-handle = "0.6"
+winit = "0.30"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cast_possible_truncation = { level = "allow", priority = 0 }   # ns and ms statistics
+cast_precision_loss = { level = "allow", priority = 0 }        # ns and ms statistics
+cast_sign_loss = { level = "allow", priority = 0 }             # ns and ms statistics
+cast_possible_wrap = { level = "allow", priority = 0 }         # image extents into Vulkan offsets
+too_many_lines = { level = "allow", priority = 0 }             # straight-line Vulkan setup and the frame loop
+missing_panics_doc = { level = "allow", priority = 0 }         # a measurement tool: a failed Vulkan call ends the run
+
+[lints.cargo]
+unused_dependencies = "warn"

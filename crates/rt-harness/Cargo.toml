@@ -1,0 +1,39 @@
+[package]
+name = "perihelion-rt-harness"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "rt-trace: the ray tracing core's standalone GPU check (BVH from glTF meshes, software traversal in a Vulkan compute shader, PNG out, rays per second)"
+
+[[bin]]
+name = "rt-trace"
+path = "src/main.rs"
+
+[[bin]]
+name = "rt-spirv"
+path = "src/bin/rt-spirv.rs"
+
+[dependencies]
+perihelion-rt = { path = "../rt-core" }
+perihelion-rt-vk = { path = "../rt-vk", features = ["compile"] }
+ash = "0.38"
+png = "0.18"
+serde_json = "1.0.157"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow" # reason: GPU sizes and counts fit in u32 by construction
+cast_precision_loss = "allow"      # reason: statistics and geometry in f32/f64
+cast_sign_loss = "allow"           # reason: values are non-negative by construction
+too_many_lines = "allow"           # reason: straight-line Vulkan setup reads top to bottom
+too_long_first_doc_paragraph = "allow" # reason: module and item docs open with a full sentence of context
+missing_panics_doc = "allow"       # reason: a check tool: a failed Vulkan call ends the run
+many_single_char_names = "allow"   # reason: geometry math
+suboptimal_flops = "allow"         # reason: camera and matrix setup reads clearer without mul_add in a check tool
+similar_names = "allow"            # reason: one descriptor set per pass, named after it
+struct_excessive_bools = "allow"   # reason: command-line switches
+
+[lints.cargo]
+unused_dependencies = "warn"

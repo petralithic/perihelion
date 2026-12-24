@@ -1,0 +1,344 @@
+//! cellGame: which title is running, and the check of its data on the hard disk.
+//!
+//! A title asks about a folder of its own under `/dev_hdd0/game`, and the firmware answers
+//! through the title's callback, which is handed three structures to read and fill in.
+
+#![allow(non_snake_case, reason = "the firmware's names")]
+
+use super::psf::Psf;
+use crate::hle::{CELL_OK, err, guest};
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+const GAME_ERROR_PARAM: i32 = err(0x8002_CB07);
+const HDDGAME_ERROR_CBRESULT: i32 = err(0x8002_BA01);
+const HDDGAME_ERROR_PARAM: i32 = err(0x8002_BA04);
+
+/// What the title's PARAM.SFO says about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Title {
+    id: Vec<u8>,
+    name: Vec<u8>,
+    app_version: Vec<u8>,
+    /// Installed on the hard disk (category HG), so `/dev_hdd0/game/<id>` is the game itself.
+    on_hdd: bool,
+}
+
+impl Title {
+    /// What is known without a PARAM.SFO.
+    const NONE: Self = Self {
+        id: Vec::new(),
+        name: Vec::new(),
+        app_version: Vec::new(),
+        on_hdd: false,
+    };
+
+    fn read(psf: &Psf) -> Self {
+        let text = |key| psf.text(key).unwrap_or_default().to_vec();
+        Self {
+            id: text("TITLE_ID"),
+            name: text("TITLE"),
+            app_version: text("APP_VER"),
+            on_hdd: psf.text("CATEGORY") == Some(b"HG"),
+        }
+    }
+}
+
+static TITLE: Mutex<Title> = Mutex::new(Title::NONE);
+
+fn title() -> Title {
+    TITLE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The running title's id (`BCUS98124`); empty when its PARAM.SFO couldn't be read.
+#[must_use]
+pub fn title_id() -> Vec<u8> {
+    title().id
+}
+
+/// Reads the title's PARAM.SFO. Call it before guest code runs.
+pub fn read_param_sfo(path: &Path) {
+    let file = std::fs::read(path).unwrap_or_default();
+    let Some(psf) = Psf::parse(&file) else {
+        println!("[cellGame] no PARAM.SFO at {}", path.display());
+        return;
+    };
+    let t = Title::read(&psf);
+    println!(
+        "[cellGame] {} \"{}\" ({})",
+        String::from_utf8_lossy(&t.id),
+        String::from_utf8_lossy(&t.name),
+        path.display()
+    );
+    *TITLE.lock().unwrap_or_else(PoisonError::into_inner) = t;
+}
+
+// ---- Free space ----
+
+/// Free space on the disk that has, or would have, `folder`; none when the host won't say.
+fn free_bytes(folder: &Path) -> Option<u64> {
+    // Nothing need exist yet: the nearest folder that does is on the same disk.
+    let there = folder.ancestors().find(|p| p.exists())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = there.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0;
+        // SAFETY: a NUL-terminated path and one place to write; the others may be null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &raw mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(there.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a NUL-terminated path; the call fills `s` or fails.
+        let s = unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(path.as_ptr(), &raw mut s) != 0 {
+                return None;
+            }
+            s
+        };
+        #[allow(
+            clippy::unnecessary_cast,
+            clippy::cast_lossless,
+            reason = "the fields' sizes differ between hosts"
+        )]
+        Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    }
+    #[cfg(not(any(windows, all(unix, not(target_family = "wasm")))))]
+    {
+        let _ = there;
+        None
+    }
+}
+
+/// `hddFreeSizeKB` for that many bytes. Titles multiply it by 1,024 in 32 bits, so a disk with
+/// 4 GiB free or more would read as whatever is left over: inFAMOUS 2 found "not enough space"
+/// on one with 41.7 GB. From there up it is 40 GiB less 256 KiB, still nearly 4 GiB once
+/// wrapped. A nearly full disk still reads as one.
+const fn free_kb(bytes: Option<u64>) -> u32 {
+    const REPORTED: u32 = 40 * 1024 * 1024 - 256;
+    // A host that can't say isn't one with a full disk.
+    match bytes {
+        Some(b) if b >> 32 == 0 => (b >> 10) as u32,
+        _ => REPORTED,
+    }
+}
+
+// ---- The data check ----
+
+/// Guest memory for the callback's structures: past the end of any game's image and below
+/// what the kernel hands out. One check runs at a time.
+const RESULT: u32 = 0x0252_0000;
+static CHECK: Mutex<()> = Mutex::new(());
+
+/// `CellGameDataStatGet` (`CellHddGameStatGet` is the same): the offsets of its fields.
+mod get {
+    pub const AT: u32 = super::RESULT + 0x20;
+    pub const FREE_KB: u32 = AT;
+    pub const IS_NEW: u32 = AT + 0x004;
+    /// Paths of 1,055 bytes.
+    pub const CONTENT_PATH: u32 = AT + 0x008;
+    pub const DATA_PATH: u32 = AT + 0x427;
+    /// `CellGameDataSystemFileParam`: the title in 128 bytes, then in 20 languages.
+    pub const PARAM: u32 = AT + 0x860;
+    pub const TITLE: u32 = PARAM;
+    pub const TITLE_ID: u32 = PARAM + 0xA80;
+    pub const DATA_VERSION: u32 = PARAM + 0xA8C;
+    pub const SIZE_KB: u32 = PARAM + 0xBA4;
+    pub const SIZE: u32 = 0x860 + 0xBA4 + 4 + 4 + 68;
+}
+/// `CellGameDataStatSet`: a pointer to the parameters to write, null for none.
+const SET: u32 = get::AT + get::SIZE;
+const END: u32 = SET + 0x20;
+
+/// `sizeKB`: not worked out.
+const SIZE_NOT_CALCULATED: u32 = u32::MAX;
+
+/// Writes `text`, cut to fit `room` bytes with its NUL.
+fn write_text(at: u32, text: &[u8], room: usize) {
+    guest::write(at, &text[..text.len().min(room - 1)]);
+}
+
+/// Runs the title's callback on data folder `directory`, which is always said to be there
+/// already, and answers its `result`. The parameters a callback asks to have written are not
+/// kept: they are the ones the game came with.
+fn check(directory: u32, callback: u32) -> i32 {
+    let _one = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
+    let directory = guest::cstr(directory, 32);
+    let t = title();
+    let path = [b"/dev_hdd0/game/", &directory[..]].concat();
+    let free = free_bytes(&host::data_root());
+
+    guest::zero(RESULT, END - RESULT);
+    guest::w32(get::FREE_KB, free_kb(free));
+    guest::w32(get::IS_NEW, 0);
+    write_text(get::CONTENT_PATH, &path, 1055);
+    write_text(get::DATA_PATH, &[&path[..], b"/USRDIR"].concat(), 1055);
+    write_text(get::TITLE, &t.name, 128);
+    write_text(get::TITLE_ID, &directory, 10);
+    write_text(get::DATA_VERSION, &t.app_version, 6);
+    guest::w32(get::SIZE_KB, SIZE_NOT_CALCULATED);
+    guest::call(callback, &[RESULT, get::AT, SET].map(u64::from));
+    let result = guest::r32(RESULT).cast_signed();
+    println!(
+        "[cellGame] {}: the title's data callback answered {result}",
+        String::from_utf8_lossy(&path)
+    );
+    result
+}
+
+pub fn cellGameDataCheckCreate2(version: u32, directory: u32, _dialog: u32, callback: u32) -> i32 {
+    if version != 0 || directory == 0 || callback == 0 || check(directory, callback) < 0 {
+        return GAME_ERROR_PARAM;
+    }
+    CELL_OK
+}
+
+/// Early titles pass a version of their own, which this call never looked at.
+pub fn cellHddGameCheck(_version: u32, directory: u32, _dialog: u32, callback: u32) -> i32 {
+    if directory == 0 || callback == 0 {
+        return HDDGAME_ERROR_PARAM;
+    }
+    if check(directory, callback) < 0 {
+        return HDDGAME_ERROR_CBRESULT;
+    }
+    CELL_OK
+}
+
+#[cfg(not(test))]
+mod host {
+    use std::path::PathBuf;
+
+    /// Where `/dev_hdd0/game` is on the host, as cellFs has it.
+    pub fn data_root() -> PathBuf {
+        crate::ppu::fs::host_path("/dev_hdd0/game").into()
+    }
+}
+
+#[cfg(test)]
+mod host {
+    use std::path::PathBuf;
+
+    pub fn data_root() -> PathBuf {
+        std::env::temp_dir().join("not/there/yet")
+    }
+}
+
+pub mod ffi {
+    //! For the game's `main` and `sys_fs.c`. Nothing here panics.
+    use std::ffi::{CStr, CString, c_char};
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    /// `void cellGame_init_from_paramsfo(const char* sfo_path)`: [`super::read_param_sfo`].
+    ///
+    /// # Safety
+    /// `path` is null or a NUL-terminated string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn cellGame_init_from_paramsfo(path: *const c_char) {
+        if !path.is_null() {
+            // SAFETY: the caller's contract.
+            let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+            super::read_param_sfo(Path::new(&*path));
+        }
+    }
+
+    /// `const char* cellGame_get_hdd_title_id(void)`: the title's id when it runs from the hard
+    /// disk, else null. `sys_fs.c` asks once guest code runs, when it no longer changes.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn cellGame_get_hdd_title_id() -> *const c_char {
+        static ID: OnceLock<Option<CString>> = OnceLock::new();
+        ID.get_or_init(|| {
+            let t = super::title();
+            (t.on_hdd && !t.id.is_empty()).then(|| CString::new(t.id).ok())?
+        })
+        .as_ref()
+        .map_or(std::ptr::null(), |id| id.as_ptr())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_space_never_wraps_in_32_bits() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(free_kb(Some(0)), 0);
+        assert_eq!(free_kb(None), 40 * 1024 * 1024 - 256);
+        assert_eq!(free_kb(Some(4 * GIB - 4096)), 4 * 1024 * 1024 - 4);
+        for much in [4 * GIB, 12 * GIB, u64::MAX] {
+            assert_eq!(free_kb(Some(much)), 40 * 1024 * 1024 - 256);
+            assert_eq!(free_kb(Some(much)).wrapping_mul(1024), 0xFFFC_0000);
+        }
+    }
+
+    /// The C measured `./gamedata`, wherever the program was started, until another call had
+    /// worked out where the data is.
+    #[test]
+    fn free_space_is_that_of_the_disk_the_data_goes_to() {
+        let there = std::env::temp_dir();
+        let a = free_bytes(&there.join("not/there/yet")).unwrap();
+        let b = free_bytes(&there).unwrap();
+        assert!(a > 0 && a.abs_diff(b) < 1 << 30, "{a} {b}");
+        assert!(host::data_root().is_absolute());
+    }
+
+    #[test]
+    fn the_callback_gets_the_title_and_its_folder() {
+        guest_memory(|| {
+            *TITLE.lock().unwrap() = Title {
+                id: b"BCUS98124".to_vec(),
+                name: vec![b'n'; 200],
+                app_version: b"01.20".to_vec(),
+                on_hdd: false,
+            };
+            guest::write(0x100, b"BCUS98124\0");
+            assert_eq!(cellGameDataCheckCreate2(0, 0x100, 0, 0x200), CELL_OK);
+            let call = guest::CALLS.with_borrow(|c| c[0]);
+            assert_eq!(call.0, 0x200);
+            assert_eq!(call.1[..3], [RESULT, get::AT, SET].map(u64::from));
+            let text = |at| String::from_utf8(guest::cstr(at, 1055)).unwrap();
+            assert_eq!(text(get::CONTENT_PATH), "/dev_hdd0/game/BCUS98124");
+            assert_eq!(text(get::DATA_PATH), "/dev_hdd0/game/BCUS98124/USRDIR");
+            assert_eq!(text(get::TITLE), "n".repeat(127));
+            assert_eq!(text(get::TITLE_ID), "BCUS98124");
+            assert_eq!(text(get::DATA_VERSION), "01.20");
+            assert_eq!(guest::r32(get::SIZE_KB), SIZE_NOT_CALCULATED);
+            assert_eq!(guest::r32(SET), 0);
+            // Where A Crack in Time's own callback ends the title: the last byte of its room.
+            assert_eq!(get::TITLE + 127, get::AT + 0x8DF);
+        });
+    }
+
+    #[test]
+    fn bad_arguments_never_reach_the_title() {
+        guest_memory(|| {
+            for (v, d, c) in [(1, 0x100, 0x200), (0, 0, 0x200), (0, 0x100, 0)] {
+                assert_eq!(cellGameDataCheckCreate2(v, d, 0, c), GAME_ERROR_PARAM);
+            }
+            assert_eq!(cellHddGameCheck(9, 0, 0, 0x200), HDDGAME_ERROR_PARAM);
+            assert!(guest::CALLS.with_borrow(Vec::is_empty));
+            assert_eq!(cellHddGameCheck(9, 0x100, 0, 0x200), CELL_OK);
+        });
+    }
+
+    /// The test's guest memory ends below the structures; this gives them room.
+    fn guest_memory(f: impl FnOnce()) {
+        guest::reset();
+        guest::grow(END as usize);
+        f();
+        guest::reset();
+    }
+}

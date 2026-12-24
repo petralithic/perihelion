@@ -1,0 +1,62 @@
+[package]
+name = "perihelion-runtime"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+
+[features]
+# A ps3recomp build without the Vulkan backend: the up-front shader compile's renderer
+# calls (rsx_vk_prewarm_fg_*) answer that nothing is listed.
+no-vulkan = []
+# Windows: the block functions of perihelion-fast-libc use AVX2. For a build that refuses to start
+# on a CPU without it.
+avx2 = ["perihelion-fast-libc/avx2"]
+
+[dependencies]
+# PSARC manifests and dialogue tables for the DualSense routing (ppu/fs/dualsense.rs).
+flate2 = "1.1.11"
+# Photo mode's panel, looks, camera and post pass (photo/).
+perihelion-photo = { path = "../photo" }
+# cellFs handler NIDs: SHA-1 of the name and the firmware suffix (ppu/fs/mod.rs).
+sha1_smol = "1.0.1"
+# cellSslGetRandomNumber (libs/network/ssl.rs).
+getrandom = "0.4.4"
+# Trophy icons from the disc's TROPHY.TRP (libs/network/trophy.rs).
+png = "0.18.1"
+# cellFont glyph metrics and coverage (libs/font/face.rs).
+owned_ttf_parser = "0.25.1"
+ab_glyph_rasterizer = "0.1.10"
+# The host UI's letters: Barlow in its menu (host_ui/text.rs), and a font file (host_font.rs).
+ab_glyph = "0.2.32"
+# The GI material word (rsx/rt/material.rs) on every platform; Metal adds its feature below.
+perihelion-rt = { path = "../rt-core" }
+# Ray-traced GI (rsx/rt/gi.rs, Mac) and the native ray-query tracer (rsx/rt/rq.rs, everywhere).
+ash = "0.38"
+# Ray-traced GI: rt-vk passes in the Vulkan backend (rsx/rt/gi.rs), with Metal or ray query.
+perihelion-rt-vk = { path = "../rt-vk" }
+gif = "0.14.2"
+zune-core = "0.5.5"
+zune-jpeg = "0.5.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Force Touch trackpad pressure and haptics (trackpad.rs).
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSEvent", "NSHapticFeedback"] }
+# Ray-traced shadows on the Metal backend (rsx/rt/metal.rs).
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSError"] }
+objc2-metal = "0.3.2"
+perihelion-rt = { path = "../rt-core", features = ["metal"] }
+
+[target.'cfg(unix)'.dependencies]
+# The guest arena, the fastmem view and the fault context (ppu/arena.rs, ppu/fastmem.rs).
+libc = "0.2.191"
+
+
+[target.'cfg(windows)'.dependencies]
+# memcpy, memset, memcmp and sqrt of the whole program (lib.rs).
+perihelion-fast-libc = { path = "../fast-libc" }
+# The host UI's font through GDI (host_font.rs); PS3_FSLOG's null-buffer trace (ppu/fs); the
+# PS3_FTRACE clock (ftrace.rs).
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_Security", "Win32_Storage_FileSystem"] }

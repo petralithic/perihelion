@@ -1,0 +1,6 @@
+#!/bin/sh
+# A merge or pull adds and removes files like a branch switch does, so it runs the same local
+# setup, if this clone has any (see post-checkout).
+hook="$(git rev-parse --git-common-dir)/local-post-checkout"
+[ ! -x "$hook" ] || "$hook" ORIG_HEAD HEAD 1
+exit 0
