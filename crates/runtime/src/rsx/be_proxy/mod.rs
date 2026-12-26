@@ -24,6 +24,7 @@
 //! Presents are throttled to two queued frames, and paced on the worker ([`pace`]).
 
 mod backend;
+mod blocks;
 mod fallback;
 mod handles;
 mod pace;
@@ -1150,9 +1151,12 @@ fn table(real: &Backend) -> Backend {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rsx_be_proxy_wrap(real: *const Backend) -> *const Backend {
     static ON: OnceLock<bool> = OnceLock::new();
-    if real.is_null()
-        || !*ON.get_or_init(|| !env("RSX_BACKEND_THREAD").is_some_and(|e| e.starts_with('0')))
-    {
+    if real.is_null() {
+        return real;
+    }
+    // SAFETY: the caller's live table, called here before anything else has it.
+    let real = unsafe { blocks::wrap(real) };
+    if !*ON.get_or_init(|| !env("RSX_BACKEND_THREAD").is_some_and(|e| e.starts_with('0'))) {
         return real;
     }
     // SAFETY: the caller's table.
