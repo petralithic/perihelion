@@ -166,7 +166,7 @@ fn set_access(addr: u32, size: u32, access: Access) -> bool {
     // range widened to whole pages, and the reservation is 4 GB aligned), so this changes the
     // protection of guest pages only.
     let rc = unsafe { libc::mprotect(host.cast(), len, prot) };
-    bracket.done(rc == 0);
+    bracket.done();
     rc == 0
 }
 
@@ -198,33 +198,33 @@ impl WatchBracket {
         #[cfg(not(target_os = "android"))]
         crate::rsx::writewatch::rsx_ww_host_write_begin(b.guest.0.cast(), b.guest.1);
         // Android: the C watch the Android runtime carries (`rsx_writewatch.c`), over whole
-        // host pages.
+        // host pages, held open the same way. That opens a watched page in both of its mappings:
+        // the change this brackets reaches the arena only, and a page left read-only in the PPU's
+        // fastmem view, with the watch no longer knowing it, crashed the game at its next write
+        // (memory freed and allocated again while a texture there was cached).
         #[cfg(target_os = "android")]
         // SAFETY: the Android watch accepts any range and only records it.
         unsafe {
-            rsx_ww_prot_begin(b.host.0.cast(), b.host.1);
+            rsx_ww_host_write_begin(b.host.0.cast(), b.host.1);
         }
         b
     }
 
-    fn done(self, success: bool) {
+    fn done(self) {
         #[cfg(not(target_os = "android"))]
-        {
-            let _ = success;
-            crate::rsx::writewatch::rsx_ww_host_write_end(self.guest.0.cast(), self.guest.1);
-        }
+        crate::rsx::writewatch::rsx_ww_host_write_end(self.guest.0.cast(), self.guest.1);
         #[cfg(target_os = "android")]
         // SAFETY: as in `new`.
         unsafe {
-            rsx_ww_prot_end(self.host.0.cast(), self.host.1, c_int::from(success));
+            rsx_ww_host_write_end(self.host.0.cast(), self.host.1);
         }
     }
 }
 
 #[cfg(target_os = "android")]
 unsafe extern "C" {
-    fn rsx_ww_prot_begin(host: *const std::ffi::c_void, len: usize);
-    fn rsx_ww_prot_end(host: *const std::ffi::c_void, len: usize, success: c_int);
+    fn rsx_ww_host_write_begin(host: *const std::ffi::c_void, len: usize);
+    fn rsx_ww_host_write_end(host: *const std::ffi::c_void, len: usize);
 }
 
 #[cfg(windows)]
