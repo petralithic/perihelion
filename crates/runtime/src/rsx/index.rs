@@ -1,13 +1,11 @@
 //! Index buffers as the RSX reads them: big-endian 16- or 32-bit elements, a base index added
 //! and the sum cut to the RSX's 20-bit vertex index.
 //!
-//! The draw engine's vertex blocks (`eng_vb_scan` in ps3recomp's `libs/video/rsx_draw_engine.c`)
-//! read every index of every block draw this way, a few hundred thousand a frame in A Crack in
-//! Time, on the RSX walker thread. The C loop had SSE4.1 and AVX2 forms and went one index at a
-//! time everywhere else (Apple and Android arm64), about 4% of the walker there.
+//! The draw engine's vertex blocks (`draw/geometry/elements.rs`) read every index of a block draw
+//! this way, a few hundred thousand a frame, on the RSX walker thread.
 
 /// The RSX's vertex index: 20 bits (the hardware masks what the base addition carries out).
-const INDEX_MASK: u32 = 0x000F_FFFF;
+pub const INDEX_MASK: u32 = 0x000F_FFFF;
 /// Indices converted per step: a whole step is checked for the restart index first, then
 /// converted with no branch, which the compiler turns into vector code (NEON, SSE).
 const STEP: usize = 16;
@@ -123,8 +121,9 @@ pub fn bounds16(src: &[u8], restart: Option<u32>) -> Option<(u16, u16)> {
     (!(check && found)).then_some((lo, hi))
 }
 
-/// Entries in a [`BoundsMemo`] (a power of two).
-const MEMO_SETS: usize = 256;
+/// Entries in a [`BoundsMemo`] (a power of two): a busy frame has 3,000 draws, and 256 entries
+/// pushed each other out (160 more instructions a draw, of 30,200).
+const MEMO_SETS: usize = 2048;
 
 /// A kept answer: the buffer (address, length, restart value), the write epoch it was read at
 /// and its bounds.
@@ -135,7 +134,7 @@ type BoundsEntry = ((usize, usize, Option<u32>), u32, (u16, u16));
 /// most draws read the span from here instead of every index again. Direct-mapped; an answer
 /// of `None` is not kept.
 pub struct BoundsMemo {
-    e: [Option<BoundsEntry>; MEMO_SETS],
+    e: Box<[Option<BoundsEntry>]>,
 }
 
 impl Default for BoundsMemo {
@@ -147,9 +146,9 @@ impl Default for BoundsMemo {
 impl BoundsMemo {
     /// An empty memo.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            e: [None; MEMO_SETS],
+            e: vec![None; MEMO_SETS].into(),
         }
     }
 

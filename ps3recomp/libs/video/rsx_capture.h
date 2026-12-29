@@ -5,13 +5,12 @@
  * from a game (RSX_CAPTURE=<dir>): every input of every FIFO drain the walker
  * runs -- the guest memory the RSX can read, as changes, and the walker's own
  * state -- and every present. crates/gpu-replay feeds such a capture through
- * the same walker, draw engine and Vulkan backend with no game. The logic is
- * Rust; C only hands it the pointers below. Ports to do: none of this is
- * logic worth porting on its own -- it goes when cellGcmSys.c and the engine
- * move to Rust.
+ * the same walker, draw engine and Vulkan backend with no game. All of it is
+ * Rust; this is what the Vulkan backend reads of it.
  */
 #ifndef PS3RECOMP_RSX_CAPTURE_H
 #define PS3RECOMP_RSX_CAPTURE_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -29,7 +28,7 @@ typedef struct rsx_cap_var {
 typedef struct rsx_cap_ops {
     uint32_t version;                /* RSX_CAP_OPS_VERSION */
     uint32_t n_vars;
-    const rsx_cap_var* vars;         /* cellGcmSys.c: the walker's state */
+    const rsx_cap_var* vars;         /* the walker's state */
     uint8_t* (*guest_base)(void);    /* vm_base */
     /* The guest ranges the RSX can read now, as (ea, bytes) pairs: local
      * memory, every IO mapping, the label/control window and the context.
@@ -49,7 +48,15 @@ typedef struct rsx_cap_ops {
     void (*backend_sync)(void);               /* every queued backend command done */
 } rsx_cap_ops;
 
-/* cellGcmSys.c */
+/* CapVar and CapOps in rsx/capture.rs, which asserts the same. */
+#ifndef __cplusplus
+_Static_assert(sizeof(rsx_cap_var) == 24 && offsetof(rsx_cap_var, bytes) == 16, "CapVar");
+_Static_assert(sizeof(rsx_cap_ops) == 88 && offsetof(rsx_cap_ops, vars) == 8 &&
+               offsetof(rsx_cap_ops, now_ms) == 40 && offsetof(rsx_cap_ops, engine_reset) == 56 &&
+               offsetof(rsx_cap_ops, backend_sync) == 80, "CapOps");
+#endif
+
+/* Rust (perihelion-runtime rsx/gcm/capture.rs). */
 const rsx_cap_ops* cellGcm_capture_ops(void);
 
 /* Rust (perihelion-runtime rsx::capture). */

@@ -1,13 +1,13 @@
 # SPU → C Lifter — Status & TODO
 
-Brief for `tools/spu_lifter.py` (added to close the "no SPU lifting" gap noted
-in the README's critical gaps). The PPU side had `ppu_lifter.py`; the SPU side
-only had `spu_disasm.py`. This document tracks what the lifter does today and
+Brief for `ps3-tools spu-lifter` (added to close the "no SPU lifting" gap noted
+in the README's critical gaps). The PPU side had `ps3-tools ppu-lifter`; the SPU side
+only had `ps3-tools spu-disasm`. This document tracks what the lifter does today and
 what still needs doing to actually execute SPU code.
 
 ## What exists now
 
-`tools/spu_lifter.py` mirrors `ppu_lifter.py`:
+`ps3-tools spu-lifter` mirrors `ps3-tools ppu-lifter`:
 
 - Emits each SPU function as `void spu_func_XXXXXXXX(spu_context* ctx)`.
 - Instruction semantics live in `static inline u128 spu_*()` helpers in the
@@ -22,8 +22,7 @@ Related pieces:
 - `docs/SPU_INTERPRETER_LIFTED_HANDOFF.md` describes how execution returns to
   lifted code after the interpreter ran an unlifted region
   ([SPU_INTERPRETER_LIFTED_HANDOFF.md](SPU_INTERPRETER_LIFTED_HANDOFF.md)).
-- `tools/lift_jobmods.py --merge-chunks` (PR #386) passes `--merge-chunks` to
-  `spu_lifter.py`: each run of chunks between call targets becomes one C
+- `ps3-tools spu-lifter --merge-chunks` (PR #386): each run of chunks between call targets becomes one C
   function with gotos instead of chunks linked by trampolines.
 - `SPU_INTERP_STATS=<seconds>` (PR #394) is read in `runtime/spu/spu_interp.c`
   (`getenv`, about line 454). While set, the interpreter reports how much SPU
@@ -31,7 +30,7 @@ Related pieces:
 - SPURS workload registration: `spu_workload_register()` and
   `spu_workload_register_img()` in `runtime/spu/spu_workload.c` take a content
   fingerprint and a lifted entry function; `cellSpurs` calls
-  `spu_workload_dispatch()` to run the matching image. `tools/build_spu_workloads.py`
+  `spu_workload_dispatch()` to run the matching image. `ps3-tools build-spu-workloads`
   generates the registration table.
 
 Targets the ABI in `runtime/spu/spu_context.h` (`u128 gpr[128]`, 256 KB
@@ -172,7 +171,7 @@ instructions the lifter still does not translate fall through to
 below for what is accepted but not modeled.
 
 ### 2b. Disassembler — **rewritten against the RPCS3 authoritative table**
-The original `spu_disasm.py` had systemic errors: `IL`/`ILH`/`ILHU` listed as
+The original disassembler had systemic errors: `IL`/`ILH`/`ILHU` listed as
 RI18 instead of RI16; `BR`/`BRSL`/`BRA`/`BRASL` likewise; the entire
 shift/rotate immediate group (`shli`, `shlhi`, `roti`, `rothi`, `rotmi`,
 `rotmai`, `rotmhi`, `rotmahi`, `shlqbii`, `rotqbii`, `shlqbyi`, `rotqbyi`)
@@ -198,14 +197,12 @@ After the fix, on the Uncharted SPU image:
   bytes it can't identify (data, jump tables embedded in the executable
   segment) instead of matching them to bogus tables.
 
-The original tables are kept as `tools/spu_disasm.py.bak` for reference.
-
 ### 3. Correctness items — partially **done**
 
 Refactor + unit tests (`runtime/spu/spu_helpers.h`,
 `runtime/spu/tests/test_spu_helpers.c`):
 
-- All semantics helpers extracted from `spu_lifter.py` into the shared
+- All semantics helpers extracted from the lifter into the shared
   header — single source of truth for the lifter, the runtime, and tests.
 - 63-case unit suite covering: immediate loaders, SIMD arithmetic, multiply
   family, compares, shift/rotate boundaries (sh=0 and sh≥width), shufb
@@ -230,13 +227,13 @@ Still open:
   vectors; the suite framework now makes it cheap.
 
 ### 4. Pipeline integration
-- **SPU program discovery — done** (`tools/extract_spu_images.py`). Scans a
+- **SPU program discovery — done** (`ps3-tools extract-spu-images`). Scans a
   PPU ELF / EBOOT for embedded ELFs with `EM_SPU=23`, computes each image's
   byte-size from its program/section headers, and writes them out. Verified
   on Uncharted: Drake's Fortune (1 image extracted, 39,608 B, code segment
   at va 0x3000).
 - **Function-boundary detection for SPU images — done**
-  (`tools/find_spu_functions.py`). Seeds from ELF entry point + STT_FUNC
+  (`ps3-tools find-spu-functions`). Seeds from ELF entry point + STT_FUNC
   symbol-table entries + every `brsl`/`brasl` target the disassembler
   resolves. Walks each start forward until `stop`/`stopd`, `bi $r0` (SPU
   ABI return), an unconditional branch with no fallthrough, or the next
@@ -286,7 +283,7 @@ Instructions the lifter accepts but does not fully model:
   ctx->status = SPU_STATUS_STOPPED_BY_HALT; spu_halt(ctx); return; }`. The
   compare uses word slot 0 of `ra` (and `rb` or the immediate). A taken halt
   stops the SPU through `spu_halt()`; a not-taken one falls through
-  (`tools/spu_lifter.py`).
+  (`ps3-tools spu-lifter`).
 - **`fscrrd`** returns zero (`spu_fscrrd` in `runtime/spu/spu_helpers.h`).
   **`fscrwr`** emits a no-op comment. There is no FPSCR model.
 - **`mfspr`** returns zero (`spu_mfspr` in `runtime/spu/spu_helpers.h`);
@@ -340,25 +337,29 @@ Still to do:
 1. Per-helper unit tests (`spu_shufb`, compares, rotates) against expected
    vectors from the Cell BE ISA manual — especially the byte-shuffle special
    cases and the shift-direction questions in §3.
-2. Diff execution against RPCS3 SPU traces for a real program (e.g. a SPURS
-   job from the target game) once SPU images are extracted from the EBOOT.
+2. Every instruction against RPCS3's SPU interpreter, in our interpreter and in lifted C:
+   `crates/ctests/tests/spu_diff.rs`, which needs a local RPCS3 checkout
+   (`crates/ctests/harness/spu_diff/README.md`).
 
-### Integration tests (runtime/spu/tests/)
-End-to-end tests that exercise the **whole pipeline** (encoder → wrap_spu_elf
-→ find_spu_functions → spu_lifter --auto-functions → gcc → harness) on
-hand-written SPU programs with known input/output. Per-test layout:
-`gen_test_<name>.py` (encoder + ELF wrap) + `test_<name>_main.c` (harness
-with channel-overriding stubs and asserts). `run_tests.sh` drives the
-suite.
+### Integration tests (`crates/ctests/tests/spu_programs.rs`)
 
-Current state (4 tests):
+End-to-end tests that exercise the **whole pipeline** (assembler → ELF wrapper → function
+discovery → lifter → C compiler → harness) on hand-written SPU programs with known results. The
+test assembles each program; its C harness, with the channel functions the lifted code calls, is
+`crates/ctests/harness/spu_programs/<name>.c`. Run them with
+`cargo test -p perihelion-ctests --test spu_programs`.
 
-| Test | What it exercises | Result |
-|---|---|---|
-| `sum` | loop with `rdch` × N, accumulator, `brnz`, `wrch` | PASS |
-| `shufb` | shufb special selectors (`0xC0`/`0xE0` magic bytes) | PASS |
-| `brsl_return` | function call via `brsl r0`, return via `bi $r0` | PASS |
-| `dma` | full MFC DMA round-trip (LSA/EAH/EAL/Size/TagID/Cmd channels, GET into LS, `lqd`, `wrch` out) | PASS |
+| Test | What it exercises |
+|---|---|
+| `sum` | loop with `rdch` × N, accumulator, `brnz`, `wrch` |
+| `shufb` | shufb special selectors (`0xC0`/`0xE0`) |
+| `brsl_return` | function call via `brsl r0`, return via `bi $r0` |
+| `dma` | full MFC GET round trip through the parameter channels |
+| `bringup`, `event` | a PUT to main memory, then completion by mailbox or by event |
+| `taskset` | one task body run once per work item |
+| `adapter` | `spu_run_lifted_job` and the argument in r3 |
+| `workload` | fingerprint, registration, image loading and dispatch in `spu_workload.c` |
+| `torture` | halfword branches, `ila` continuations, a 100,000-turn loop over a computed branch |
 
 The original DMA failure was the §3 endianness gap surfacing: on an LE
 host the helpers store register lanes in native order so that `_u32[i]`
@@ -385,7 +386,7 @@ The existing workload builder can connect discovery, lifting, and registration
 for every SPU ELF candidate in explicitly supplied files:
 
 ```bash
-python tools/build_spu_workloads.py --input /path/to/EBOOT.ELF \
+ps3-tools build-spu-workloads --input /path/to/EBOOT.ELF \
     --input /path/to/decrypted_module.elf --lifted /path/to/generated_spu \
     --out /path/to/generated_spu/spu_workloads.c --constructor
 ```

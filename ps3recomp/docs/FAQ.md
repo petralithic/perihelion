@@ -58,7 +58,7 @@ from this tree. No retail title is validated from it on Linux or macOS yet.
 
 The Cell processor has 6 SPU cores with their own ISA and 256KB local store each. ps3recomp handles SPUs via:
 - **HLE** (preferred) — many SPU tasks (audio mixing, decompression) can be replaced with native equivalents
-- **SPU lifter** — for complex SPU programs, `tools/spu_lifter.py` translates SPU assembly to C
+- **SPU lifter** — for complex SPU programs, `ps3-tools spu-lifter` translates SPU assembly to C
 - **SPURS management** — the cellSpurs module handles task scheduling without actual SPU execution
 
 ### Why C instead of C++?
@@ -162,7 +162,7 @@ Recently added (may still show as TODO in older lifter output):
 - `lwarx`/`stwcx.` (atomic reservation), `stdux`/`ldux` (update indexed)
 - `tw`/`td` (trap — no-oped)
 
-Fix in `tools/ppu_lifter.py` to benefit all game ports.
+Fix in the lifter (`crates/compiler/src/ppu`) to benefit all game ports.
 
 **Split-function crash (prologue returns without executing body)**
 The lifter may split one PPC function into multiple C functions at boundary points. If the first piece (prologue) returns without calling the second piece (body), the function never executes. Fix: the lifter now emits fallthrough calls when a function doesn't end with `blr`/`b`. If you see this in older output, re-run the lifter or patch with a fallthrough call script.

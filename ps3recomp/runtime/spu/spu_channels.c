@@ -187,7 +187,7 @@ void spu_restart_dispatch(spu_context* ctx)
 
 /* SPU->PPU outbound-mailbox delivery hook. The SPU writing WrOutMbox /
  * WrOutIntrMbox must wake PPU code blocked on the SPURS event queue bound to
- * the SPU thread group (e.g. cellSpursInitialize). lv2_register.c installs a
+ * the SPU thread group (e.g. cellSpursInitialize). crates/runtime lv2/spu_calls.rs installs a
  * handler that maps spu_group_id -> connected event queue and pushes an event.
  * NULL until installed (plain SPU jobs with no PPU listener stay a no-op). */
 int (*g_spu_user_event_hook)(spu_context*, uint32_t) = NULL;
@@ -230,23 +230,6 @@ void spu_halt(spu_context* ctx)
         fflush(stderr);
       } }
     if (s_spu_halt_armed) { s_spu_halt_armed = 0; SPU_LONGJMP(s_spu_halt_env, 1); }
-}
-
-/* Diagnostic: dump the taskset-policy scheduler's working tables (LS 0x2700..)
- * at func_00000E60 entry, to reverse why it computes "no runnable task". Env
- * YDKJ_E60. Called from the lifted taskset policy. */
-void spu_dbg_e60(spu_context* ctx)
-{
-    static int s_e = -1; if (s_e < 0) s_e = getenv("YDKJ_E60") ? 1 : 0;
-    if (!s_e) return;
-    static int _d = 0; if (!PS3_LOG_FIRST(_d, 6)) return;
-    const uint8_t* L = ctx->ls;
-    #define RD(o) (((uint32_t)L[(o)]<<24)|((uint32_t)L[(o)+1]<<16)|((uint32_t)L[(o)+2]<<8)|L[(o)+3])
-    fprintf(stderr, "[E60] r20=%08X r24=%08X | run2700=%08X ready2710=%08X pend2720=%08X en2730=%08X sig2740=%08X wait2750=%08X x2770=%08X\n",
-            ctx->gpr[20]._u32[0], ctx->gpr[24]._u32[0],
-            RD(0x2700), RD(0x2710), RD(0x2720), RD(0x2730), RD(0x2740), RD(0x2750), RD(0x2770));
-    #undef RD
-    fflush(stderr);
 }
 
 /* SPU `stop` / stop-and-signal. A real SPU stop HALTS the core; the previous
@@ -1700,10 +1683,9 @@ static SPU_WRCH_FULL void spu_wrch_full(spu_context* ctx, uint32_t channel, u128
  * then blocking a read whose producer is missing would hang, so default stays
  * legacy non-blocking with zero regression, exactly like the lockstep gate.
  * ===========================================================================*/
-/* Set by runtime/spu/spu_raw.c once a raw SPU exists. A raw SPU runs on its own
- * host thread against a PPU that pokes its mailboxes by MMIO, so an empty
- * RdInMbox must PARK, not fabricate a zero -- there is no scheduler above it to
- * retry. Off unless a raw SPU is actually created, so no other port changes. */
+/* Set when an lv2 SPU thread starts (spu::lifted_thread). It runs on a host thread of
+ * its own against a PPU that writes its mailboxes, so an empty RdInMbox must PARK, not
+ * fabricate a zero -- there is no scheduler above it to retry. */
 int g_spu_force_ch_block = 0;
 
 static int yz_ch_block(void)
@@ -2519,31 +2501,6 @@ static inline uint32_t spu_registry_gen(void)
 #else
 #define SPU_LOOKUP_COLD __attribute__((noinline, cold))
 #endif
-
-/* Accessor for the sampling profiler in ppu_loader.cpp. Its address->function
- * map is built from the PPU table alone, which leaves the SPU-lifted bodies as
- * unowned gaps -- and an [entry, next_entry) extent then charges every SPU
- * sample to whichever PPU function happens to precede it. That produced a
- * confident and completely wrong "99% of guest time in one PPU function".
- * Handing the SPU host pointers over lets the map cover both, so the gaps are
- * real entries and the extents mean something. */
-uint32_t spu_registry_size(void) { return s_registry_count; }
-
-/* aph: which recompiled image registry entry i belongs to (the sampler
- * keys SPU samples by image + LS address; ids come from spu_begin_image in
- * game/spu/spu_jobs.c and friends). -1 if out of range. */
-int spu_registry_image(uint32_t i)
-{
-    return i < s_registry_count ? s_registry[i].image_id : -1;
-}
-
-int spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr)
-{
-    if (i >= s_registry_count) return 0;
-    if (host)    *host    = (void*)s_registry[i].fn;
-    if (ls_addr) *ls_addr = s_registry[i].addr;
-    return 1;
-}
 
 /* Hash index over the registry. spu_lookup runs on EVERY guest indirect
  * branch -- with the Bink decoder live that is millions of dispatches per

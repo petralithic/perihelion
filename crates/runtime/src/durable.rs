@@ -20,13 +20,40 @@ pub fn replace(path: &Path, part: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(part);
         return Err(e);
     }
-    // The rename itself, too (ext4, f2fs). The old file or the new one is there either way.
+    // The old file or the new one is there either way.
+    flush_folder(path);
+    Ok(())
+}
+
+/// Moves a file or folder, over a file that is there in one step. A file's data is flushed first,
+/// as in [`replace`]: a title that writes a new save beside the old one and renames it over keeps
+/// one of the two through a power cut, whether or not it asked for the flush itself.
+///
+/// # Errors
+/// The disk couldn't keep the file, or it can't be moved; both names are as they were.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    // Windows flushes only a file open for writing. One that can't be opened wasn't just written.
+    if fs::metadata(from)?.is_file()
+        && let Ok(f) = File::options().read(true).write(cfg!(windows)).open(from)
+    {
+        note("flush");
+        flush(&f)?;
+    }
+    note("rename");
+    fs::rename(from, to)?;
+    flush_folder(to);
+    Ok(())
+}
+
+/// Has the disk keep the name `path` was given (ext4, f2fs).
+fn flush_folder(path: &Path) {
     #[cfg(unix)]
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         note("flush folder");
         let _ = File::open(dir).and_then(|d| flush(&d));
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Writes a whole file in place and flushes it.

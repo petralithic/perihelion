@@ -1,13 +1,13 @@
 # SPU PPU Fallback API
 
 > **This document predates the SPU lifter.** ps3recomp *does* execute SPU code
-> now: `tools/spu_lifter.py` lifts SPU images to C, and `runtime/spu/` provides
+> now: `ps3-tools spu-lifter` lifts SPU images to C, and `runtime/spu/` provides
 > the local store, channels, DMA and per-image dispatch. See
 > [SPU_LIFTER.md](SPU_LIFTER.md) for the current path, which is what new ports
 > should use.
 >
 > The fallback API below is still present and still supported
-> (`runtime/syscalls/spu_fallback.c`). It remains the right tool when you want a
+> (`crates/runtime/src/spu/ppu_fallback.rs`). It remains the right tool when you want a
 > PPU-side implementation of a job instead of running the SPU code — a
 > hand-written replacement for a decompressor or mixer, or a bring-up shim
 > before an image is lifted.
@@ -153,7 +153,7 @@ The buffer is freed when `sys_spu_thread_group_destroy` runs.
 
 ## Related
 
-- `runtime/syscalls/lv2_register.c` — SPU group/thread state machine and
+- `crates/runtime/src/lv2/spu_group.rs` — SPU group/thread state machine and
   the dispatch site in `sys_spu_thread_group_start_handler`.
 - `include/ps3emu/spu_fallback.h` — public header.
-- `runtime/syscalls/spu_fallback.c` — registry implementation.
+- `crates/runtime/src/spu/ppu_fallback.rs` — registry implementation.

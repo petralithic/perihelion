@@ -66,7 +66,7 @@ macro_rules! hle_exports {
 }
 
 /// Every ported library's table.
-fn tables() -> [&'static [Export]; 12] {
+fn tables() -> [&'static [Export]; 14] {
     [
         crate::libs::audio::EXPORTS,
         crate::libs::codec::EXPORTS,
@@ -78,6 +78,8 @@ fn tables() -> [&'static [Export]; 12] {
         crate::libs::system::savedata::STACK_ARG_EXPORTS,
         crate::libs::system::sys_prx::VARIADIC_EXPORTS,
         crate::libs::video::EXPORTS,
+        crate::rsx::gcm::exports::EXPORTS,
+        crate::rsx::gcm::exports::STACK_ARG_EXPORTS,
         crate::spurs::EXPORTS,
         crate::spurs::STACK_ARG_EXPORTS,
     ]

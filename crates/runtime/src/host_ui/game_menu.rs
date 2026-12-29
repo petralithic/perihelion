@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::items::{self, Act, Page, Sub};
 use super::menu::{self, Kind, Press, Row};
+use super::words::tr;
 use super::{Own, then};
 
 /// One page.
@@ -23,11 +24,8 @@ pub struct Tab {
 
 impl Tab {
     #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self.sub {
-            Some(s) => s.name(),
-            None => self.page.name(),
-        }
+    pub fn name(self) -> &'static str {
+        tr(self.sub.map_or(self.page.name(), Sub::name))
     }
 
     /// The page with the saves.
@@ -110,12 +108,12 @@ pub fn rows(tab: Tab) -> Vec<Line> {
         })
         .collect();
     let (reset, restart) = menu::sure_at(tab.page, tab.sub);
-    let foot = |at: At, label: &str, sure: bool, help: String| Line {
+    let foot = |at: At, label: &'static str, sure: bool, help: String| Line {
         at,
         row: Row {
             kind: Kind::Do,
-            label: label.into(),
-            value: if sure { "Press again" } else { "" }.into(),
+            label: tr(label).into(),
+            value: if sure { tr("Press again") } else { "" }.into(),
             help,
             changed: false,
             live: true,
@@ -124,7 +122,7 @@ pub fn rows(tab: Tab) -> Vec<Line> {
         own: None,
     };
     if tab.sub != Some(Sub::Cheats) {
-        let help = "Every setting on this page goes back to how the game comes.";
+        let help = tr("Every setting on this page goes back to how the game comes.");
         out.push(foot(At::Reset, "Reset this page", reset, help.into()));
     }
     if items::waiting_count(&Own) > 0 {

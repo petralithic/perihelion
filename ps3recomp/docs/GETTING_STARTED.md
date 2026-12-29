@@ -12,7 +12,7 @@ Step-by-step guide to recompiling your first PS3 game.
   - Linux: GCC or Clang
   - macOS: Xcode or the Xcode Command Line Tools (Apple Clang)
   - CI builds with the compilers on GitHub's `windows-latest`, `ubuntu-latest` and `macos-14` runner images; no older compiler version is tested.
-- **Python** 3.10+ (CI uses 3.12): Required for the recompiler tools
+- **Rust**, latest stable: Required for the recompiler tools (`ps3-tools`) and the runtime
 - **Ninja**: Faster than Make/MSBuild and what the commands in this guide use
 - **SDL2** on Linux and macOS: Required for the input and audio backends
 
@@ -20,7 +20,7 @@ On macOS, Homebrew supplies every command-line dependency not included with
 Xcode:
 
 ```bash
-brew install cmake ninja python@3.12 sdl2
+brew install cmake ninja sdl2
 ```
 
 Prefer not to build from source? Each [release](https://github.com/sp00nznet/ps3recomp/releases/latest) includes a prebuilt SDK bundle per platform (see the README's Downloads paragraph).
@@ -30,8 +30,7 @@ Prefer not to build from source? Each [release](https://github.com/sp00nznet/ps3
 - A **decrypted PS3 EBOOT.BIN** (ELF format). You need:
   - A legally obtained copy of the game
   - The decryption keys (from your own console or PS3 firmware)
-  - RPCS3's decrypted-ELF dump, or `tools/unfself.py` for an unencrypted
-    debug/prototype fSELF (see Step 1)
+  - RPCS3's decrypted-ELF dump (see Step 1)
 
 ## Installation
 
@@ -42,35 +41,15 @@ git clone https://github.com/sp00nznet/ps3recomp.git
 cd ps3recomp
 ```
 
-### 2. Create a Python Environment
+### 2. Build the Recompiler Tools
 
-macOS:
-
-```bash
-"$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-Linux:
+The tools are one Rust program. From the root of the repository (the directory that holds
+`ps3recomp/`):
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+cargo build --release -p perihelion-compiler --bin ps3-tools
+export PATH="$PWD/target/release:$PATH"
 ```
-
-Windows PowerShell:
-
-```powershell
-py -3 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
-
-Keep this environment active while running the `python` commands below. It
-also avoids relying on a `python` command that a clean macOS installation does
-not provide.
 
 ### 3. Build the Runtime Library
 
@@ -91,15 +70,13 @@ dir build\ps3recomp_runtime.lib    # Windows
 
 ## First Recompilation Walkthrough
 
-The whole pipeline is four commands. `tests/run_torture.py` runs exactly this
-chain end to end on every change, so it is the in-tree reference if a command
-here ever stops matching the tools:
+The whole pipeline is four commands:
 
 ```bash
-python tools/ppu_loader.py  game/EBOOT.ELF -o out/          # 1. image, OPD functions, imports
-python tools/ppu_lifter.py  game/EBOOT.ELF --functions out/EBOOT.functions.json \
+ps3-tools ppu-loader  game/EBOOT.ELF -o out/          # 1. image, OPD functions, imports
+ps3-tools ppu-lifter  game/EBOOT.ELF --functions out/EBOOT.functions.json \
                             --hle-stubs out/EBOOT.imports.json -o recompiled/   # 2. lift
-python tools/gen_hle_nids.py --all --out recompiled/ppu_hle_nids.cpp   # 3. HLE handler table
+ps3-tools gen-hle-nids --all --out recompiled/ppu_hle_nids.cpp   # 3. HLE handler table
 cmake -B build -G Ninja && cmake --build build                      # 4. build
 ```
 
@@ -114,13 +91,7 @@ PS3 executables ship as SELF. The recompiler needs the plain ELF inside:
   decrypted ELF to its cache when it loads a game), or decrypt it yourself with
   keys from your own console. This repository ships no keys and does no
   decryption.
-- **Debug / prototype fSELF** — unencrypted, and often carries symbols. Rebuild
-  the original ELF with no keys at all:
-
-```bash
-python tools/unfself.py EBOOT.BIN --output game/EBOOT.ELF
-python tools/unfself.py EBOOT.BIN --info       # describe it, write nothing
-```
+- **Debug / prototype fSELF** — unencrypted, and often carries symbols.
 
 See [PROTO_BUILDS.md](PROTO_BUILDS.md) for why a debug build is worth hunting
 for: symbols make every later step checkable.
@@ -128,7 +99,7 @@ for: symbols make every later step checkable.
 ### Step 2: Load the ELF — functions, imports, TOC
 
 ```bash
-python tools/ppu_loader.py game/EBOOT.ELF -o out/
+ps3-tools ppu-loader game/EBOOT.ELF -o out/
 ```
 
 This is stage 1 of the pipeline and it writes everything the lifter needs:
@@ -147,18 +118,9 @@ input is not what you think it is.
 
 Function boundaries come from the `.opd` table, which lists a descriptor for
 every address-taken function — far better than scanning for prologues.
-`tools/find_functions.py` is the heuristic scanner for binaries where that is
+`ps3-tools find-functions` is the heuristic scanner for binaries where that is
 not enough (it does prologue detection, leaf detection and branch-target
 detection, and takes `--seed-json` to merge in what the loader found).
-
-`tools/gen_imports.py` produces the same import list with the NIDs resolved to
-names where the database knows them, which is useful to read but not required
-by the lifter:
-
-```bash
-python tools/gen_imports.py game/EBOOT.ELF -o out/imports_named.json
-# 1 libraries, 12 imports, 12 named (100%) -> out/imports_named.json
-```
 
 ### Step 3: Create a project
 
@@ -172,7 +134,7 @@ cd my_game/
 ### Step 4: Lift PPU code to C++
 
 ```bash
-python ../tools/ppu_lifter.py game/EBOOT.ELF \
+ps3-tools ppu-lifter game/EBOOT.ELF \
     --functions out/EBOOT.functions.json \
     --hle-stubs out/EBOOT.imports.json \
     --output recompiled/
@@ -202,23 +164,22 @@ the HLE handler.
 
 Skip this if the title never starts SPU programs. Otherwise the SPU ELFs are
 embedded in the PPU binary (and sometimes in other decrypted files), and each
-one is lifted to C separately from the PPU code. `tools/extract_spu_images.py`
-finds them, `tools/spu_lifter.py` lifts one image, and
-`tools/build_spu_workloads.py` runs the lifter over a directory of images and
+one is lifted to C separately from the PPU code. `ps3-tools extract-spu-images`
+finds them, `ps3-tools spu-lifter` lifts one image, and
+`ps3-tools build-spu-workloads` runs the lifter over a directory of images and
 writes the registration file:
 
 ```bash
-python ../tools/extract_spu_images.py game/EBOOT.ELF --output spu/images
-python ../tools/build_spu_workloads.py \
+ps3-tools extract-spu-images game/EBOOT.ELF --output spu/images
+ps3-tools build-spu-workloads \
     --images spu/images --lifted spu --out spu/spu_workloads.c --constructor
 ```
 
-`build_spu_workloads.py --input FILE` (repeatable) does the discovery itself,
+`ps3-tools build-spu-workloads --input FILE` (repeatable) does the discovery itself,
 so the first command is only needed if you want to look at the images.
-`tools/lift_jobmods.py` does the same for SPURS job modules (raw code and
-data blobs, not ELFs; `SPU_DUMP_MISS=<dir>` collects the ones that only exist
-at run time) once they are saved as `.bin` files (`--jobmods DIR --out spu`, optionally
-`--merge-chunks`); see [Game Porting Guide](GAME_PORTING_GUIDE.md#lifting-spu-programs).
+SPURS job modules are raw code and data blobs, not ELFs (`SPU_DUMP_MISS=<dir>` collects the
+ones that only exist at run time): wrap each with `ps3-tools wrap-spu-elf` and lift it with
+`ps3-tools spu-lifter`; see [Game Porting Guide](GAME_PORTING_GUIDE.md#lifting-spu-programs).
 
 **The project template can run the discovery and lift at configure time.**
 `PORT_ENABLE_SPU` (default `ON`) and `PORT_SPU_INPUTS` (a semicolon-separated
@@ -251,7 +212,7 @@ firmware NIDs to this runtime's HLE implementations — that is a separate
 generated file:
 
 ```bash
-python ../tools/gen_hle_nids.py --all --out recompiled/ppu_hle_nids.cpp
+ps3-tools gen-hle-nids --all --out recompiled/ppu_hle_nids.cpp
 ```
 
 Compile the result into the port along with the lifted sources. It defines
@@ -338,17 +299,17 @@ my_game/
   config.toml             # Reference only: not read by the tools yet
   main.cpp                # Entry point (from template)
   stubs.cpp               # Game-specific overrides
-  out/                    # ppu_loader.py stage-1 output
+  out/                    # ppu-loader stage-1 output
     EBOOT.functions.json
     EBOOT.imports.json
     EBOOT.image.json
     EBOOT.loader.json
-  recompiled/             # RECOMP_DIR: generated by ppu_lifter.py
+  recompiled/             # RECOMP_DIR: generated by ppu-lifter
     ppu_recomp.h
     ppu_recomp_000.cpp
     ppu_recomp_001.cpp
     ...
-    ppu_hle_nids.cpp      # Optional, from gen_hle_nids.py (CMake generates one in build/ if absent)
+    ppu_hle_nids.cpp      # Optional, from gen-hle-nids (CMake generates one in build/ if absent)
   build/                  # CMake build directory
 ```
 
@@ -380,8 +341,7 @@ find who is supposed to write it.
 
 The game is calling a PS3 API function that does not have an HLE stub. Options:
 1. Check if the function is trivial (e.g., returns CELL_OK) and add a stub in `stubs.cpp`.
-2. Look up the NID: `python tools/nid_database.py --lookup 0xXXXXXXXX`.
-3. Check RPCS3's source for reference implementations.
+2. Look the NID up in [RPCS3](https://github.com/RPCS3/rpcs3)'s module sources, for the name and the behavior.
 
 ### `/* sync: cache/sync — no-op */` in the lifted output
 

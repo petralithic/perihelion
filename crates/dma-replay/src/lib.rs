@@ -27,17 +27,6 @@ macro_rules! globals {
     )*};
 }
 
-/// Exported functions that do nothing and return `$v`.
-macro_rules! stubs {
-    ($(fn $name:ident($($a:ident: $t:ty),*) $(-> $r:ty)? = $v:expr;)*) => {$(
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name($($a: $t),*) $(-> $r)? {
-            $(let _ = $a;)*
-            $v
-        }
-    )*};
-}
-
 globals! {
     /// `vm_base`: the guest space ([`Guest`] maps it).
     vm_base: *mut u8 = null_mut();
@@ -45,11 +34,6 @@ globals! {
     g_spu_image_ls_start: u32 = 0;
     g_spu_image_span: u32 = 0;
     g_spu_image_src_ea: u32 = 0;
-}
-
-stubs! {
-    fn ps3_ms_now() -> u64 = 0;
-    fn ps3_qpc_us() -> u64 = 0;
 }
 
 /// `vm_write16` (the game's is in `ppu_loader.cpp`): a big-endian guest halfword. SPURS event

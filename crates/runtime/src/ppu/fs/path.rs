@@ -1,14 +1,21 @@
-//! Guest path to host path: the mount points under `ppu_vfs_root`, the update and cache
-//! partitions, firmware, and the mods overlay.
+//! Guest path to host path: the one resolver, for cellFs, the system calls and everything else
+//! in the runtime that is given a console path.
+//!
+//! A path is made canonical first (`.`, `..`, doubled slashes), as text, and only then matched
+//! to a mount point. So `..` can't climb out of a mount or be taken through a link on the host,
+//! and two spellings of one file always reach the same one. Links the player or a launcher put
+//! in the game folder are followed: Aphelion builds the update's folder from them.
 
 use super::{env, host, vfs_root};
 use std::sync::OnceLock;
 
-/// The C's buffer sizes: a guest path is cut at 1023 bytes, a host path at 1099.
+/// The longest guest path, with its NUL (`CELL_FS_MAX_FS_PATH_LENGTH`).
 pub const GUEST_MAX: usize = 1024;
+/// Room for a path the menu-archive hook writes back.
 pub const HOST_MAX: usize = 1100;
 
-/// `s` cut to at most `cap - 1` bytes, on a character boundary (`snprintf` into `cap`).
+/// `s` cut to at most `cap - 1` bytes, on a character boundary. For names in the log only: a cut
+/// path is another file's.
 pub fn cut(mut s: String, cap: usize) -> String {
     if s.len() >= cap {
         let mut end = cap.saturating_sub(1);
@@ -57,62 +64,228 @@ fn mods() -> &'static Mods {
     })
 }
 
-/// Translates a guest path to a host path under `ppu_vfs_root`: known PS3 mount prefixes are
-/// stripped and the rest appended to the root. An empty result is a path the C runtime's
-/// override refuses.
-pub fn host_path(guest: &str) -> String {
-    if let Some(over) = host::override_path(guest, HOST_MAX) {
-        return over.unwrap_or_default();
+/// Where the console's folders are on the host.
+#[derive(Clone, Copy, Default)]
+pub struct Places<'a> {
+    /// The game folder, the one that holds `PS3_GAME`.
+    pub root: &'a str,
+    /// `/dev_hdd0`, which holds the installed update (`game/<title>/`): base data comes from
+    /// `/dev_bdvd` and update data from here, as on the console.
+    pub hdd0: Option<&'a str>,
+    /// `/dev_hdd1`, the cache partition. Without a folder of its own it is inside the disc's,
+    /// which may be read-only: a title's first cache open then fails, and it never starts its
+    /// media threads.
+    pub hdd1: Option<&'a str>,
+    /// `/dev_hdd0/home`: the update has its own installed files but the disc game's saves and
+    /// trophies.
+    pub home: Option<&'a str>,
+    /// The update's `PARAM.SFO`, in place of the disc's.
+    pub param_sfo: Option<&'a str>,
+    /// Firmware folders, a list like `PATH`'s. Inside the game folder every firmware lookup
+    /// missed (YDKJ's FMOD asks for `/dev_flash/sys/external/flashMP3.pic` and crashes).
+    pub flash: &'a str,
+    /// Where a bare `/USRDIR/...` goes (`PS3_USRDIR_BASE`): `ps1_netemu` keeps its settings so.
+    pub usrdir: Option<&'a str>,
+    /// The title's id when it runs from the hard disk.
+    pub hdd_title: Option<&'a str>,
+}
+
+impl<'a> Places<'a> {
+    fn from_env(root: &'a str) -> Self {
+        let set = |name| env(name).filter(|v| !v.is_empty());
+        Self {
+            root,
+            hdd0: set("PS3_HDD0_ROOT"),
+            hdd1: set("PS3_HDD1_ROOT"),
+            home: set("PS3_HDD0_HOME_ROOT"),
+            param_sfo: set("PS3_UPDATE_PARAM_SFO"),
+            flash: set("PS3_DEV_FLASH").unwrap_or("D:/recomp/tools/rpcs3/dev_flash"),
+            usrdir: set("PS3_USRDIR_BASE"),
+            hdd_title: host::hdd_title(),
+        }
     }
-    // /dev_hdd0 overlays the installed game-update folder (a disc title patched to e.g. v1.30
-    // runs the update's EBOOT and reads its patchN.farc from /dev_hdd0/game/<title>/), as on
-    // the PS3 and RPCS3: base data on /dev_bdvd, update data on /dev_hdd0. PS3_HDD0_ROOT is
-    // the host folder /dev_hdd0 maps into (the one holding game/<title>/).
-    if let (Some(root), Some(rest)) = (env("PS3_HDD0_ROOT"), guest.strip_prefix("/dev_hdd0/")) {
-        return slashes(cut(format!("{root}/{rest}"), HOST_MAX));
+}
+
+/// `p` as Windows would name the file, or `None` where it would open something else: a device
+/// (`NUL`, `com1.txt`), a stream of another file or a drive (`a:b`).
+fn windows_name(p: &str) -> Option<&str> {
+    // Win32 drops these at the end of a name, which would make ".. " climb.
+    let p = p.trim_end_matches(['.', ' ']);
+    if p.is_empty() || p.contains(|c: char| c < ' ' || "<>:\"|?*".contains(c)) {
+        return None;
     }
-    // /dev_hdd1 is the cache partition (cellSysCacheMount mounts it), and it must be writable
-    // and apart from the disc: without its own root the mount table below puts it inside the
-    // read-only disc tree, a title's first cache open fails and it never starts its media
-    // threads. PS3_HDD1_ROOT is its host folder.
-    if let (Some(root), Some(rest)) = (
-        env("PS3_HDD1_ROOT").filter(|r| !r.is_empty()),
-        guest.strip_prefix("/dev_hdd1/"),
-    ) {
-        return slashes(cut(format!("{root}/{rest}"), HOST_MAX));
-    }
-    // /dev_flash is firmware, not game data: inside the game root every firmware lookup missed
-    // (YDKJ's FMOD asks for /dev_flash/sys/external/flashMP3.pic and crashes on a miss). It is
-    // served from a real dev_flash tree, $PS3_DEV_FLASH, else RPCS3's.
-    if let Some(rest) = guest.strip_prefix("/dev_flash/") {
-        let fw = env("PS3_DEV_FLASH")
-            .filter(|f| !f.is_empty())
-            .unwrap_or("D:/recomp/tools/rpcs3/dev_flash");
-        return slashes(cut(dev_flash_path(fw, rest), HOST_MAX));
-    }
-    const MOUNTS: [&str; 8] = [
-        "/dev_bdvd/",
-        "/app_home/",
-        "/dev_hdd0/",
-        "/dev_hdd1/",
-        "/dev_flash/",
-        "/host_root/",
-        "/dev_usb000/",
-        "/dev_usb/",
-    ];
-    // A bare device root ("/dev_bdvd") maps to the mount folder itself: a title that opens or
-    // stats the device to see that the medium is there (YDKJ, 27 times a boot; Tokyo Jungle in
-    // cellFs.c) read "no disc" when it resolved to <root>/dev_bdvd.
-    let rel = MOUNTS
+    let stem = p.split('.').next().unwrap_or(p).trim_end();
+    let numbered = |s: &str| {
+        s.get(..3)
+            .is_some_and(|d| d.eq_ignore_ascii_case("COM") || d.eq_ignore_ascii_case("LPT"))
+            && matches!(
+                s.get(3..),
+                Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            )
+    };
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
         .iter()
-        .find_map(|m| {
-            guest
-                .strip_prefix(m)
-                .or_else(|| (guest == &m[..m.len() - 1]).then_some(""))
+        .any(|d| stem.eq_ignore_ascii_case(d));
+    (!device && !numbered(stem)).then_some(p)
+}
+
+/// The path with one spelling: `/a/b`, and a slash at the end if it had one. `None` for a name
+/// the host can't have.
+pub fn canonical(guest: &str, windows: bool) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for p in guest.split(['/', '\\']) {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    // A title may name its install folder with something in front ("e:/app_home/...").
+    if parts.first().is_some_and(|p| !is_device(p))
+        && let Some(i) = parts.iter().position(|&p| p == "app_home")
+    {
+        parts.drain(..i);
+    }
+    let mut out = String::with_capacity(guest.len() + 1);
+    for p in parts {
+        out.push('/');
+        out.push_str(if windows { windows_name(p)? } else { p });
+    }
+    if out.is_empty() || guest.ends_with(['/', '\\']) {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// The first part of a path that names a device, whose files are in the game folder unless
+/// [`Places`] says otherwise.
+fn is_device(part: &str) -> bool {
+    matches!(
+        part,
+        "dev_bdvd"
+            | "app_home"
+            | "dev_hdd0"
+            | "dev_hdd1"
+            | "dev_flash"
+            | "host_root"
+            | "dev_usb000"
+            | "dev_usb"
+    )
+}
+
+/// What follows `folder` in `path`: "" for the folder itself.
+fn under<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(folder)?;
+    if rest.is_empty() {
+        Some(rest)
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+/// The path from its part `name` on.
+fn from_part<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+    let mut at = 0;
+    for p in path.split('/') {
+        if p == name {
+            return Some(&path[at..]);
+        }
+        at += p.len() + 1;
+    }
+    None
+}
+
+/// The host path of a guest one, or `None` for a name the host can't have. `exists` is asked
+/// only where a game folder has more than one shape.
+pub fn resolve(p: &Places, guest: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    let path = canonical(guest, cfg!(windows))?;
+    let join = |folder: &str, rest: &str| slashes(format!("{folder}/{rest}"));
+    if let (Some(home), Some(rest)) = (p.home, under(&path, "/dev_hdd0/home")) {
+        return Some(join(home, rest));
+    }
+    if let (Some(sfo), "/dev_bdvd/PS3_GAME/PARAM.SFO") = (p.param_sfo, path.as_str()) {
+        return Some(slashes(sfo.to_owned()));
+    }
+    for (folder, mount) in [(p.hdd0, "/dev_hdd0"), (p.hdd1, "/dev_hdd1")] {
+        if let (Some(folder), Some(rest)) = (folder, under(&path, mount)) {
+            return Some(join(folder, rest));
+        }
+    }
+    if let Some(rest) = under(&path, "/dev_flash") {
+        return Some(slashes(dev_flash_path(p.flash, rest)));
+    }
+    let bare = &path[1..];
+    let (device, after) = bare.split_once('/').unwrap_or((bare, ""));
+    // A device by itself is the folder it is mounted on: a title that asks for "/dev_bdvd" to
+    // see that the disc is there (YDKJ, 27 times a boot) read "no disc" at <root>/dev_bdvd.
+    let (device, rel) = if is_device(device) {
+        (device, after)
+    } else {
+        ("", bare)
+    };
+    if let (Some(base), "") = (p.usrdir, device)
+        && rel.starts_with("USRDIR/")
+    {
+        return Some(join(base, rel));
+    }
+    let first = join(p.root, rel);
+    if exists(&first) {
+        return Some(first);
+    }
+    let other = |rest: String| Some(join(p.root, &rest)).filter(|c| exists(c));
+    // A title that runs from the hard disk has its game folder at game/<title>/. A disc title's
+    // is its update, and a file missing there is missing.
+    if device == "dev_hdd0" {
+        let game = p
+            .hdd_title
+            .and_then(|id| under(rel, &format!("game/{id}")))
+            .and_then(|rest| other(format!("PS3_GAME/{rest}")).or_else(|| other(rest.to_owned())));
+        return Some(game.unwrap_or(first));
+    }
+    // A game folder is the disc's layout (PS3_GAME/USRDIR) or flattened (USRDIR), and some
+    // titles leave parts out: their working folder is USRDIR, and "/Data/x" means a file there.
+    let short = under(rel, "PS3_GAME").map(str::to_owned);
+    let usrdir = from_part(rel, "USRDIR");
+    let working = (matches!(device, "" | "app_home") && usrdir.is_none()).then_some(rel);
+    let found = short
+        .and_then(other)
+        .or_else(|| {
+            let rest = usrdir?;
+            ["", "PS3_GAME/", "extracted/"]
+                .iter()
+                .find_map(|d| other(format!("{d}{rest}")))
         })
-        .unwrap_or_else(|| guest.strip_prefix('/').unwrap_or(guest));
-    let out = slashes(cut(format!("{}/{rel}", vfs_root()), HOST_MAX));
-    let out = host::ps3game_fallback(&out, HOST_MAX);
+        .or_else(|| {
+            let rest = working?;
+            ["USRDIR/", "PS3_GAME/USRDIR/"]
+                .iter()
+                .find_map(|d| other(format!("{d}{rest}")))
+        });
+    Some(found.unwrap_or(first))
+}
+
+/// True for the root of a mount, which a title may not remove, move or replace.
+pub fn is_mount(guest: &str) -> bool {
+    canonical(guest, false).is_none_or(|p| {
+        let p = p.trim_matches('/');
+        p.is_empty() || is_device(p) || p == "dev_hdd0/home"
+    })
+}
+
+/// The host path a title's call changes: never a mod's file.
+pub fn own_path(guest: &str) -> Option<String> {
+    let root = vfs_root();
+    resolve(&Places::from_env(&root), guest, |p| metadata(p).is_ok())
+}
+
+/// Translates a guest path to a host path. An empty result is a name the host can't have, which
+/// no file is found at.
+pub fn host_path(guest: &str) -> String {
+    let Some(out) = own_path(guest) else {
+        return String::new();
+    };
     // Mods (the launchers' mods folders): APH_MODS lists the enabled mods' files/ folders; each
     // mirrors the game folder (PS3_GAME/USRDIR/...), and a file a mod has replaces the game's,
     // whole. Unset: nothing changes.
@@ -124,13 +297,13 @@ pub fn host_path(guest: &str) -> String {
             .and_then(|s| s.strip_prefix('/'))
     {
         for d in &m.dirs {
-            let cand = cut(format!("{d}/{sub}"), 1024);
+            let cand = format!("{d}/{sub}");
             if std::fs::metadata(&cand).is_ok() {
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
                     eprintln!("[mods] {guest} -> {cand}");
                 }
-                return cut(cand, HOST_MAX);
+                return cand;
             }
         }
     }

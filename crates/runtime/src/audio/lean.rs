@@ -1,6 +1,5 @@
 //! The read index's lean: how much longer or shorter the next audio period is, so what is
-//! buffered for the device stays near its target (ps3recomp `libs/audio/cellAudio.c`,
-//! `audio_pub_tick`). The device's clock is not the host's, so the period the game sees
+//! buffered for the device stays near its target ([`super::engine`]). The device's clock is not the host's, so the period the game sees
 //! leans 1% either way.
 //!
 //! The level is the device queue plus the stretcher. Blocks the game has finished but the
@@ -10,7 +9,6 @@
 //! (185.6 blocks a second of 187.5 on macOS, and the stretcher always stretching to cover it).
 //! `APH_AUDIO_LEAN_UNREAD=1` counts them again, for A/B.
 
-use std::ffi::c_int;
 use std::sync::OnceLock;
 
 /// The period while a raised reserve fills: a slow game's 6 extra blocks are in hand in about a
@@ -19,7 +17,6 @@ use std::sync::OnceLock;
 pub const FILL: f64 = 0.96;
 
 /// The lean's state and what it saw since the last report. Zeroed to start.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Lean {
     pub ema: f64,
@@ -31,7 +28,7 @@ pub struct Lean {
     pub short: u64,
 }
 
-/// Where the reserve stands against cellAudio.c's own ([`crate::audio::cadence`]).
+/// Where the reserve stands against the engine's own ([`crate::audio::cadence`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reserve {
     /// Its own target, and the usual band around it.
@@ -51,7 +48,7 @@ pub struct Level {
     /// What the device and the stretcher should hold together.
     pub want: f64,
     /// How far the game's oldest port is ahead of the read index (negative: behind).
-    pub max_lag: c_int,
+    pub max_lag: i32,
 }
 
 impl Lean {
@@ -112,74 +109,16 @@ impl Lean {
     }
 }
 
-fn count_unread() -> bool {
+/// `APH_AUDIO_LEAN_UNREAD=1`.
+pub(super) fn count_unread() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("APH_AUDIO_LEAN_UNREAD").is_ok_and(|v| v == "1"))
-}
-
-pub mod ffi {
-    use super::{Lean, Level, count_unread};
-    use std::ffi::c_int;
-    use std::io::Write;
-
-    /// `double ps3_audio_pub_lean(ps3_audio_lean* s, double device, double stretcher,
-    /// double unread, double want, int max_lag)`: [`Lean::step`]; 1 for a null `s`.
-    ///
-    /// # Safety
-    ///
-    /// `s` is null or points at a `Lean` only this thread uses.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_audio_pub_lean(
-        s: *mut Lean,
-        device: f64,
-        stretcher: f64,
-        unread: f64,
-        want: f64,
-        max_lag: c_int,
-    ) -> f64 {
-        let level = Level {
-            device,
-            stretcher,
-            unread,
-            want: crate::audio::cadence::effective_want(want),
-            max_lag,
-        };
-        // SAFETY: the caller's contract.
-        unsafe { s.as_mut() }.map_or(1.0, |s| {
-            let lean = s.step(level, count_unread(), crate::audio::cadence::reserve());
-            crate::audio::cadence::level(s.ema, level.want);
-            lean
-        })
-    }
-
-    /// `void ps3_audio_pub_lean_report(ps3_audio_lean* s)`: [`Lean::report`] to stderr.
-    ///
-    /// # Safety
-    ///
-    /// `s` is null or points at a `Lean` no other thread is using right now.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_audio_pub_lean_report(s: *mut Lean) {
-        // SAFETY: the caller's contract.
-        if let Some(line) = unsafe { s.as_mut() }.and_then(Lean::report) {
-            let (gap, depth) = crate::audio::cadence::report();
-            let more = if depth > 0.0 {
-                format!(
-                    "; long frames: the game's audio arrives every {gap:.1} ms, {depth:.1} blocks kept for it"
-                )
-            } else {
-                String::new()
-            };
-            let _ = writeln!(std::io::stderr(), "{line}{more}");
-            if let Some(l) = crate::spu::spurs_sched::sound_share() {
-                let _ = writeln!(std::io::stderr(), "{l}");
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::cadence::Cadence;
 
     fn run(unread: f64, count: bool) -> (Lean, f64) {
         let mut s = Lean::default();
@@ -221,35 +160,39 @@ mod tests {
         assert_eq!(at(5.0, 1), 1.0);
     }
 
-    /// The lean through its C entry point at `want` 14 (6 in the stretcher plus 8 in the
-    /// device), with the level there and the game ahead of the read index.
-    fn lean_at_target() -> f64 {
+    /// The lean at `want` 14 (6 in the stretcher plus 8 in the device) as `cadence` moves it, with
+    /// the level there and the game ahead of the read index.
+    fn lean_at_target(cadence: &Cadence) -> f64 {
         let mut s = Lean::default();
-        (0..400).fold(1.0, |_, _| unsafe {
-            ffi::ps3_audio_pub_lean(&raw mut s, 8.0, 6.0, 0.0, 14.0, -1)
-        })
+        let l = Level {
+            device: 8.0,
+            stretcher: 6.0,
+            unread: 0.0,
+            want: cadence.effective_want(14.0),
+            max_lag: -1,
+        };
+        (0..400).fold(1.0, |_, _| s.step(l, false, cadence.reserve()))
     }
 
     #[test]
     fn a_slower_frame_rate_raises_the_level_it_keeps() {
-        use crate::audio::cadence::saw_at;
-        // Each test runs on its own thread, so the mixing thread's cadence starts empty here.
+        let mut c = Cadence::default();
         // At 60 FPS the game's audio arrives every 16.7 ms: 6 blocks in hand is enough.
         let mut t = 0.0;
         for _ in 0..20 {
-            saw_at(1, t, 1);
-            saw_at(1, t + 1.0, 0);
+            c.saw(1, t, 1);
+            c.saw(1, t + 1.0, 0);
             t += 1000.0 / 60.0;
         }
-        assert_eq!(lean_at_target(), 1.0);
+        assert_eq!(lean_at_target(&c), 1.0);
         // At 30 FPS (Automatic stepping down, or the game slow on its own, with no cap set) it
         // arrives every 33 ms: the period shortens until a frame's worth more is in hand.
         for _ in 0..8 {
-            saw_at(1, t, 1);
-            saw_at(1, t + 1.0, 0);
+            c.saw(1, t, 1);
+            c.saw(1, t + 1.0, 0);
             t += 1000.0 / 30.0;
         }
-        assert_eq!(lean_at_target(), FILL);
+        assert_eq!(lean_at_target(&c), FILL);
     }
 
     #[test]

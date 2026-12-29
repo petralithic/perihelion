@@ -544,7 +544,7 @@ pub fn init() {
              the import stub's own instruction word (a bare address like 0x39800000\n  \
              is `li r12,0`, not a function).\n  \
              Generate the table and add it to the build:\n      \
-             python tools/gen_hle_nids.py --all --out src/gen/ppu_hle_nids.cpp\n  \
+             ps3-tools gen-hle-nids --all --out src/gen/ppu_hle_nids.cpp\n  \
              See docs/GETTING_STARTED.md.\n"
         );
     }

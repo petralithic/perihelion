@@ -10,7 +10,7 @@
 //!   bar back to SDL's player colour, so the pad is a plain pad again without a reconnect.
 //!
 //! The controller's audio device (speaker and audio haptics) opens at start only
-//! (`libs/audio/cellAudio.c`), so turned on in game those two wait for a restart; the menu
+//! ([`crate::audio::speaker`]), so turned on in game those two wait for a restart; the menu
 //! says so.
 
 use std::ffi::{CStr, c_int};

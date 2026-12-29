@@ -1,5 +1,4 @@
-//! The FIFO walker's drain pass, second stage of moving the walker to Rust: the loop that was
-//! `gcm_rsx_process_fifo_unlocked` in `libs/video/cellGcmSys.c`.
+//! The FIFO walker's drain pass.
 //!
 //! A pass chases the guest's `put` from the walker's `get` (IO offsets), decoding each command
 //! word ([`super::decode`]) and following JUMP, CALL and RETURN, with a budget of a million
@@ -8,25 +7,20 @@
 //! watchdogs (circling, a stuck `get`, a semaphore unanswered for 5 s) run and `get` is
 //! published.
 //!
-//! The state other C code reads (the resync, the ring recycle, the capture variable table, the
-//! FIFO-reset syscall) is [`Regs`], one `#[repr(C)]` block C reaches by name
-//! (`ph_gcm_walker`). Everything only the walker reads is [`Local`]. What the loop does to C
-//! state (the legacy `rsx_state`, the draw engine, flips, the 2D engines, fences, the ring
-//! recycle) goes through [`Host`], a trait the loop is generic over: the real one ([`CHost`])
-//! calls C directly and the tests use a recording one. No call is dynamic.
+//! [`Regs`] is what other threads read of the walker, [`Local`] what only it knows. What the loop
+//! does to the rest (the legacy state, the draw engine, flips, the 2D engines, references, the
+//! title's ring) goes through [`Host`], a trait the loop is generic over: the game's is
+//! [`super::host`], and the tests use a recording one. No call is dynamic.
 //!
 //! Hot path: a run of plain packets goes to [`super::super::fifo::plain_run`]; other words are
 //! read from a span of the current 1 MB IO page ([`Window`]), and methods are routed by a
 //! `match` on the decoded word. Nothing allocates or locks per word.
 
-use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicU32, Ordering, fence};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
-use super::super::dispatch::{Dispatch, SlowFn};
-use super::super::fifo::{self, Run, TRACE_N, Trace};
-use super::super::fifo_edge::Side;
+use super::super::fifo::{Run, TRACE_N, Trace};
+use super::super::fifo_edge::{Side, leads_to};
 use super::{Word, decode};
 
 /// "Nothing here" for offsets and words.
@@ -38,73 +32,101 @@ const PAGE_MASK: u32 = 0xF_FFFF;
 /// The lv1 flip word's top half.
 const FLIP_WORD: u32 = 0xFEAD_0000;
 
-/// The walker state C shares (`ph_gcm_walker_regs` in `cellGcmSys.c`; the old statics keep
-/// their names there as macros). Only the walker thread writes it, under the FIFO lock, except
-/// where a field says otherwise; `Cell` lets C write it while the loop holds a reference.
+/// A register of the walker. It writes them, holding its lock; the title's threads read some to
+/// see where it is, so each is an atomic word. Nothing is ordered by them but by
+/// [`Regs::back_jumps`].
+#[derive(Default)]
+#[repr(transparent)]
+pub struct Reg<A>(pub A);
+
+impl Reg<AtomicU32> {
+    #[inline]
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+    #[inline]
+    pub fn set(&self, v: u32) {
+        self.0.store(v, Ordering::Relaxed);
+    }
+}
+
+impl Reg<AtomicU64> {
+    #[inline]
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    #[inline]
+    pub fn set(&self, v: u64) {
+        self.0.store(v, Ordering::Relaxed);
+    }
+}
+
+/// The walker's registers. A capture records them by their old C names.
 #[repr(C)]
 pub struct Regs {
     /// `s_fifo_getoff`: the walker's `get`, an IO offset.
-    pub getoff: Cell<u32>,
+    pub getoff: Reg<AtomicU32>,
     /// `s_fifo_calloff`: the one-deep CALL return slot, 0 = none.
-    pub calloff: Cell<u32>,
+    pub calloff: Reg<AtomicU32>,
     /// `s_get_published`: the value the walker last wrote to the guest's `get` (the FIFO-reset
     /// syscall writes it too, from a guest thread, as before).
-    pub get_published: Cell<u32>,
+    pub get_published: Reg<AtomicU32>,
     /// `s_last_ring_off`: the last offset below `put` the walker consumed.
-    pub last_ring_off: Cell<u32>,
+    pub last_ring_off: Reg<AtomicU32>,
     /// `s_sema_offset`: the NV406E semaphore offset in the label window.
-    pub sema_offset: Cell<u32>,
+    pub sema_offset: Reg<AtomicU32>,
     /// `s_fifo_sema_wait`: the walker is held on an ACQUIRE.
-    pub sema_wait: Cell<c_int>,
+    pub sema_wait: Reg<AtomicU32>,
     /// `s_sema_blocked_pass`, `s_park_pass`, `s_report_hold_pass`: why this pass stopped.
-    pub sema_blocked_pass: Cell<c_int>,
-    pub park_pass: Cell<c_int>,
-    pub report_hold_pass: Cell<c_int>,
-    /// `park_off`, `park_put`: the self-JUMP park waited on (0 = none) and the put seen there.
-    pub park_off: Cell<u32>,
-    pub park_put: Cell<u32>,
+    pub sema_blocked_pass: Reg<AtomicU32>,
+    pub park_pass: Reg<AtomicU32>,
+    pub report_hold_pass: Reg<AtomicU32>,
+    /// `park_off`, `park_put`: the self-JUMP park waited on and the put seen there.
+    pub park_off: Reg<AtomicU32>,
+    pub park_put: Reg<AtomicU32>,
     /// `s_fifo_back_jumps`: backward JUMPs taken. The title's ring-recycle callback polls it
     /// from a guest thread.
     pub back_jumps: AtomicU32,
-    /// `park_since`: when the park began, ms.
-    pub park_since: Cell<u64>,
+    /// `park_since`: when the park began, ms, 0 = none. The offset cannot say so: a ring starts
+    /// at 0.
+    pub park_since: Reg<AtomicU64>,
     /// `s_ft_sema_t0`: `PS3_FTRACE` time the walker began waiting on the current ACQUIRE.
-    pub ft_sema_t0: Cell<u64>,
+    pub ft_sema_t0: Reg<AtomicU64>,
     /// `s_tr_off`, `s_tr_w`, `s_tr_i`: the last headers consumed, for the bad-word dump.
-    pub tr_off: [Cell<u32>; TRACE_N as usize],
-    pub tr_w: [Cell<u32>; TRACE_N as usize],
-    pub tr_i: Cell<u32>,
+    pub tr_off: [Reg<AtomicU32>; TRACE_N as usize],
+    pub tr_w: [Reg<AtomicU32>; TRACE_N as usize],
+    pub tr_i: Reg<AtomicU32>,
 }
 
 impl Regs {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            getoff: Cell::new(0),
-            calloff: Cell::new(0),
-            get_published: Cell::new(0),
-            last_ring_off: Cell::new(0),
-            sema_offset: Cell::new(0),
-            sema_wait: Cell::new(0),
-            sema_blocked_pass: Cell::new(0),
-            park_pass: Cell::new(0),
-            report_hold_pass: Cell::new(0),
-            park_off: Cell::new(0),
-            park_put: Cell::new(0),
+            getoff: Reg(AtomicU32::new(0)),
+            calloff: Reg(AtomicU32::new(0)),
+            get_published: Reg(AtomicU32::new(0)),
+            last_ring_off: Reg(AtomicU32::new(0)),
+            sema_offset: Reg(AtomicU32::new(0)),
+            sema_wait: Reg(AtomicU32::new(0)),
+            sema_blocked_pass: Reg(AtomicU32::new(0)),
+            park_pass: Reg(AtomicU32::new(0)),
+            report_hold_pass: Reg(AtomicU32::new(0)),
+            park_off: Reg(AtomicU32::new(0)),
+            park_put: Reg(AtomicU32::new(0)),
             back_jumps: AtomicU32::new(0),
-            park_since: Cell::new(0),
-            ft_sema_t0: Cell::new(0),
-            tr_off: [const { Cell::new(0) }; TRACE_N as usize],
-            tr_w: [const { Cell::new(0) }; TRACE_N as usize],
-            tr_i: Cell::new(0),
+            park_since: Reg(AtomicU64::new(0)),
+            ft_sema_t0: Reg(AtomicU64::new(0)),
+            tr_off: [const { Reg(AtomicU32::new(0)) }; TRACE_N as usize],
+            tr_w: [const { Reg(AtomicU32::new(0)) }; TRACE_N as usize],
+            tr_i: Reg(AtomicU32::new(0)),
         }
     }
 
     fn trace(&self) -> Trace {
         Trace {
-            off: self.tr_off[0].as_ptr(),
-            word: self.tr_w[0].as_ptr(),
-            i: self.tr_i.as_ptr(),
+            off: self.tr_off[0].0.as_ptr(),
+            word: self.tr_w[0].0.as_ptr(),
+            i: self.tr_i.0.as_ptr(),
         }
     }
 
@@ -127,19 +149,8 @@ impl Default for Regs {
     }
 }
 
-/// [`Regs`] as a C-visible static.
-#[repr(transparent)]
-pub struct SharedRegs(pub Regs);
-
-// SAFETY: the walker thread is the only Rust code that touches the registers, under C's FIFO
-// lock; the C threads that also touch them (the syscall, the recycle) did so with the old
-// plain statics in the same way. `back_jumps`, the one field polled across threads, is atomic.
-unsafe impl Sync for SharedRegs {}
-
-/// The walker's registers, `ph_gcm_walker` in C.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals)]
-pub static ph_gcm_walker: SharedRegs = SharedRegs(Regs::new());
+/// The game's.
+pub static REGS: Regs = Regs::new();
 
 const _: () = assert!(std::mem::size_of::<Regs>() == 584);
 
@@ -280,38 +291,36 @@ impl Settings {
     }
 }
 
-/// What the walker needs from C for one pass (`ph_gcm_walk_env` in `cellGcmSys.c`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
+/// What a pass needs to know.
+#[derive(Clone, Copy)]
 pub struct Env {
     /// `s_ea_address_table`: the guest EA page of each 1 MB IO page, 0xFFFF unmapped. 65536
     /// entries (only the first 4096 are reachable from a 32-bit offset).
-    pub ea_table: *const u16,
+    pub ea_table: &'static [AtomicU16; 65536],
     /// The control registers (`put`, `get`, `ref`) and the label window, guest EAs.
     pub control: u32,
     pub labels: u32,
     /// The legacy `rsx_state` is read (a vtable backend, no draw engine, or `RSX_TRACE`).
-    pub legacy_live: c_int,
+    pub legacy_live: bool,
     /// The draw engine is on: it mirrors every slow word.
-    pub engine: c_int,
+    pub engine: bool,
     /// Plain-packet runs go to `fifo::plain_run` (the draw engine alone renders).
-    pub run_ok: c_int,
+    pub run_ok: bool,
     /// Ordinary subchannel-0 words go straight to the draw engine.
-    pub fast_ok: c_int,
+    pub fast_ok: bool,
     /// `GCM_GET_EQ_PUT`: `get` is published as `put`.
-    pub get_eq_put: c_int,
+    pub get_eq_put: bool,
 }
 
 impl Env {
     const fn wdiag(&self) -> bool {
-        self.engine != 0
+        self.engine
     }
 
     /// The guest EA of IO offset `io`, 0 when unmapped (`gcm_io2ea`).
     #[inline]
     fn io2ea(&self, io: u32) -> u32 {
-        // SAFETY: `ea_table` holds 65536 entries and `io >> 20` is below 4096.
-        let page = unsafe { *self.ea_table.add((io >> 20) as usize) };
+        let page = self.ea_table[(io >> 20) as usize].load(Ordering::Relaxed);
         if page == 0xFFFF {
             0
         } else {
@@ -320,8 +329,7 @@ impl Env {
     }
 }
 
-/// What a drain does to C state. Implemented by [`CHost`] for the game and by a recorder in
-/// the tests; the loop is generic over it, so every call is static.
+/// What a drain does to the rest of the runtime.
 pub trait Host {
     /// The pass's environment; `None` when there is no GCM context yet (nothing to walk).
     fn begin(&mut self) -> Option<Env>;
@@ -331,10 +339,10 @@ pub trait Host {
     /// `vm_plain_span(ea, n, 0)`: `n` bytes of ordinary guest memory at `ea`, or null.
     fn plain_span(&mut self, ea: u32, n: u32) -> *const u8;
     fn ms_now(&mut self) -> u64;
-    /// Stamp what the title wrote (`rsx_ww_poll`, `rsx_ww_poll_heap`).
+    /// Stamp what the title wrote.
     fn ww_poll(&mut self);
     fn ww_poll_heap(&mut self);
-    /// The control-flow ring (`gcm_cf_push`).
+    /// The control-flow ring (`gcm::trail`).
     fn cf_push(&mut self, kind: u8, from: u32, to: u32, put: u32);
     /// The JUMP history (`rsx::fifo_edge::Jumps`).
     fn jump_taken(&mut self, tgt: u32);
@@ -345,26 +353,25 @@ pub trait Host {
     fn flip(&mut self, w: u32, put: u32) -> bool;
     /// Every flip queued in the commands a resync skips is written off.
     fn flips_written_off(&mut self);
-    fn bad_branch(&mut self, kind: &CStr, tgt: u32, w: u32);
+    fn bad_branch(&mut self, kind: &str, tgt: u32, w: u32);
     fn dump_around(&mut self, off: u32);
     /// Resynchronise `get` (`Regs::getoff`) towards `put`.
-    fn resync(&mut self, why: &CStr, put: u32);
+    fn resync(&mut self, why: &str, put: u32);
     fn park_grace_ms(&mut self) -> u64;
     /// `GCM_REPORT_SPU_HOLD_MS`: hold this `GET_REPORT` while an SPU round runs.
     fn report_hold(&mut self) -> bool;
     /// `PS3_FTRACE`: the time now, 0 when tracing is off; a finished ACQUIRE wait.
     fn ft_now(&mut self) -> u64;
     fn ft_sema(&mut self, off: u32, v: u32, t0: u64, t1: u64);
-    /// One word for the 3D object (`gcm_3d_method`); `end` is the offset past its command.
+    /// One word for the 3D object ; `end` is the offset past its command.
     fn method_3d(&mut self, m: u32, v: u32, legacy_live: bool, end: u32);
-    /// A vertex-program run straight from guest memory at `ea` (`rsx_process_vp_run`).
+    /// A vertex-program run straight from guest memory at `ea`.
     fn vp_run(&mut self, method: u32, ea: u32, count: u32) -> bool;
     /// The draw engine: a packet's words (big-endian) or one word.
     fn engine_methods(&mut self, method: u32, be: &[u8], count: u32, incrementing: bool);
     fn engine_method(&mut self, m: u32, v: u32);
-    /// The 2D engines (`gcm_2d_method`) and the SPU park note for non-zero subchannels.
+    /// The 2D engines (`gcm::transfer`), for non-zero subchannels.
     fn method_2d(&mut self, subch: u32, m: u32, v: u32);
-    fn park_subch(&mut self, subch: u32, m: u32, v: u32);
     /// Subchannel 1: SET_OBJECT, and NV0039 copy methods (true when claimed).
     fn subch1_object(&mut self, handle: u32);
     fn nv0039(&mut self, m: u32, v: u32) -> bool;
@@ -374,8 +381,7 @@ pub trait Host {
     fn set_flip_command(&mut self, buffer: u32);
     /// Recycle the title's ring when its callback will not; the (maybe moved) put.
     fn recycle(&mut self, put: u32, stopped_at_flip: bool) -> u32;
-    /// `g_gcm_fifo_drained_ea`, then one paced fence (`gcm_ref_publish_one`).
-    fn drained(&mut self, ea: u32);
+    /// One reference value reaches the title.
     fn publish_ref(&mut self);
 }
 
@@ -460,8 +466,8 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
     let Some(env) = h.begin() else { return };
     let ctl = env.control;
     let wdiag = env.wdiag();
-    let legacy = env.legacy_live != 0;
-    let eq_put = env.get_eq_put != 0;
+    let legacy = env.legacy_live;
+    let eq_put = env.get_eq_put;
     let mut put = h.read32(ctl);
     // The ring words behind `put` were stored before it: read them after it.
     fence(Ordering::Acquire);
@@ -529,13 +535,14 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
             break;
         }
         // The end of a side block: the JUMP back as it was, whatever the title has put there
-        // since (which could pass for a plain packet, so this comes first).
+        // since (which could pass for a plain packet, so this comes first), unless that is a JUMP
+        // into put's block.
         let back = if off == edge_here {
             l.side.back(off)
         } else {
             None
         };
-        if env.run_ok != 0 && back.is_none() {
+        if env.run_ok && back.is_none() {
             let n = page_limit(off, put).wrapping_sub(off);
             if let Some(sp) = span(h, ea, n) {
                 #[allow(clippy::cast_sign_loss)]
@@ -545,7 +552,7 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
                         r.last_ring_off
                             .set(off.wrapping_add(run.last).wrapping_add(4));
                     }
-                    r.park_off.set(0);
+                    r.park_since.set(0);
                     if run.methods != 0 {
                         h.stats_add(run.methods, run.draws, run.clears);
                     }
@@ -562,6 +569,7 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
         let mut w = win.word(h, off, ea);
         if let Some(kept) = back
             && w != kept
+            && !enters_puts_block(h, &env, w, put)
         {
             if let Some(line) = l.side.log_reused(off, w, kept, put) {
                 eprintln!("{line}");
@@ -592,9 +600,11 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
         }
         let d = decode(w);
         // Reading something other than the park waited on: the walker has left it.
-        let park = r.park_off.get();
-        if park != 0 && (off != park || d != Word::Jump(park)) {
-            r.park_off.set(0);
+        if r.park_since.get() != 0 {
+            let park = r.park_off.get();
+            if off != park || d != Word::Jump(park) {
+                r.park_since.set(0);
+            }
         }
         if w & 0xFFFF_0000 == FLIP_WORD {
             r.advance(4);
@@ -607,9 +617,9 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
         match d {
             Word::Jump(tgt) => {
                 if env.io2ea(tgt) == 0 {
-                    h.bad_branch(c"JUMP", tgt, w);
+                    h.bad_branch("JUMP", tgt, w);
                     h.dump_around(off);
-                    h.resync(c"unmapped-JUMP", put);
+                    h.resync("unmapped-JUMP", put);
                     break;
                 }
                 if tgt == off {
@@ -619,20 +629,22 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
                 h.cf_push(b'J', off, tgt, put);
                 h.jump_taken(tgt);
                 l.side.jumped(off, at_edge);
-                if tgt < off {
-                    r.back_jumps.fetch_add(1, Ordering::Relaxed);
-                }
                 r.getoff.set(tgt);
+                if tgt < off {
+                    // After the new place: a title that sees the JUMP counted and then the old
+                    // place takes the walker for far into the lap it has yet to start.
+                    r.back_jumps.fetch_add(1, Ordering::Release);
+                }
                 // A title polling `get` sees the RSX leave a segment as soon as it does.
                 if !eq_put {
                     r.get_published.set(tgt);
-                    h.write32(ctl + 4, tgt);
+                    publish_get(h, ctl, tgt);
                 }
             }
             Word::Call(tgt) => {
                 if env.io2ea(tgt) == 0 {
-                    h.bad_branch(c"CALL", tgt, w);
-                    h.resync(c"unmapped-CALL", put);
+                    h.bad_branch("CALL", tgt, w);
+                    h.resync("unmapped-CALL", put);
                     break;
                 }
                 h.cf_push(
@@ -706,14 +718,34 @@ pub fn drain<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H) {
     let late = s.side_late_ms != 0 && budget < BUDGET && l.side.back(put).is_some();
     put = h.recycle(put, at_flip);
     let get = r.getoff.get();
-    h.drained(env.io2ea(get));
     let published = if eq_put { put } else { get };
     r.get_published.set(published);
-    h.write32(ctl + 4, published);
+    publish_get(h, ctl, published);
     h.publish_ref();
     if late {
         std::thread::sleep(std::time::Duration::from_millis(s.side_late_ms));
     }
+}
+
+/// Tells the title where the walker is. It may write over what lies before, so the walker's reads
+/// there come first: arm64 would let the store pass them.
+#[inline]
+fn publish_get<H: Host>(h: &mut H, control: u32, get: u32) {
+    fence(Ordering::Release);
+    h.write32(control + 4, get);
+}
+
+/// Whether `w`, found where a side block's JUMP back was, is a JUMP into the block put is in: the
+/// title went on at the start of its ring instead of at F.
+#[cold]
+fn enters_puts_block<H: Host>(h: &mut H, env: &Env, w: u32, put: u32) -> bool {
+    let Word::Jump(to) = decode(w) else {
+        return false;
+    };
+    leads_to(to, put, |io| match env.io2ea(io) {
+        0 => None,
+        ea => Some(h.read32(ea)),
+    })
 }
 
 /// Looks at the word at put, before a get of put lets the title reuse it.
@@ -731,16 +763,17 @@ fn note_side<H: Host>(l: &mut Local, h: &mut H, env: &Env, put: u32) {
 #[cold]
 fn park_here<H: Host>(r: &Regs, h: &mut H, off: u32, put: u32, ea: u32, w: u32) {
     if put != off {
-        let now = h.ms_now();
-        if r.park_off.get() != off || r.park_put.get() != put {
+        let now = h.ms_now().max(1);
+        let since = r.park_since.get();
+        if since == 0 || r.park_off.get() != off || r.park_put.get() != put {
             r.park_off.set(off);
             r.park_put.set(put);
             r.park_since.set(now);
-        } else if now.wrapping_sub(r.park_since.get()) >= h.park_grace_ms() && h.read32(ea) == w {
+        } else if now.wrapping_sub(since) >= h.park_grace_ms() && h.read32(ea) == w {
             // Re-read: an SPU job filling the hole may have landed since this pass read it.
-            r.park_off.set(0);
+            r.park_since.set(0);
             h.dump_around(off);
-            h.resync(c"jump-park", put);
+            h.resync("jump-park", put);
         }
     }
     r.park_pass.set(1);
@@ -786,8 +819,8 @@ fn semaphores<H: Host>(
                     note_side(l, h, env, put);
                 }
                 // A guest that sees the label must also see `get` past the command.
-                if env.get_eq_put == 0 {
-                    h.write32(ctl + 4, past);
+                if !env.get_eq_put {
+                    publish_get(h, ctl, past);
                 }
                 fence(Ordering::Release);
                 h.write32(la, v);
@@ -925,7 +958,7 @@ fn packet<H: Host>(
     subch: u32,
     incrementing: bool,
 ) {
-    let fast = env.fast_ok != 0 && subch == 0;
+    let fast = env.fast_ok && subch == 0;
     let (mut n, mut draws, mut clears) = (0u32, 0u32, 0u32);
     let data = off.wrapping_add(4);
     let hspan = if fast && count != 0 {
@@ -995,9 +1028,6 @@ fn packet<H: Host>(
 /// A data word with effects of its own, or on a subchannel other than 0.
 #[allow(clippy::too_many_arguments)]
 fn slow_word<H: Host>(s: &Settings, h: &mut H, env: &Env, subch: u32, m: u32, v: u32, end: u32) {
-    if subch != 0 {
-        h.park_subch(subch, m, v);
-    }
     // Subchannel 1: SET_OBJECT says which engine it drives; NV0039's methods are the copy
     // engine's.
     if subch == 1 {
@@ -1013,7 +1043,7 @@ fn slow_word<H: Host>(s: &Settings, h: &mut H, env: &Env, subch: u32, m: u32, v:
         return;
     }
     let full = (subch << 13) | m;
-    if env.engine != 0 {
+    if env.engine {
         h.engine_method(full, v);
     }
     // Driver methods (0xE9xx, 0xEBxx) need the subchannel bits back.
@@ -1021,9 +1051,7 @@ fn slow_word<H: Host>(s: &Settings, h: &mut H, env: &Env, subch: u32, m: u32, v:
         0xEB00 | 0xEB04 => h.queue_user_command(v),
         0xE920 | 0xE924 => h.set_flip_command(v & 7),
         // The subchannel is a binding slot: those the 2D path does not claim are 3D.
-        _ if subch == 0 || (subch == 1 && !s.subch1_2d) => {
-            h.method_3d(m, v, env.legacy_live != 0, end)
-        }
+        _ if subch == 0 || (subch == 1 && !s.subch1_2d) => h.method_3d(m, v, env.legacy_live, end),
         _ => h.method_2d(subch, m, v),
     }
 }
@@ -1044,7 +1072,7 @@ fn watchdogs<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H, put: u32
                     l.burned
                 );
             }
-            h.resync(c"circling", put);
+            h.resync("circling", put);
             l.burned = 0;
         }
     } else {
@@ -1089,187 +1117,13 @@ fn watchdogs<H: Host>(r: &Regs, l: &mut Local, s: &Settings, h: &mut H, put: u32
         l.stuck += 1;
         if l.stuck >= 8 {
             h.dump_around(get);
-            h.resync(c"stuck-get", put);
+            h.resync("stuck-get", put);
             l.stuck = 0;
         }
     } else {
         l.stuck = 0;
         l.stuck_last = get;
     }
-}
-
-/// The game's [`Host`]: C in `cellGcmSys.c` and the VM, called directly.
-pub struct CHost;
-
-unsafe extern "C" {
-    fn ph_gcm_walk_env(out: *mut Env) -> c_int;
-    fn ph_gcm_walk_read32(ea: u32) -> u32;
-    fn ph_gcm_walk_write32(ea: u32, v: u32);
-    fn ph_gcm_walk_span(ea: u32, n: u32) -> *const u8;
-    fn ps3_ms_now() -> u64;
-    // Rust (`rsx::writewatch`) where the write watch runs, C elsewhere.
-    fn rsx_ww_poll();
-    fn rsx_ww_poll_heap();
-    fn ph_gcm_walk_cf_push(kind: c_char, from: u32, to: u32, put: u32);
-    fn rsx_draw_engine_dispatch() -> *mut c_void;
-    fn rsx_dispatch_method(rsx: *mut c_void, m: u32, v: u32);
-    fn rsx_stats_add(methods: u32, draws: u32, clears: u32);
-    fn ph_gcm_walk_flip(w: u32, put: u32) -> c_int;
-    fn ph_gcm_walk_flips_written_off();
-    fn ph_gcm_walk_bad_branch(kind: *const c_char, tgt: u32, w: u32);
-    fn ph_gcm_walk_dump(off: u32);
-    fn ph_gcm_walk_resync(why: *const c_char, put: u32);
-    fn ph_gcm_walk_park_grace_ms() -> u64;
-    fn ph_gcm_walk_report_hold() -> c_int;
-    fn ph_gcm_walk_ft_now() -> u64;
-    fn ph_gcm_walk_ft_sema(off: u32, v: u32, t0: u64, t1: u64);
-    fn ph_gcm_walk_3d(m: u32, v: u32, legacy_live: c_int, end: u32);
-    fn ph_gcm_walk_vp_run(method: u32, ea: u32, count: u32) -> c_int;
-    fn rsx_draw_engine_methods(method: u32, be: *const u8, count: u32, incrementing: c_int);
-    fn rsx_draw_engine_method(m: u32, v: u32);
-    fn ph_gcm_walk_2d(subch: u32, m: u32, v: u32);
-    fn ph_gcm_walk_park_subch(subch: u32, m: u32, v: u32);
-    fn ph_gcm_walk_subch1_object(handle: u32);
-    fn ph_gcm_walk_nv0039(m: u32, v: u32) -> c_int;
-    fn ph_gcm_walk_user_command(v: u32);
-    fn cellGcmQueueUserCommand(v: u32);
-    fn cellGcmSetFlipCommand(buffer: u32) -> i32;
-    fn ph_gcm_walk_recycle(put: u32, stopped_at_flip: c_int) -> u32;
-    fn ph_gcm_walk_drained(ea: u32);
-    fn ph_gcm_walk_publish_ref();
-}
-
-// SAFETY (every call below): the C functions take plain values and are the ones the C loop
-// called, on the same thread under the same lock; pointers passed are valid for the call.
-impl Host for CHost {
-    fn begin(&mut self) -> Option<Env> {
-        let mut e = std::mem::MaybeUninit::<Env>::uninit();
-        // SAFETY: see the impl; it fills the struct when it returns non-zero.
-        (unsafe { ph_gcm_walk_env(e.as_mut_ptr()) } != 0).then(|| unsafe { e.assume_init() })
-    }
-    fn read32(&mut self, ea: u32) -> u32 {
-        unsafe { ph_gcm_walk_read32(ea) }
-    }
-    fn write32(&mut self, ea: u32, v: u32) {
-        unsafe { ph_gcm_walk_write32(ea, v) }
-    }
-    fn plain_span(&mut self, ea: u32, n: u32) -> *const u8 {
-        unsafe { ph_gcm_walk_span(ea, n) }
-    }
-    fn ms_now(&mut self) -> u64 {
-        unsafe { ps3_ms_now() }
-    }
-    fn ww_poll(&mut self) {
-        unsafe { rsx_ww_poll() }
-    }
-    fn ww_poll_heap(&mut self) {
-        unsafe { rsx_ww_poll_heap() }
-    }
-    fn cf_push(&mut self, kind: u8, from: u32, to: u32, put: u32) {
-        #[allow(clippy::cast_possible_wrap)]
-        unsafe {
-            ph_gcm_walk_cf_push(kind as c_char, from, to, put);
-        }
-    }
-    fn jump_taken(&mut self, tgt: u32) {
-        super::super::fifo_edge::jumps().push(tgt);
-    }
-    fn plain_run(&mut self, span: &[u8], io: u32, max_headers: u32, trace: &Trace) -> Option<Run> {
-        let rsx = unsafe { rsx_draw_engine_dispatch() };
-        if rsx.is_null() {
-            return None;
-        }
-        let slow: SlowFn = rsx_dispatch_method;
-        // SAFETY: `rsx` is the draw engine's live dispatch and `slow` its C handler; `trace`
-        // points into `ph_gcm_walker`.
-        let run = unsafe {
-            let mut d = Dispatch::new(rsx, slow);
-            fifo::plain_run(span, io, max_headers, &mut d, trace)
-        };
-        (run.bytes != 0).then_some(run)
-    }
-    fn stats_add(&mut self, methods: u32, draws: u32, clears: u32) {
-        unsafe { rsx_stats_add(methods, draws, clears) }
-    }
-    fn flip(&mut self, w: u32, put: u32) -> bool {
-        unsafe { ph_gcm_walk_flip(w, put) != 0 }
-    }
-    fn flips_written_off(&mut self) {
-        unsafe { ph_gcm_walk_flips_written_off() }
-    }
-    fn bad_branch(&mut self, kind: &CStr, tgt: u32, w: u32) {
-        unsafe { ph_gcm_walk_bad_branch(kind.as_ptr(), tgt, w) }
-    }
-    fn dump_around(&mut self, off: u32) {
-        unsafe { ph_gcm_walk_dump(off) }
-    }
-    fn resync(&mut self, why: &CStr, put: u32) {
-        unsafe { ph_gcm_walk_resync(why.as_ptr(), put) }
-    }
-    fn park_grace_ms(&mut self) -> u64 {
-        unsafe { ph_gcm_walk_park_grace_ms() }
-    }
-    fn report_hold(&mut self) -> bool {
-        unsafe { ph_gcm_walk_report_hold() != 0 }
-    }
-    fn ft_now(&mut self) -> u64 {
-        unsafe { ph_gcm_walk_ft_now() }
-    }
-    fn ft_sema(&mut self, off: u32, v: u32, t0: u64, t1: u64) {
-        unsafe { ph_gcm_walk_ft_sema(off, v, t0, t1) }
-    }
-    fn method_3d(&mut self, m: u32, v: u32, legacy_live: bool, end: u32) {
-        unsafe { ph_gcm_walk_3d(m, v, c_int::from(legacy_live), end) }
-    }
-    fn vp_run(&mut self, method: u32, ea: u32, count: u32) -> bool {
-        unsafe { ph_gcm_walk_vp_run(method, ea, count) != 0 }
-    }
-    fn engine_methods(&mut self, method: u32, be: &[u8], count: u32, incrementing: bool) {
-        unsafe { rsx_draw_engine_methods(method, be.as_ptr(), count, c_int::from(incrementing)) }
-    }
-    fn engine_method(&mut self, m: u32, v: u32) {
-        unsafe { rsx_draw_engine_method(m, v) }
-    }
-    fn method_2d(&mut self, subch: u32, m: u32, v: u32) {
-        unsafe { ph_gcm_walk_2d(subch, m, v) }
-    }
-    fn park_subch(&mut self, subch: u32, m: u32, v: u32) {
-        unsafe { ph_gcm_walk_park_subch(subch, m, v) }
-    }
-    fn subch1_object(&mut self, handle: u32) {
-        unsafe { ph_gcm_walk_subch1_object(handle) }
-    }
-    fn nv0039(&mut self, m: u32, v: u32) -> bool {
-        unsafe { ph_gcm_walk_nv0039(m, v) != 0 }
-    }
-    fn user_command(&mut self, v: u32) {
-        unsafe { ph_gcm_walk_user_command(v) }
-    }
-    fn queue_user_command(&mut self, v: u32) {
-        unsafe { cellGcmQueueUserCommand(v) }
-    }
-    fn set_flip_command(&mut self, buffer: u32) {
-        unsafe {
-            cellGcmSetFlipCommand(buffer);
-        }
-    }
-    fn recycle(&mut self, put: u32, stopped_at_flip: bool) -> u32 {
-        unsafe { ph_gcm_walk_recycle(put, c_int::from(stopped_at_flip)) }
-    }
-    fn drained(&mut self, ea: u32) {
-        unsafe { ph_gcm_walk_drained(ea) }
-    }
-    fn publish_ref(&mut self) {
-        unsafe { ph_gcm_walk_publish_ref() }
-    }
-}
-
-/// `void ph_gcm_walk(void)`: one drain pass (`cellGcm_rsx_process_fifo`, under the FIFO lock).
-#[unsafe(no_mangle)]
-pub extern "C" fn ph_gcm_walk() {
-    static LOCAL: Mutex<Local> = Mutex::new(Local::new());
-    let mut l = LOCAL.lock().unwrap_or_else(PoisonError::into_inner);
-    drain(&ph_gcm_walker.0, &mut l, &Settings::get(), &mut CHost);
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::items::{self, Act, Device, Host, Item, Page, Sub};
+use super::words::{fill, joined, tr, tr_text};
 use crate::host_cheats;
 
 /// What a press on a pad, a key or a button on the screen means here.
@@ -173,20 +174,27 @@ fn save_age(now: SystemTime) -> Option<u64> {
 
 /// "12 minutes ago".
 fn ago(min: u64) -> String {
-    let some = |n: u64, one: &str| format!("{n} {one}{} ago", if n == 1 { "" } else { "s" });
+    let some = |n: u64, [one, more]: [&'static str; 2]| {
+        fill(if n == 1 { one } else { more }, &[&n.to_string()])
+    };
     match min {
-        0 => "less than a minute ago".into(),
-        1..60 => some(min, "minute"),
-        60..1440 => some(min / 60, "hour"),
-        _ => some(min / 1440, "day"),
+        0 => tr("less than a minute ago").into(),
+        1..60 => some(min, ["{} minute ago", "{} minutes ago"]),
+        60..1440 => some(min / 60, ["{} hour ago", "{} hours ago"]),
+        _ => some(min / 1440, ["{} day ago", "{} days ago"]),
     }
 }
 
 /// Where a restart or quitting leaves the player.
-fn last_save(age: Option<u64>) -> String {
+fn last_save(age: Option<u64>, quit: bool) -> String {
+    let back = if quit {
+        "Next time you'll be back at your last save, {}."
+    } else {
+        "You'll be back at your last save, {}."
+    };
     age.map_or_else(
-        || "There is no save yet: you would start over.".into(),
-        |m| format!("You'll be back at your last save, {}.", ago(m)),
+        || tr("There is no save yet: you would start over.").into(),
+        |m| fill(back, &[&ago(m)]),
     )
 }
 
@@ -224,9 +232,9 @@ fn row(h: &dyn Host, f: &From, armed: Option<Armed>, taken: &Taken) -> Row {
     };
     let mut r = Row {
         kind: Kind::Note,
-        label: it.label.into(),
+        label: tr(it.label).into(),
         value: String::new(),
-        help: it.help.into(),
+        help: tr(it.help).into(),
         changed: false,
         live: true,
         warn: false,
@@ -236,7 +244,7 @@ fn row(h: &dyn Host, f: &From, armed: Option<Armed>, taken: &Taken) -> Row {
         Act::Open(_) => r.kind = Kind::Open,
         Act::Run(_) => {
             r.kind = Kind::Do;
-            r.value = items::saying(it.key).unwrap_or_default();
+            r.value = tr_text(&items::saying(it.key).unwrap_or_default());
         }
         Act::Note => {
             let sure = match it.key {
@@ -245,14 +253,9 @@ fn row(h: &dyn Host, f: &From, armed: Option<Armed>, taken: &Taken) -> Row {
                 _ => return r,
             };
             r.kind = Kind::Do;
-            let back = last_save(save_age(SystemTime::now()));
-            r.help = if it.key == QUIT {
-                back.replace("You'll be back at", "Next time you'll be back at")
-            } else {
-                back
-            };
+            r.help = last_save(save_age(SystemTime::now()), it.key == QUIT);
             if armed == sure {
-                r.value = "Press again".into();
+                r.value = tr("Press again").into();
             }
         }
         Act::Setting | Act::Game { .. } => {
@@ -265,12 +268,12 @@ fn row(h: &dyn Host, f: &From, armed: Option<Armed>, taken: &Taken) -> Row {
                 exact.or_else(|| nearest(&all, n).filter(|_| it.bar))
             });
             r.value = match (&now, at) {
-                (_, Some(i)) => all[i].1.clone(),
-                (Some(v), None) if !it.bundle.is_empty() && v.is_empty() => "Custom".into(),
+                (_, Some(i)) => tr_text(&all[i].1),
+                (Some(v), None) if !it.bundle.is_empty() && v.is_empty() => tr("Custom").into(),
                 (Some(v), None) => v.clone(),
                 (None, None) => {
                     r.live = false;
-                    r.help = and(it.help, "It can be changed once a game is loaded.");
+                    r.help = and(tr(it.help), tr("It can be changed once a game is loaded."));
                     "–".into()
                 }
             };
@@ -278,9 +281,9 @@ fn row(h: &dyn Host, f: &From, armed: Option<Armed>, taken: &Taken) -> Row {
                 r.kind = Kind::Bar(at.unwrap_or(0) as f32 / (all.len() - 1) as f32);
             }
             if let Some((_, why)) = items::held(h, it.key) {
-                (r.live, r.help) = (false, why.into());
+                (r.live, r.help) = (false, tr(why).into());
             } else if it.restart {
-                r.help = and(&r.help, "Changes after a restart.");
+                r.help = and(&r.help, tr("Changes after a restart."));
             }
         }
     }
@@ -301,8 +304,8 @@ fn cheat_row(id: i32) -> Row {
         .unwrap_or(&host_cheats::ROWS[0]);
     Row {
         kind,
-        label: label.into(),
-        value: host_cheats::value(id).unwrap_or_default(),
+        label: tr(label).into(),
+        value: tr_text(&host_cheats::value(id).unwrap_or_default()),
         help: String::new(),
         changed: false,
         live: true,
@@ -382,7 +385,7 @@ fn clashes(all: &[Use], it: &Item) -> Vec<&'static str> {
 
 /// A key's name as a player reads it.
 fn key_name(k: &str) -> String {
-    match k.to_ascii_lowercase().as_str() {
+    let name = match k.to_ascii_lowercase().as_str() {
         "mouse1" => "Left click",
         "mouse2" => "Middle click",
         "mouse3" => "Right click",
@@ -392,9 +395,9 @@ fn key_name(k: &str) -> String {
         "wheeldown" => "Wheel down",
         "return" => "Enter",
         "escape" => "Esc",
-        _ => k,
-    }
-    .into()
+        _ => return k.into(),
+    };
+    tr(name).into()
 }
 
 fn bind_row(h: &dyn Host, it: &Item, d: Device, taken: &Taken, r: &mut Row) {
@@ -404,19 +407,21 @@ fn bind_row(h: &dyn Host, it: &Item, d: Device, taken: &Taken, r: &mut Row) {
     (r.kind, r.value) = match d {
         Device::Keys => {
             let names: Vec<String> = all.iter().map(|k| key_name(k)).collect();
-            (Kind::Keys, names.join(" or "))
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            (Kind::Keys, joined(&names, "{} or {}"))
         }
         Device::Pad => (Kind::Buttons, all.join(",")),
     };
     if all.is_empty() {
-        (r.kind, r.value) = (Kind::Keys, "None".into());
+        (r.kind, r.value) = (Kind::Keys, tr("None").into());
     }
     let also = clashes(taken.of(h, d), it);
     r.warn = !also.is_empty() || all.is_empty();
     if !also.is_empty() {
-        r.help = format!("Also used for {}.", also.join(" and "));
+        let also: Vec<&str> = also.into_iter().map(tr).collect();
+        r.help = fill("Also used for {}.", &[&joined(&also, "{} and {}")]);
     } else if all.is_empty() {
-        r.help = "Nothing does this now.".into();
+        r.help = tr("Nothing does this now.").into();
     }
 }
 
@@ -513,7 +518,7 @@ pub(super) fn rows_at(
                 return None;
             }
             if here.is_some() && i == p.sel {
-                (r.kind, r.value) = (Kind::Keys, "Press one...".into());
+                (r.kind, r.value) = (Kind::Keys, tr("Press one...").into());
             }
             Some((i, r, item))
         })
@@ -555,36 +560,40 @@ pub fn view(h: &dyn Host) -> View {
     let sel = settle(p.sel, &rows, waiting);
     if let (Some(d), Some(r)) = (ask, rows.get_mut(sel)) {
         let what = match d {
-            Device::Keys => "a key or mouse button",
-            Device::Pad => "a button on the controller",
+            Device::Keys => "Press a key or mouse button for {}, or wait to leave it.",
+            Device::Pad => "Press a button on the controller for {}, or wait to leave it.",
         };
-        r.help = format!("Press {what} for {}, or wait to leave it.", r.label);
-        (r.kind, r.value, r.warn) = (Kind::Keys, "Press one...".into(), false);
+        r.help = fill(what, &[&r.label]);
+        (r.kind, r.value, r.warn) = (Kind::Keys, tr("Press one...").into(), false);
     }
     let help = if p.armed == Some(Armed::ResetPage) {
-        format!(
+        fill(
             "Every setting on {} goes back to how the game comes. Press again.",
-            p.sub.map_or(p.page.name(), Sub::name)
+            &[tr(p.sub.map_or(p.page.name(), Sub::name))],
         )
     } else {
         rows.get(sel).map_or_else(String::new, |r| r.help.clone())
     };
     let note = if p.armed == Some(Armed::Restart) && p.page != Page::Quit {
         age.map_or_else(
-            || "There is no save yet. Press again to restart.".into(),
-            |m| format!("Your last save was {}. Press again to restart.", ago(m)),
+            || tr("There is no save yet. Press again to restart.").into(),
+            |m| fill("Your last save was {}. Press again to restart.", &[&ago(m)]),
         )
     } else {
-        format!(
-            "{waiting} change{} waiting. {}",
-            if waiting == 1 { " is" } else { "s are" },
-            last_save(age)
-        )
+        let one = if waiting == 1 {
+            "{} change is waiting. {}"
+        } else {
+            "{} changes are waiting. {}"
+        };
+        fill(one, &[&waiting.to_string(), &last_save(age, false)])
     };
-    let saved = age.map_or_else(|| "No save yet".into(), |m| format!("Last save {}", ago(m)));
+    let saved = age.map_or_else(
+        || tr("No save yet").into(),
+        |m| fill("Last save {}", &[&ago(m)]),
+    );
     View {
         saved: if p.armed == Some(Armed::Restart) {
-            format!("{saved}: press again")
+            fill("{}: press again", &[&saved])
         } else {
             saved
         },

@@ -129,7 +129,7 @@ fn ground_at(ground: &[[f32; 3]], x: f32, z: f32) -> Option<f32> {
         sum = w.mul_add(y, sum);
         wsum += w;
     }
-    (wsum > 0.0 && sum.is_finite()).then(|| sum / wsum)
+    (wsum > 0.0 && sum.is_finite()).then_some(sum / wsum)
 }
 
 /// `m` with `s.copies` turned and moved copies of each of its plants added. `seed` picks the

@@ -32,7 +32,7 @@ Porting a PS3 game with ps3recomp is a **per-game project**. Unlike emulation (w
 
 - A legally obtained copy of the PS3 game
 - Decryption keys or a fSELF version of the game binary
-- Python 3.10+ for the recompiler tools
+- Rust, for the recompiler tools (`ps3-tools`)
 - CMake 3.20+, Ninja and a C17/C++20 compiler
 - SDL2 on Linux and macOS
 - RPCS3 as a reference (for testing and behavior verification)
@@ -82,8 +82,8 @@ This tells you which HLE modules the game needs most.
 Cross-reference the game's imports against [MODULE_STATUS.md](MODULE_STATUS.md):
 
 ```bash
-# After ELF analysis
-python tools/prx_analyzer.py game/EBOOT.ELF --stubs
+# analysis/EBOOT.imports.json lists every import's library and NID
+ps3-tools ppu-loader game/EBOOT.ELF -o analysis/
 ```
 
 If coverage is 95%+, the game is a good candidate.
@@ -98,23 +98,11 @@ PS3 game binaries are encrypted in SELF (Signed ELF) format. You need a decrypte
 
 **Option A: fSELF (fake SELF)**
 - Some development/debug versions of games use fSELF which can be trivially "decrypted"
-- The elf_parser tool handles fSELF automatically
 
 **Option B: RPCS3 Decryption**
 - RPCS3 can dump decrypted ELFs when loading a game
 - Enable "Dump Executable" in RPCS3 debug settings
 - Look for the decrypted file in RPCS3's cache directory
-
-**Option C: ps3recomp's fSELF rebuilder**
-
-Only for **debug / prototype** fSELF binaries, which are unencrypted — this
-rebuilds the original ELF without keys. A retail `EBOOT.BIN` is encrypted and
-needs Option A or B.
-
-```bash
-python tools/unfself.py EBOOT.BIN --output game/EBOOT.ELF
-python tools/unfself.py EBOOT.BIN --info      # describe it, write nothing
-```
 
 ### Required Files
 
@@ -132,20 +120,12 @@ python tools/unfself.py EBOOT.BIN --info      # describe it, write nothing
 
 ### ELF Analysis
 
-`elf_parser.py` writes JSON to **stdout** — it has no `--output`; redirect it.
-
 ```bash
-mkdir -p analysis
-python tools/elf_parser.py game/EBOOT.ELF --all      > analysis/elf_info.json
-python tools/elf_parser.py game/EBOOT.ELF --imports  > analysis/imports.json
-python tools/elf_parser.py game/EBOOT.ELF --exports  > analysis/exports.json
+ps3-tools ppu-loader game/EBOOT.ELF -o analysis/
 ```
 
-The flags select what to report:
-- *(default)* — header, entry point, architecture
-- `--imports` — imported functions (module + NID)
-- `--exports` — exported symbols (if any)
-- `--sections` / `--segments` / `--relocs`, or `--all` for everything
+It prints the entry point, TOC, segments, function count and imports per library, and writes
+the same as JSON (Phase 4 lists the files).
 
 ### Key Questions to Answer
 
@@ -159,13 +139,10 @@ The flags select what to report:
 
 ### NID Resolution
 
-```bash
-# Resolve the NIDs your imports dump listed (one hex NID per line):
-python tools/nid_database.py --batch analysis/nids.txt --json > resolved.json
-python tools/nid_database.py --lookup 0xAB8B4DA4        # or one at a time
-```
+`gen-hle-nids` writes a table of every NID this runtime implements, with its name. The NIDs in
+`analysis/EBOOT.imports.json` that are not in it need a stub or an implementation.
 
-Review the output for unresolved NIDs. For each one:
+For each one:
 - Check RPCS3 for the function name
 - Determine if it's critical or can be stubbed
 - Add it to the game's stubs.cpp if needed
@@ -176,24 +153,24 @@ Review the output for unresolved NIDs. For each one:
 
 ### Function Detection
 
-Stage 1 of the pipeline. `ppu_loader.py` reads the `.opd` table — the PS3's own
+Stage 1 of the pipeline. `ps3-tools ppu-loader` reads the `.opd` table — the PS3's own
 list of function descriptors — and writes the function boundaries, the firmware
 import table, the segment manifest and the entry/TOC pair in one pass:
 
 ```bash
-python tools/ppu_loader.py game/EBOOT.ELF -o analysis/
+ps3-tools ppu-loader game/EBOOT.ELF -o analysis/
 #   analysis/EBOOT.functions.json   [{start,end,toc,opd}]
 #   analysis/EBOOT.imports.json     [{library,nid,stub}]   <- Phase 5 needs this
 #   analysis/EBOOT.image.json       PT_LOAD manifest
 #   analysis/EBOOT.loader.json      entry OPD -> (code, toc), module TOC
 ```
 
-`find_functions.py` is the heuristic scanner — prologue, leaf and branch-target
+`ps3-tools find-functions` is the heuristic scanner — prologue, leaf and branch-target
 detection — for what the OPD does not cover. `--seed-json` merges in the
 loader's list rather than starting over:
 
 ```bash
-python tools/find_functions.py game/EBOOT.ELF \
+ps3-tools find-functions game/EBOOT.ELF \
     --seed-json analysis/EBOOT.functions.json --output analysis/functions.json
 ```
 
@@ -205,17 +182,15 @@ Review the function list:
 ### Full Disassembly
 
 ```bash
-python tools/ppu_disasm.py game/EBOOT.ELF \
-    --functions analysis/functions.json \
-    --annotate \
-    --output disasm/
+ps3-tools ppu-disasm game/EBOOT.ELF \
+    > disasm.txt
 ```
 
 ### SPU Program Detection
 
 If the game uses SPU programs:
 ```bash
-python tools/extract_spu_images.py game/EBOOT.ELF --output spu_programs/
+ps3-tools extract-spu-images game/EBOOT.ELF --output spu_programs/
 ```
 
 SPU ELF segments are embedded within the main PPU ELF. Each one needs separate analysis.
@@ -229,7 +204,7 @@ SPU ELF segments are embedded within the main PPU ELF. Each one needs separate a
 The lifter takes the **ELF**, not the disassembly listing:
 
 ```bash
-python tools/ppu_lifter.py game/EBOOT.ELF \
+ps3-tools ppu-lifter game/EBOOT.ELF \
     --functions analysis/EBOOT.functions.json \
     --hle-stubs analysis/EBOOT.imports.json \
     --output recomp/
@@ -253,9 +228,8 @@ makes lands on a raw instruction word:
 ### SPU Code Lifting (if applicable)
 
 ```bash
-# spu_disasm writes to stdout; redirect it
-python tools/spu_disasm.py spu_programs/spu_0.elf > spu_disasm/spu_0.txt
-# SPU lifter generates similar C output for each SPU program
+# Lift one image, with function discovery
+ps3-tools spu-lifter --auto-functions spu_programs/spu_0.elf --output spu/spu_0
 ```
 
 ### HLE handler table
@@ -265,7 +239,7 @@ game's firmware imports to this runtime's HLE implementations, and that is a
 separate generated file:
 
 ```bash
-python tools/gen_hle_nids.py --all --out src/gen/ppu_hle_nids.cpp
+ps3-tools gen-hle-nids --all --out src/gen/ppu_hle_nids.cpp
 ```
 
 Compile it into the port. It defines `ppu_hle_register_all()`, which
@@ -464,7 +438,7 @@ RSX graphics is the hardest part of any PS3 port. The game writes NV47xx GPU com
 - Display buffer registration, flip and VBlank callbacks
 - Timestamps and report data
 
-**RSX Command Processor** (`libs/video/rsx_commands.h/.c`):
+**RSX Command Processor** (`crates/runtime/src/rsx/commands`, `libs/video/rsx_commands.h`):
 - NV47xx FIFO command buffer parsing (type 0 increasing, type 2 non-increasing)
 - State tracking: surfaces, viewport, scissor, clear, blend, depth/stencil, cull, color mask, alpha test
 - Texture state: 16 units with offset/format/address/filter/rect
@@ -473,10 +447,8 @@ RSX graphics is the hardest part of any PS3 port. The game writes NV47xx GPU com
 - Draw dispatch: draw_arrays, draw_indexed
 - Backend callback interface (`rsx_backend`) with 12 dispatch points
 
-**Null backend** (`libs/video/rsx_null_backend.h/.c`):
-- Win32 window creation
-- Displays RSX clear color via GDI
-- FPS counter and debug overlay
+**Null backend** (`crates/runtime/src/rsx/null.rs`):
+- Headless: no window, nothing drawn
 - Proves command flow works before implementing a real backend
 
 **What's NOT done yet:**
@@ -569,9 +541,9 @@ void hle_spu_audio_mixer(spu_context* ctx)
 When the HLE route does not fit (custom compute, or code you would rather run
 than rewrite), lift the SPU programs and let the runtime execute them.
 
-**Lifting.** `tools/extract_spu_images.py <ppu_elf> --output DIR` writes every
-embedded SPU ELF it finds. `tools/spu_lifter.py` lifts one image to C
-(`spu_recomp.c` / `spu_recomp.h`); `tools/build_spu_workloads.py` lifts a whole
+**Lifting.** `ps3-tools extract-spu-images <ppu_elf> --output DIR` writes every
+embedded SPU ELF it finds. `ps3-tools spu-lifter` lifts one image to C
+(`spu_recomp.c` / `spu_recomp.h`); `ps3-tools build-spu-workloads` lifts a whole
 directory (`--images DIR --lifted OUTDIR --out spu_workloads.c --constructor`)
 or discovers the images itself (`--input FILE`, repeatable), giving each image
 its own symbol prefix so they link together. The project template does this at
@@ -588,14 +560,12 @@ up by that fingerprint, so a table generated from a different release of the
 game never matches.
 
 **Job modules.** SPURS job modules that are streamed into local store are not
-separate ELFs, so `extract_spu_images.py` does not find them. Depending on the
-title they sit in the PPU binary's data, in the title's data files
-(`tools/extract_jobmods.py` handles modules in zlib streams inside SDATA
-archives), or exist only at run time: `SPU_DUMP_MISS=<dir>` writes every SPU
+separate ELFs, so `ps3-tools extract-spu-images` does not find them. Depending on the
+title they sit in the PPU binary's data, in the title's data files, or exist only at run time: `SPU_DUMP_MISS=<dir>` writes every SPU
 image the runtime does not recognise to a file, one per fingerprint
-(`runtime/spu/spu_workload.c`). Lift the raw `.bin` files with
-`tools/lift_jobmods.py --jobmods DIR --out OUTDIR`, which also writes
-`jobmods_register.c`. Job modules are keyed differently from ELF images: each
+(`runtime/spu/spu_workload.c`). Wrap each raw
+`.bin` file with `ps3-tools wrap-spu-elf`, lift it with `ps3-tools spu-lifter` and register its
+functions from the port. Job modules are keyed differently from ELF images: each
 registers its lifted functions under its own image id and the module's first 16
 bytes, which are matched when the module is streamed into the job code buffer.
 `--merge-chunks` (added in PR #386) passes through to the lifter and emits each

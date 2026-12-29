@@ -1,6 +1,6 @@
 //! sysPrxForUser: the C library calls the lifted libsre makes, and the end of the process.
 //!
-//! The lightweight mutexes and conditions of the same library are in `ppu_sysprx.cpp`.
+//! The lightweight mutexes and conditions of the same library are in `ppu/sysprx.rs`.
 
 #![allow(non_snake_case, reason = "the firmware's names")]
 

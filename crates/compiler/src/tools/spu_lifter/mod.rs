@@ -36,6 +36,19 @@ use super::spu_functions::is_resuming_stop_code;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+/// Whether `[start, end)` is a halt (`br .`): NOPs and an unconditional branch back into itself.
+fn is_halt_loop(insns: &[Insn], start: u32, end: u32) -> bool {
+    let lo = insns.partition_point(|i| i.addr < start);
+    let hi = insns.partition_point(|i| i.addr < end);
+    let body = &insns[lo..hi.max(lo)];
+    body.iter()
+        .all(|i| matches!(i.mn, M::Nop | M::Lnop | M::Br | M::Bra))
+        && body.last().is_some_and(|last| {
+            matches!(last.mn, M::Br | M::Bra)
+                && branch_target(last).is_some_and(|t| start <= t && t < end)
+        })
+}
+
 /// One lifted C function: a guest function, a `--regions` region (static, entered by
 /// address) or a region's per-entry stub.
 #[derive(Clone, Debug, Default)]
@@ -539,12 +552,7 @@ impl Lifter {
                 func.body.push(format!("    {{ {} }}", self.tramp(end)));
             }
             // An infinite no-op self-loop (the SPU `br .` halt idiom) aborts instead.
-            if body_insns
-                .iter()
-                .all(|i| matches!(i.mn, M::Nop | M::Lnop | M::Br | M::Bra))
-                && matches!(last.mn, M::Br | M::Bra)
-                && branch_target(last).is_some_and(in_range)
-            {
+            if is_halt_loop(insns, start, end) {
                 func.body = vec![
                     "    /* infinite no-op self-loop (SPU halt idiom) -> abort */".into(),
                     "    spu_halt(ctx); return;".into(),

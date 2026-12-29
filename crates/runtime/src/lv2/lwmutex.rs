@@ -2,7 +2,7 @@
 //!
 //! Ported from ps3recomp's `runtime/ppu/ppu_sysprx.cpp` (MIT, see CREDITS.md), with the hand-off
 //! on unlock from ps3recomp #822 (restored by #847). The guest structure (owner, recursion count)
-//! stays in guest memory and is written by the C handlers; this is only the lock under it.
+//! stays in guest memory and is written by its handlers (`ppu/sysprx.rs`); this is only the lock under it.
 //!
 //! Slots live in a fixed open-addressed table keyed by the guest address, as before: a lookup is
 //! lock-free, an insert takes the table lock, and a destroyed lwmutex leaves a tombstone that the
@@ -18,7 +18,7 @@
 //! parks its own thread.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -33,17 +33,6 @@ const TOMB: u32 = u32::MAX;
 const FREE: u32 = 0;
 const HELD: u32 = 1;
 const QUEUED: u32 = 2;
-
-/// Who holds a lock and since when, for `PS3_LWMUTEX_TRACE`'s convoy log. Written and read only
-/// by the C handlers (relaxed: it's a diagnostic). Laid out as the C `struct ph_lwm_trace`.
-#[repr(C)]
-#[derive(Debug)]
-pub struct Trace {
-    pub holder: AtomicI64,
-    pub acq_us: AtomicI64,
-    pub acq_fences: AtomicI64,
-    pub acq_cpu_us: AtomicU64,
-}
 
 /// A thread waiting for a lock. Granted is set, under the queue lock, by the release that hands
 /// the lock to it.
@@ -65,7 +54,6 @@ pub struct Slot {
     addr: AtomicU32,
     state: AtomicU32,
     queue: Mutex<Queue>,
-    trace: Trace,
 }
 
 impl Slot {
@@ -74,12 +62,6 @@ impl Slot {
             addr: AtomicU32::new(0),
             state: AtomicU32::new(FREE),
             queue: Mutex::new(None),
-            trace: Trace {
-                holder: AtomicI64::new(0),
-                acq_us: AtomicI64::new(0),
-                acq_fences: AtomicI64::new(0),
-                acq_cpu_us: AtomicU64::new(0),
-            },
         }
     }
 
@@ -193,11 +175,6 @@ impl Slot {
         drop(q);
         w.thread.unpark();
     }
-
-    /// The slot's trace record.
-    pub const fn trace(&self) -> &Trace {
-        &self.trace
-    }
 }
 
 static TABLE: [Slot; SLOTS] = [const { Slot::new() }; SLOTS];
@@ -260,7 +237,6 @@ pub fn slot(addr: u32) -> Option<&'static Slot> {
     }
     let s = free?;
     s.state.store(FREE, Ordering::Relaxed);
-    s.trace.holder.store(0, Ordering::Relaxed);
     // Release: a lookup that sees the address sees the reset slot.
     s.addr.store(addr, Ordering::Release);
     Some(s)
@@ -287,65 +263,6 @@ pub fn forget(addr: u32) {
             s.state.store(FREE, Ordering::Release);
         }
         break;
-    }
-}
-
-pub mod ffi {
-    //! The C side (`runtime/ppu/ppu_sysprx.cpp`). A slot is an opaque `PhLwm*` that stays valid
-    //! for the life of the process. Nothing here panics.
-    use super::{Slot, Trace, find, forget, slot};
-    use std::time::Duration;
-
-    /// `PhLwm* ph_lwm_slot(uint32_t addr)`: the lock of the lwmutex at `addr`, made free if it
-    /// has none; null for address 0 or a full table.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_lwm_slot(addr: u32) -> *const Slot {
-        slot(addr).map_or(std::ptr::null(), std::ptr::from_ref)
-    }
-
-    /// `struct ph_lwm_trace* ph_lwm_find_trace(uint32_t addr)`: the trace record of the
-    /// lwmutex at `addr` if it has a lock (none is made), else null.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_lwm_find_trace(addr: u32) -> *const Trace {
-        find(addr).map_or(std::ptr::null(), |s| std::ptr::from_ref(s.trace()))
-    }
-
-    /// `void ph_lwm_forget(uint32_t addr)`: retires a destroyed lwmutex's lock if it is free.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_lwm_forget(addr: u32) {
-        forget(addr);
-    }
-
-    /// `int ph_lwm_try(PhLwm* sl)`: 1 if the free lock was taken, else 0.
-    ///
-    /// # Safety
-    /// `sl` came from `ph_lwm_slot`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ph_lwm_try(sl: *const Slot) -> i32 {
-        // SAFETY: the caller's contract; slots are statics.
-        i32::from(unsafe { &*sl }.try_lock())
-    }
-
-    /// `int ph_lwm_acquire(PhLwm* sl, uint64_t timeout_us)`: takes the lock, waiting at most
-    /// `timeout_us` (0 waits for good). 1 taken, 0 timed out.
-    ///
-    /// # Safety
-    /// `sl` came from `ph_lwm_slot`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ph_lwm_acquire(sl: *const Slot, timeout_us: u64) -> i32 {
-        let t = (timeout_us != 0).then(|| Duration::from_micros(timeout_us));
-        // SAFETY: the caller's contract; slots are statics.
-        i32::from(unsafe { &*sl }.lock(t))
-    }
-
-    /// `void ph_lwm_release(PhLwm* sl)`: releases the lock, handing it to the oldest waiter.
-    ///
-    /// # Safety
-    /// `sl` came from `ph_lwm_slot`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ph_lwm_release(sl: *const Slot) {
-        // SAFETY: the caller's contract; slots are statics.
-        unsafe { &*sl }.unlock();
     }
 }
 
@@ -439,11 +356,18 @@ mod tests {
         assert!(s.try_lock());
         let got = Arc::new(AtomicU32::new(0));
         let g = Arc::clone(&got);
+        let tried = Arc::new(AtomicU32::new(0));
+        let t = Arc::clone(&tried);
         let w = thread::spawn(move || {
             let s = slot(0x1000_0030).unwrap();
             // No timeout: one that ran out on a loaded machine left the queue and let the holder relock.
             assert!(s.lock(None));
             g.store(1, Ordering::SeqCst);
+            // Kept until the holder has tried: a waiter that was done with the lock before that
+            // left it free, and the holder that then got it had starved nobody.
+            while t.load(Ordering::SeqCst) == 0 {
+                crate::platform::yield_now();
+            }
             s.unlock();
         });
         while s.queue().as_ref().is_none_or(|q| q.is_empty()) {
@@ -459,6 +383,7 @@ mod tests {
                 break;
             }
         }
+        tried.store(1, Ordering::SeqCst);
         assert_eq!(relocked_while_waiting, 0, "the unlock handed the lock over");
         w.join().unwrap();
         assert_eq!(got.load(Ordering::SeqCst), 1);

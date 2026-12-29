@@ -223,12 +223,8 @@ typedef struct spu_context {
 
     /* 256 KB local store, 16-byte aligned, addressed through `ls`.
      *
-     * Indirect because a RAW SPU's local store is not private: lv2 maps it into
-     * the process at 0xE0000000 + n*0x100000, and the PPU writes the SPU's code
-     * and its command buffers there WHILE IT RUNS (runtime/spu/spu_raw.c). Such
-     * a context points `ls` straight at guest memory; every other context points
-     * it at ls_store, so no other path changes -- ctx->ls[i], &ctx->ls[i] and
-     * ctx->ls + n all still compile and mean the same thing.
+     * Indirect from when raw SPUs were run, whose local store is guest memory. Every
+     * context points it at ls_store now.
      *
      * A context memset without spu_context_init would leave this NULL.
      * spurs_policy.c memsets and calls the init immediately after; keep it so. */
@@ -469,8 +465,8 @@ typedef struct spu_context {
      * a fixed image). Upstream's reloc_delta/canon registration is separate. */
     uint32_t ls_delta;
 
-    /* Set by another host thread to stop this SPU from outside: a raw SPU's
-     * PPU writing SPU_RunCntl = 0 (spu_raw.c). Lifted code never looks at it;
+    /* Set by another host thread to stop this SPU from outside: an lv2
+     * SPU thread's group being terminated (spu::lifted_thread). Lifted code never looks at it;
      * the channel layer does, at every rdch/rchcnt and inside its blocking
      * waits, and halts the SPU there (spu_halt). Cleared by spu_context_init. */
     volatile int stop_request;
@@ -707,8 +703,7 @@ static SPU_NOINLINE_COLD void spu_ls_read_probe(const spu_context* ctx, uint32_t
 
 /* SPU_LS_IN_CONTEXT=1 (a port's lifted sources, per TU): the 128-bit
  * local-store accesses address ctx->ls_store instead of through ctx->ls.
- * Both name the same bytes unless a raw SPU repointed ls at guest memory
- * (spu_raw.c refuses that in a build that set this). Through the pointer, the
+ * Both name the same bytes. Through the pointer, the
  * compiler cannot tell a local-store store from a store to the register file
  * (ls points into the context), so after every stqd it reloaded ctx->ls and
  * every register the loop carries; at a constant offset from ctx, masked to
@@ -718,8 +713,6 @@ static SPU_NOINLINE_COLD void spu_ls_read_probe(const spu_context* ctx, uint32_t
 #endif
 #if SPU_LS_IN_CONTEXT
 #define SPU_LS_BASE(ctx) ((ctx)->ls_store)
-/* Weak, one per program: tells spu_raw.c that lifted code was built this way. */
-SPU_GATE int g_spu_ls_in_context = 1;
 #else
 #define SPU_LS_BASE(ctx) ((ctx)->ls)
 #endif

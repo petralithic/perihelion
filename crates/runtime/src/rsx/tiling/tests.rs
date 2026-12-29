@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use super::{Guest, LOCATION_MAIN, Tile, find, footprint, read, set, write};
 
 /// The table is one per process; the tests that bind tiles take turns.
-fn table() -> MutexGuard<'static, ()> {
+pub fn table() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

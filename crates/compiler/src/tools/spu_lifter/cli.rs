@@ -4,7 +4,7 @@
 //! pipeline's log) writes the same text.
 
 use super::analysis::{bi_r0_jumps, link_returns, merge_chunk_groups};
-use super::{LiftedFunction, Lifter};
+use super::{LiftedFunction, Lifter, is_halt_loop};
 use crate::tools::pyjson::{Json, Obj, dumps_indent};
 use crate::tools::spu_disasm::{Mnemonic as M, disassemble};
 use crate::tools::spu_functions::{brsl_targets, detect, parse_elf, parse_int0, text_image};
@@ -209,8 +209,9 @@ fn tightest(bounds: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
 }
 
 /// `lift_regions`: runs of contiguous bounds up to [`REGION_MAX`] bytes as one C function
-/// each, every bound keeping a stub that enters its region at its address.
-fn lift_regions(
+/// each, every bound keeping a stub that enters its region at its address. A halt keeps a
+/// function of its own: in a region it would be a goto to itself and hold the host thread.
+pub(super) fn lift_regions(
     l: &mut Lifter,
     insns: &[crate::tools::spu_disasm::Insn],
     bounds: &[(u32, u32)],
@@ -221,12 +222,19 @@ fn lift_regions(
     strong.extend(extra.iter().copied());
     let mut bs = bounds.to_vec();
     bs.sort_unstable();
+    let halts: HashSet<u32> = bs
+        .iter()
+        .filter(|&&(s, e)| is_halt_loop(insns, s, e))
+        .map(|&(s, _)| s)
+        .collect();
     let mut regions: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     for &(s, e) in &bs {
         match regions.last_mut() {
             Some(r)
                 if s == r.1
                     && !strong.contains(&i64::from(s))
+                    && !halts.contains(&s)
+                    && !halts.contains(&r.0)
                     && i64::from(e) - i64::from(r.0) <= i64::from(REGION_MAX) =>
             {
                 r.1 = e;

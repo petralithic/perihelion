@@ -152,7 +152,7 @@ fn set_gamma_ctx(ctx: &mut Ctx) {
 }
 
 /// `void avconf_register_ctx(void)`: registers [`set_gamma_ctx`] (called with the other
-/// context handlers from `ppu_sysprx.cpp`).
+/// context handlers in `ppu/sysprx.rs`).
 #[unsafe(no_mangle)]
 pub extern "C" fn avconf_register_ctx() {
     crate::ppu::hle::register(0xC702_0F62, c"cellVideoOutSetGamma", set_gamma_ctx);

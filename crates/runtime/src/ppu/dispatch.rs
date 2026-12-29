@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::context::PpuContext;
-use super::{dump, image};
+use super::dump;
 use crate::hle::guest;
 use crate::lv2::cell::first;
 use crate::vm::{CB_STACK_BASE, CB_STACK_REGION};
@@ -555,8 +555,8 @@ pub fn descriptor(opd: u32) -> (u32, u32) {
 pub mod ffi {
     //! The C names lifted code, the C runtime and the game's host call.
     use super::{
-        AtomicPtr, Lifted, Ordering, PpuContext, c_int, c_void, call, descriptor, drain, image,
-        indirect, null_mut, register,
+        AtomicPtr, Lifted, Ordering, PpuContext, c_int, c_void, call, descriptor, drain, indirect,
+        null_mut, register,
     };
 
     /// `void (*g_ps3_icall_observer)(ppu_context*, uint32_t target, int phase)`: the game's
@@ -704,16 +704,6 @@ pub mod ffi {
             eprintln!("[ppu] guest call: the descriptor at {opd:#010X} is empty");
         }
         call(code, toc, [a0, a1, a2, a3, a4, a5, a6, a7]).unwrap_or(0)
-    }
-
-    /// `uint64_t (*)(uint64_t addr, uint64_t end)` for `sys_memory_set_image_query`: where an
-    /// allocation of `[addr, end)` has to move past the loaded executable.
-    #[cfg_attr(
-        test,
-        allow(dead_code, reason = "the C runtime starts it, and no test links that")
-    )]
-    pub(in crate::ppu) extern "C" fn image_past(addr: u64, end: u64) -> u64 {
-        image::loaded().as_ref().map_or(addr, |i| i.past(addr, end))
     }
 }
 

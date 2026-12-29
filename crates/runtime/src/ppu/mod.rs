@@ -16,4 +16,5 @@ pub mod hle_fast;
 pub mod image;
 pub mod prx;
 pub mod start;
+pub mod sysprx;
 pub mod touched;

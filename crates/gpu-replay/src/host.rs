@@ -96,11 +96,6 @@ pub extern "C" fn aph_stick_byte(_keys: f32, _mouse: f32) -> c_int {
     128
 }
 
-/// 1 only when lifted SPU code was built with SPU_LS_IN_CONTEXT; there is none here.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals)]
-pub static mut g_spu_ls_in_context: c_int = 0;
-
 fn guest() -> *mut u8 {
     // SAFETY: set once before any C code runs.
     unsafe { super::vm_base }

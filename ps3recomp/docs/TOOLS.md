@@ -1,23 +1,29 @@
 # Recompiler Tools Reference
 
-Complete documentation for the Python-based recompilation pipeline tools in `tools/`.
+The recompilation pipeline is one Rust program, `ps3-tools` (`crates/compiler`), with a
+command per tool. From the root of the repository:
+
+```bash
+cargo build --release -p perihelion-compiler --bin ps3-tools
+target/release/ps3-tools COMMAND ...
+```
+
+The examples below assume `ps3-tools` is on `PATH`. Addresses take `0x` hex or decimal. The
+header of `crates/compiler/src/bin/ps3-tools.rs` lists every command with its arguments.
 
 ---
 
 ## Table of Contents
 
 1. [Pipeline Overview](#pipeline-overview)
-2. [ppu_loader.py — image, OPD functions, imports](#ppu_loaderpy)
-3. [elf_parser.py — ELF/SELF/PRX Analysis](#elf_parserpy)
-4. [ppu_disasm.py — PowerPC Disassembler](#ppu_disasmpy)
-5. [ppu_lifter.py — PPU → C Code Generator](#ppu_lifterpy)
-6. [spu_disasm.py — SPU Disassembler](#spu_disasmpy)
-7. [find_functions.py — Function Boundary Detection](#find_functionspy)
-8. [nid_database.py — NID Resolver](#nid_databasepy)
-9. [prx_analyzer.py — Module Dependency Analysis](#prx_analyzerpy)
-10. [generate_stubs.py — HLE Stub Generator](#generate_stubspy)
-11. [gen_imports.py / gen_hle_nids.py — firmware imports](#gen_importspy--gen_hle_nidspy)
-12. [Dependencies](#dependencies)
+2. [ppu-loader — image, OPD functions, imports](#ppu-loader)
+3. [ppu-disasm — PowerPC Disassembler](#ppu-disasm)
+4. [ppu-lifter — PPU → C++ Code Generator](#ppu-lifter)
+5. [spu-disasm — SPU Disassembler](#spu-disasm)
+6. [SPU programs — extract, lift, register](#spu-programs)
+7. [find-functions — Function Boundary Detection](#find-functions)
+8. [gen-hle-nids — firmware imports](#gen-hle-nids)
+9. [Other commands](#other-commands)
 
 ---
 
@@ -26,21 +32,21 @@ Complete documentation for the Python-based recompilation pipeline tools in `too
 The recompiler pipeline transforms a PS3 executable into native C++ source in four stages:
 
 ```
-  EBOOT.BIN (SELF)  --unfself.py / RPCS3 dump-->  EBOOT.ELF
+  EBOOT.BIN (SELF)  ------ RPCS3 dump ------->  EBOOT.ELF
        │
        ▼
   ┌──────────────────┐
-  │ ppu_loader.py    │ ← Stage 1: image, OPD function table, TOC, imports
+  │ ppu-loader       │ ← Stage 1: image, OPD function table, TOC, imports
   └──────┬───────────┘
          │  EBOOT.functions.json, EBOOT.imports.json, .image.json, .loader.json
          ▼
   ┌──────────────────┐
-  │ ppu_lifter.py    │ ← Stage 2: lift to C++ (--functions, --hle-stubs)
+  │ ppu-lifter       │ ← Stage 2: lift to C++ (--functions, --hle-stubs)
   └──────┬───────────┘
          │  ppu_recomp_NNN.cpp + ppu_recomp.h
          ▼
   ┌──────────────────┐
-  │ gen_hle_nids.py  │ ← Stage 3: NID → HLE handler table for this runtime
+  │ gen-hle-nids     │ ← Stage 3: NID → HLE handler table for this runtime
   └──────┬───────────┘
          │  ppu_hle_nids.cpp
          ▼
@@ -51,15 +57,14 @@ The recompiler pipeline transforms a PS3 executable into native C++ source in fo
        🎮 Run!
 ```
 
-`ppu_disasm.py`, `find_functions.py`, `elf_parser.py` and `prx_analyzer.py` are
-analysis tools around that spine, not steps in it: you reach for them when the
-loader's output does not explain what a title is doing.
+`ppu-disasm` and `find-functions` are analysis tools around that spine, not steps in it:
+you reach for them when the loader's output does not explain what a title is doing.
 
 Each stage can be run independently, allowing incremental development and debugging.
 
 ---
 
-## ppu_loader.py
+## ppu-loader
 
 Stage 1. Turns a decrypted PPU ELF (ET_EXEC EBOOT or ET_DYN PRX) into the data
 the lifter and the runtime need, all from the binary's own tables rather than
@@ -74,21 +79,21 @@ from heuristics.
    every address-taken function, and of the module TOC (`r2`)
 3. **Entry point** — `e_entry` is itself an OPD address; resolved to (code, TOC)
 4. **Firmware imports** — walks `sys_proc_prx_param` (an ET_EXEC EBOOT has no
-   dynamic section, so `prx_analyzer` finds nothing there) for every `.lib.stub`
+   dynamic section) for every `.lib.stub`
    trampoline address and its NID
 
 ### Usage
 
 ```bash
-python tools/ppu_loader.py game/EBOOT.ELF -o out/
+ps3-tools ppu-loader game/EBOOT.ELF -o out/
 ```
 
 ### Output Files
 
 | File | Contents |
 |------|----------|
-| `<name>.functions.json` | `[{start,end,toc,opd}]` — feeds `ppu_lifter --functions` |
-| `<name>.imports.json` | `[{library,nid,stub}]` — feeds `ppu_lifter --hle-stubs` |
+| `<name>.functions.json` | `[{start,end,toc,opd}]` — feeds `ppu-lifter --functions` |
+| `<name>.imports.json` | `[{library,nid,stub}]` — feeds `ppu-lifter --hle-stubs` |
 | `<name>.image.json` | `[{vaddr,filesz,memsz,flags,file_offset}]` |
 | `<name>.loader.json` | entry OPD → (code, TOC), module TOC, OPD extent, counts |
 
@@ -98,67 +103,8 @@ library — which is the first check on whether the input is what you think.
 ---
 
 
-## elf_parser.py
+## ppu-disasm
 
-**Size:** ~31 KB
-**Purpose:** Parse PS3 ELF, SELF, and PRX binary files
-
-### What It Does
-
-1. **SELF decryption** — handles the Sony SELF container format (if keys are provided)
-2. **ELF header parsing** — reads the ELF64 header, program headers, and section headers
-3. **Segment extraction** — identifies `.text` (code), `.data`, `.rodata`, `.bss` segments
-4. **Import/export table parsing** — extracts NID tables from PRX-style import/export stubs
-5. **Relocation processing** — reads relocation entries for position-dependent code
-6. **Symbol table extraction** — if present, extracts symbol names and addresses
-7. **Metadata output** — produces a structured JSON report of the binary
-
-### Usage
-
-```bash
-# Header, entry point, architecture (JSON on stdout — redirect it)
-python tools/elf_parser.py path/to/EBOOT.ELF
-
-# One report at a time, or everything
-python tools/elf_parser.py path/to/EBOOT.ELF --imports  > analysis/imports.json
-python tools/elf_parser.py path/to/EBOOT.ELF --exports  > analysis/exports.json
-python tools/elf_parser.py path/to/EBOOT.ELF --all      > analysis/elf_info.json
-```
-
-### Report Sections
-
-Everything goes to **stdout** as one JSON document; the names below are the
-conventional files to redirect each report into.
-
-| File | Contents |
-|------|----------|
-| `elf_info.json` | Header fields, entry point, architecture flags |
-| `segments.json` | All program header entries with addresses and sizes |
-| `sections.json` | All section header entries |
-| `imports.json` | `[{module, nid, name (if known)}, ...]` |
-| `exports.json` | `[{nid, name, address}, ...]` |
-| `relocations.json` | `[{offset, type, symbol, addend}, ...]` |
-| `symbols.json` | `[{name, address, size, type}, ...]` |
-
-### Key Data Structures
-
-**ELF Header fields parsed:**
-- `e_type`: Executable (ET_EXEC=2) or PRX (special PS3 type)
-- `e_machine`: PowerPC64 (EM_PPC64=21) or SPU (EM_SPU=23)
-- `e_entry`: Entry point address
-- `e_phnum`: Number of program headers (segments)
-- `e_shnum`: Number of section headers
-
-**PS3-specific extensions:**
-- PRX-style import/export stubs use a custom ELF note format
-- SELF containers add encryption and signature layers around the ELF
-- SCE header contains metadata about required firmware version, flags, etc.
-
----
-
-## ppu_disasm.py
-
-**Size:** ~34 KB
 **Purpose:** Disassemble PowerPC 64-bit machine code with PS3-specific extensions
 
 ### Instruction Set Coverage
@@ -184,17 +130,17 @@ conventional files to redirect each report into.
 ### Usage
 
 ```bash
-# Disassemble an ELF
-python tools/ppu_disasm.py path/to/EBOOT.ELF --output disasm/
+# Disassemble an ELF's executable segments (to stdout)
+ps3-tools ppu-disasm path/to/EBOOT.ELF > disasm.txt
 
-# Disassemble a specific address range
-python tools/ppu_disasm.py path/to/EBOOT.ELF --start 0x10000 --end 0x20000
+# 0x400 bytes from one virtual address
+ps3-tools ppu-disasm path/to/EBOOT.ELF --va 0x10000 --length 0x400
 
-# Generate annotated listing
-python tools/ppu_disasm.py path/to/EBOOT.ELF --annotate --output disasm/
+# As JSON, for machine processing
+ps3-tools ppu-disasm path/to/EBOOT.ELF --json > disasm.json
 
-# Output raw instruction list (for machine processing)
-python tools/ppu_disasm.py path/to/EBOOT.ELF --format json --output disasm/
+# Raw code bytes loaded at an address
+ps3-tools ppu-disasm code.bin --raw --base 0x10000
 ```
 
 ### Output Format
@@ -218,9 +164,8 @@ The disassembler performs basic block analysis:
 
 ---
 
-## ppu_lifter.py
+## ppu-lifter
 
-**Size:** ~30 KB
 **Purpose:** Translate disassembled PowerPC instructions into C source code
 
 ### Translation Strategy
@@ -350,13 +295,13 @@ The lifter handles several control flow patterns:
 
 ```bash
 # Lift an ELF, with the loader's function table and import list
-python tools/ppu_lifter.py game/EBOOT.ELF \
+ps3-tools ppu-lifter game/EBOOT.ELF \
     --functions out/EBOOT.functions.json \
     --hle-stubs out/EBOOT.imports.json \
     --output src/recomp/
 
 # One translation unit instead of chunks (small titles and tests only)
-python tools/ppu_lifter.py game/EBOOT.ELF --functions out/EBOOT.functions.json \
+ps3-tools ppu-lifter game/EBOOT.ELF --functions out/EBOOT.functions.json \
     --single-file --output src/recomp/
 ```
 
@@ -398,9 +343,8 @@ if (g_port_skip_wait) { /* nop */; } else { if (...) goto loc_00123464; }  /* in
 
 ---
 
-## spu_disasm.py
+## spu-disasm
 
-**Size:** ~18 KB
 **Purpose:** Disassemble SPU (Synergistic Processing Unit) machine code
 
 ### SPU ISA
@@ -432,16 +376,34 @@ The SPU has its own instruction set, completely different from PowerPC:
 ### Usage
 
 ```bash
-# Disassemble SPU ELF segment
-python tools/spu_disasm.py spu_program.elf --output spu_disasm/
-
-# Disassemble raw SPU binary
-python tools/spu_disasm.py spu_code.bin --raw --base 0x0 --output spu_disasm/
+# Raw SPU code, or part of a file, to stdout (--json for machine processing)
+ps3-tools spu-disasm spu_code.bin --base 0x0 --offset 0x80 --length 0x400
 ```
 
 ---
 
-## find_functions.py
+## SPU programs
+
+```bash
+# Find the SPU ELFs embedded in a PPU binary
+ps3-tools extract-spu-images game/EBOOT.ELF --output spu/images
+
+# Lift one image, with function discovery
+ps3-tools spu-lifter --auto-functions spu/images/IMAGE.elf --output spu/IMAGE
+
+# Or lift them all and write the registration table
+ps3-tools build-spu-workloads --images spu/images --lifted spu --out spu/spu_workloads.c --constructor
+
+# Wrap raw SPU code (a job module) as an ELF the lifter takes
+ps3-tools wrap-spu-elf job.bin --base 0x4000 --entry 0x4000 --out job.elf
+```
+
+`find-spu-functions` prints the function boundaries the lifter would use. See
+[SPU_LIFTER.md](SPU_LIFTER.md).
+
+---
+
+## find-functions
 
 **Purpose:** Detect function boundaries in PowerPC code
 
@@ -462,7 +424,7 @@ python tools/spu_disasm.py spu_code.bin --raw --base 0x0 --output spu_disasm/
 ### Usage
 
 ```bash
-python tools/find_functions.py path/to/EBOOT.ELF --output functions.json
+ps3-tools find-functions path/to/EBOOT.ELF --output functions.json
 ```
 
 ### Output Format
@@ -484,203 +446,23 @@ python tools/find_functions.py path/to/EBOOT.ELF --output functions.json
 
 ---
 
-## nid_database.py
+## gen-hle-nids
 
-**Size:** ~22 KB
-**Purpose:** NID lookup, computation, and database management
-
-### Features
-
-- **2000+ NID-to-name mappings** from RPCS3 and Sony SDK
-- **Forward lookup**: name → NID (SHA-1 computation)
-- **Reverse lookup**: NID → name (database search)
-- **Module classification**: which module owns each NID
-- **Batch processing**: resolve all NIDs from an ELF analysis
-
-### Usage
-
-```bash
-# Look up a single NID
-python tools/nid_database.py --lookup 0x718BF5F8
-# → cellFsOpen (module: cellFs)
-
-# Compute NID from function name
-python tools/nid_database.py --compute cellFsOpen
-# → 0x718BF5F8
-
-# List all NIDs for a module
-python tools/nid_database.py --module cellFs
-
-# Resolve all imports from an ELF analysis
-python tools/nid_database.py --resolve analysis/imports.json --output resolved.json
-
-# Search for NIDs matching a pattern
-python tools/nid_database.py --search "cellFs*"
-
-# Export the full database
-python tools/nid_database.py --export-all --format json > nid_db.json
-```
-
-### Database Format
-
-The NID database is stored as a JSON file with entries organized by module:
-
-```json
-{
-    "cellFs": {
-        "0x718BF5F8": "cellFsOpen",
-        "0x4D5FF8E2": "cellFsRead",
-        "0x6D3BB15B": "cellFsWrite",
-        "0x8ACAC8B6": "cellFsClose"
-    },
-    "cellPad": {
-        "0x8B72CDA1": "cellPadInit",
-        "0xBE5BE3BA": "cellPadGetData"
-    }
-}
-```
-
----
-
-## prx_analyzer.py
-
-**Purpose:** Analyze PRX module dependencies and build dependency graphs
-
-### Features
-
-1. **Import analysis** — which modules a PRX imports from
-2. **Export analysis** — which functions/variables a PRX exports
-3. **Dependency graph** — build a directed graph of module dependencies
-4. **Load order** — determine the correct order to load modules (topological sort)
-5. **Coverage report** — show which imports have HLE implementations
-
-### Usage
-
-```bash
-# Analyze a single PRX
-python tools/prx_analyzer.py path/to/module.prx --info
-
-# Build dependency graph for a game's modules
-python tools/prx_analyzer.py game/modules/ --graph --output deps.dot
-
-# Show import coverage against ps3recomp HLE
-python tools/prx_analyzer.py game/EBOOT.ELF --coverage
-```
-
-### Output Example
-
-```
-Module: EBOOT.ELF
-  Imports from cellFs: 12 functions (12/12 implemented = 100%)
-  Imports from cellPad: 5 functions (5/5 implemented = 100%)
-  Imports from cellGcmSys: 27 functions (27/27 implemented = 100%)
-  Imports from cellSpurs: 15 functions (12/15 implemented = 80%)
-  ---
-  Total: 139/140 imports resolved (99.3%)
-  Missing: 1 function from cellFoo (NID 0xABCDEF01)
-```
-
----
-
-## generate_stubs.py
-
-**Purpose:** Auto-generate HLE stub implementations from RPCS3's module source code
-
-### What It Does
-
-1. Reads RPCS3's C++ HLE module files (e.g., `rpcs3/Emu/Cell/Modules/cellFs.cpp`)
-2. Extracts function signatures, NID registrations, and error code patterns
-3. Generates standalone C stubs compatible with ps3recomp's module framework
-4. Produces a header file with all function declarations
-5. Generates a registration block (`DECLARE_PS3_MODULE` + `REGISTER_FUNC`)
-
-### Usage
-
-```bash
-# Generate stubs from an RPCS3 module file
-python tools/generate_stubs.py \
-    --input rpcs3/Emu/Cell/Modules/cellFs.cpp \
-    --output libs/filesystem/cellFs.c
-
-# Generate stubs for all modules in a directory
-python tools/generate_stubs.py \
-    --input-dir rpcs3/Emu/Cell/Modules/ \
-    --output-dir libs/
-
-# Generate only the header
-python tools/generate_stubs.py \
-    --input rpcs3/Emu/Cell/Modules/cellPad.cpp \
-    --header-only \
-    --output libs/input/cellPad.h
-```
-
-### Output Structure
-
-For each module, the generator produces:
-
-**Header (`.h`):**
-```c
-#ifndef CELLFS_H
-#define CELLFS_H
-
-#include "ps3emu/ps3types.h"
-#include "ps3emu/error_codes.h"
-
-int32_t cellFsOpen(/* params */);
-int32_t cellFsRead(/* params */);
-// ...
-
-#endif
-```
-
-**Implementation (`.c`):**
-```c
-#include "cellFs.h"
-
-int32_t cellFsOpen(/* params */)
-{
-    // TODO: implement
-    return CELL_OK;
-}
-
-// ...
-
-DECLARE_PS3_MODULE(cellFs, "cellFs")
-{
-    REGISTER_FUNC(cellFsOpen);
-    REGISTER_FUNC(cellFsRead);
-    // ...
-}
-```
-
----
-
-## gen_imports.py / gen_hle_nids.py
-
-The two halves of firmware imports. Omit either and the port builds, starts, and
+Firmware imports have two halves. Omit either and the port builds, starts, and
 dies on its first firmware call with `[ppu] unresolved indirect call ->
 0x39800000` — which is not an address but the instruction `li r12,0`, the first
 word of an import trampoline.
 
-**`gen_imports.py`** writes the same import list `ppu_loader.py` already emits,
-with NIDs resolved to names where `nid_database` knows them. Use it when you
-want to read the list; the lifter is happy with either file.
+The first half is the lift: `ppu-lifter --hle-stubs` with the loader's
+`<name>.imports.json` makes each import stub its own function whose body is
+`ps3_hle_call(<nid>, ctx)`, instead of the trampoline's literal instructions.
 
-```bash
-python tools/gen_imports.py game/EBOOT.ELF -o out/imports_named.json
-# 1 libraries, 12 imports, 12 named (100%) -> out/imports_named.json
-```
-
-Feeding that list to `ppu_lifter.py --hle-stubs` makes each import stub its own
-function whose body is `ps3_hle_call(<nid>, ctx)`, instead of the trampoline's
-literal instructions.
-
-**`gen_hle_nids.py`** generates the other side: the table that maps those NIDs
+**`ps3-tools gen-hle-nids`** generates the other side: the table that maps those NIDs
 to this runtime's HLE implementations.
 
 ```bash
-python tools/gen_hle_nids.py --all --out src/gen/ppu_hle_nids.cpp   # every module
-python tools/gen_hle_nids.py sysPrxForUser --out src/gen/ppu_hle_nids.cpp
+ps3-tools gen-hle-nids --all --out src/gen/ppu_hle_nids.cpp   # every module
+ps3-tools gen-hle-nids sysPrxForUser --out src/gen/ppu_hle_nids.cpp
 ```
 
 It defines `ppu_hle_register_all()`, which `ppu_hle_init()` calls at startup.
@@ -690,31 +472,9 @@ the table names handlers from the revision it was generated against.
 
 ---
 
+## Other commands
 
-## Dependencies
-
-### Python Requirements
-
-Listed in `requirements.txt` (repository root):
-
-| Package | Purpose |
+| Command | Purpose |
 |---------|---------|
-| `pycryptodome` | AES/SHA for SELF decryption |
-| `capstone` | PowerPC disassembly |
-| `construct` | Structured binary parsing |
-| `tabulate` | CLI tables |
-| `tomli` | TOML parsing on Python versions before 3.11 |
-| `tqdm` | Progress bars |
-
-### Installation
-
-Create and activate the virtual environment described in
-[Getting Started](GETTING_STARTED.md#2-create-a-python-environment), then run:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-### Python Version
-
-Python 3.10+ required (CI uses 3.12); some tools use `X | None` annotations that are evaluated at import time.
+| `lift-prx PRX --base ADDR --output DIR` | Relocates a decrypted firmware module for lifting ([FIRMWARE_LLE.md](FIRMWARE_LLE.md)) |
+| `ghidra-names DIR -o names.json` | Function names from a Ghidra export (`tools/ghidra/ExportAnalysisJson.java`), for `ppu-lifter --names` |

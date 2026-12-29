@@ -4,8 +4,8 @@
  * The vtable backends in rsx_commands.c are driven by rsx_state, a curated
  * dirty-flag struct that models no primitive restart, no vertex textures and
  * no two-sided stencil, and whose setters fire only at SET_BEGIN_END. The
- * register-file dispatcher in rsx_dispatch.c has all of it already, in
- * portable C, behind the rsx_dispatch_sink interface. This engine implements
+ * register-file dispatcher (crates/runtime/src/rsx/dispatch) has all of it,
+ * behind the rsx_dispatch_sink interface. This engine implements
  * that sink and drives a backend through the record-oriented interface below,
  * so a title's frame reaches the host API the way the hardware issued it.
  *
@@ -30,6 +30,7 @@
 #include "rsx_dispatch.h"
 #include "rsx_primitives.h"
 #include "rsx_texture_layout.h"
+#include "rsx_tiling.h"
 #include "rsx_vertex_compact.h"
 
 #ifdef __cplusplus
@@ -70,15 +71,7 @@ typedef enum {
 typedef struct rsx_be_sampler_desc {
     u8  min_linear, mag_linear, mip_linear, mip_present;
     u8  wrap_s, wrap_t, wrap_r;
-    /* What the BORDER wrap returns outside 0..1, reduced to the colours
-     * every backend can express: SET_TEXTURE_BORDER_COLOR read the way the
-     * unit's format reads it (a depth format takes its depth from the low 24
-     * bits). 0 transparent black (also the old behaviour), 1 opaque black,
-     * 2 opaque white, 3 any other colour, which the backend clamps to the
-     * edge texel instead -- nearer than black for the colours seen (a video
-     * title's chroma planes border at 0x80, neutral). Aphelion: renamed from
-     * upstream's `border`, which here is the raw colour below. */
-    u8  border_class;
+    u8  pad;
     float min_lod, max_lod;
     u32 border;          /* SET_TEXTURE_BORDER_COLOR, A8R8G8B8 */
 } rsx_be_sampler_desc;
@@ -334,7 +327,7 @@ typedef struct rsx_draw_backend {
     /* Optional. A depth target's top-left w x h read as a texture of base
      * format `rsx_fmt` reads the bytes the zeta holds: a fresh texture (a
      * colour target for surface_view) whose texel is what depth_readback,
-     * stored as eng_zdepth_to_guest stores it and decoded, gives.
+     * stored big-endian (24 bits of depth and a zero byte, or 16) and decoded, gives.
      *  - A8R8G8B8 (0x85) of a Z24S8 zeta: R8G8B8A8, R = depth bits 15..8,
      *    G = bits 7..0, B = 0 (the stencil byte), A = bits 23..16, with
      *    round(depth * 0xFFFFFF) taken exactly;
@@ -702,12 +695,7 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
  * RSX_LOCATION_*; rectangles in pixels). Copies depth to depth when the
  * source is a tracked depth buffer, else colour to colour when both ends are
  * colour targets. Returns 1 when it copied on the GPU. */
-int rsx_draw_engine_sync_region(u32 loc, u32 off, u32 pitch, u32 x, u32 y, u32 w, u32 h);
 int rsx_draw_engine_sync_range(u32 loc, u32 off, u32 bytes);
-/* Parked-VRAM watch (RSX_PARK_WATCH): an NV0039 copy about to run, and the
- * park being watched (0 = none). */
-void rsx_draw_engine_park_note(u32 src_loc, u32 src_off, u32 dst_loc, u32 dst_off, u32 bytes);
-u32 rsx_draw_engine_park_id(void);
 void rsx_draw_engine_frame_mark(unsigned long long frame_us);
 extern unsigned long long g_rt_drain_total_us, g_rt_present_total_us;
 int rsx_draw_engine_blit(u32 src_loc, u32 src_off, u32 sx, u32 sy, u32 sw, u32 sh,
@@ -732,7 +720,8 @@ u32  rsx_draw_engine_readback_center(void);
  * and eviction, the pipeline key's stability, and restart-cut expansion.
  */
 
-/* Decode the NV4097 render state out of the register file. */
+/* The first five are Rust: crates/runtime/src/rsx/draw. Decode the NV4097 render state out
+ * of the register file. */
 void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
                                          rsx_be_render_state* out);
 
@@ -753,6 +742,69 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                                             const u32* cuts, u32 cut_count,
                                             const u32* occurrence_to_unique,
                                             u32* indices);
+/* How `refs` references cut at `cuts` are drawn: -1, not as triangles; 0, the first
+ * *n_draw references in order are a triangle list already (`remapped`: they no longer
+ * stand in order); 1, through *n_draw indices. */
+int  rsx_draw_engine_topology_plan(u32 primitive, int remapped, u32 refs,
+                                   const u32* cuts, u32 cut_count, u32* n_draw);
+
+/* A draw's geometry (Rust: crates/runtime/src/rsx/draw/geometry/ffi.rs). `rsx_geom` is the
+ * `user` of the sinks below, which fill its group from BEGIN to END. */
+typedef struct rsx_geom rsx_geom;
+/* Which of the backend's draws takes a draw. */
+typedef enum {
+    RSX_GEOM_MEMORY,        /* draw: vertices and indices */
+    RSX_GEOM_WHOLE,         /* draw_cached: gpu has all of it */
+    RSX_GEOM_BLOCK,         /* draw_cached_vi: gpu has the vertices; indices, with base added */
+    RSX_GEOM_BLOCK_GUEST    /* draw_cached_vi16: the same with be16, the guest's own indices */
+} rsx_geom_source;
+typedef struct {
+    rsx_geom_source call;
+    u32 gpu;
+    const u8*  vertices;
+    const u32* indices;     /* RSX_GEOM_MEMORY, NULL: the vertices in order */
+    const u8*  be16;
+    u32 n_vertices;         /* where they are, not in the draw */
+    u32 n_draw;             /* indices, or without them vertices */
+    int base;
+    int indexed;
+    u32 first;              /* the first element the group names */
+    int first_indexed;      /* it is one of the index array */
+} rsx_geom_drawn;
+rsx_geom* rsx_geom_new(void);
+void rsx_geom_free(rsx_geom* geom);
+void rsx_geom_begin(void* geom, const rsx_dispatch* rsx, u32 prim);
+void rsx_geom_draw_arrays(void* geom, const rsx_dispatch* rsx, u32 first, u32 count);
+void rsx_geom_draw_indices(void* geom, const rsx_dispatch* rsx, u32 first, u32 count);
+void rsx_geom_inline_array(void* geom, const rsx_dispatch* rsx, const u8* data, u32 bytes);
+void rsx_geom_immediate_vertex(void* geom, const rsx_dispatch* rsx);
+/* At END: whether the group can be drawn. */
+int  rsx_geom_ready(const rsx_geom* geom, const rsx_dispatch* rsx);
+/* Its draw, as triangles or as its vertices in order: from the caches, else converted. Good until
+ * the next. 0, or why it is not drawn (diag/counts.rs, OUTCOMES). */
+int  rsx_geom_get(rsx_geom* geom, const rsx_dispatch* rsx, const rsx_tiled_mem* mem,
+                  const rsx_draw_backend* be, const rsx_vertex_layout_plan* layout,
+                  u32 prim, int triangles, u32 frame, rsx_geom_drawn* out);
+/* After a present with `draws` draws: empties the caches when the game has left a level. */
+void rsx_geom_present(rsx_geom* geom, const rsx_draw_backend* be, u64 now_us, u32 frame, u32 draws);
+/* Empties the caches and has the backend pack its heap. */
+void rsx_geom_reset(rsx_geom* geom, const rsx_draw_backend* be, u32 frame);
+/* Gives back all that is held, and starts anew: before the backend shuts down or its heap is
+ * reset, or when frames count from 0 again. */
+void rsx_geom_clear(rsx_geom* geom, const rsx_draw_backend* be);
+/* Bytes held for whole draws, and in vertex blocks. */
+void rsx_geom_held(const rsx_geom* geom, u64* whole, u64* blocks);
+
+/* A colour target's host format, by SURFACE_FORMAT's colour field. */
+rsx_be_format rsx_draw_engine_surface_format(u32 color_format);
+/* A unit's SET_TEXTURE_FILTER, _ADDRESS, _CONTROL0 and _BORDER_COLOR. */
+void rsx_draw_engine_decode_sampler(u32 filter, u32 wrap, u32 control0, u32 border,
+                                    rsx_be_sampler_desc* out);
+/* A run of guest bytes. A texture's hash (seed 0x746578) is the name texture packs know it
+ * by: what a host computes may not change. */
+u64  rsx_draw_engine_hash_content(const void* data, size_t n, u64 seed);
+/* The same for the 8 words a texture is found by. */
+u64  rsx_draw_engine_hash_texture_id(const u32 id[8], u64 seed);
 
 /* What a pipeline's shader text is generated from besides the two programs' bytes: the
  * texture-derived masks, SHADER_CONTROL, the input layout mask, branch bits and alpha test.

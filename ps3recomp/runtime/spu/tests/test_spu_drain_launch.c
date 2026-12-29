@@ -285,4 +285,3 @@ void ydkj_wake_all_event_flags(void) { abort(); }
 void spurs_pm_build_context(spu_context* c,uint32_t a,uint32_t b,uint32_t d) {
     (void)c;(void)a;(void)b;(void)d;abort();
 }
-void spu_thread_publish_ctx(uint32_t tid,void* c) { (void)tid;(void)c;abort(); }

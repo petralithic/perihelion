@@ -564,6 +564,13 @@ fn trace(s: &Sdl, pads: &[Gp; PORTS]) {
     }
 }
 
+/// SDL's milliseconds, the clock of the game's rumble requests; 0 without SDL.
+#[must_use]
+pub fn ticks_ms() -> u64 {
+    // SAFETY: a plain SDL3 call.
+    sdl().map_or(0, |s| unsafe { (s.get_ticks)() })
+}
+
 /// One poll's housekeeping: SDL reads the controllers, the leftover joystick events are
 /// drained, new controllers are attached and gone ones closed, the ports after them moving up.
 /// Returns each change, in order, after the port table is updated.

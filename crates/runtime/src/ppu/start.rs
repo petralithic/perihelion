@@ -275,14 +275,6 @@ pub mod ffi {
     /// `path` is a C string; guest memory is mapped and no guest thread runs.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ppu_load_elf(path: *const c_char) -> u32 {
-        #[cfg(not(test))]
-        {
-            unsafe extern "C" {
-                fn sys_memory_set_image_query(q: extern "C" fn(u64, u64) -> u64);
-            }
-            // SAFETY: a plain setter.
-            unsafe { sys_memory_set_image_query(crate::ppu::dispatch::ffi::image_past) };
-        }
         // SAFETY: the caller's contract.
         let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
         // SAFETY: as above.

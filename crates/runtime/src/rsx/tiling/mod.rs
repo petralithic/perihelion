@@ -32,9 +32,9 @@
 // The address math and the copies keep envytools' and the C's short names (x, y, a, t, l).
 #![allow(clippy::many_single_char_names)]
 
-mod ffi;
+pub(super) mod ffi;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
@@ -239,6 +239,13 @@ pub fn set(index: u32, location: u32, offset: u32, size: u32, pitch: u32, bank: 
 #[must_use]
 pub fn active() -> bool {
     TABLE.bound.load(Ordering::Acquire) != 0
+}
+
+/// Moves whenever a tile is bound or unbound.
+#[inline]
+#[must_use]
+pub fn changes() -> u32 {
+    TABLE.seq.load(Ordering::Acquire)
 }
 
 /// The bound tile that overlaps `[offset, offset + len)` at `location` and starts lowest

@@ -12,126 +12,58 @@
 //! a call is still inside.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex as HostMutex, PoisonError};
+use std::sync::{Mutex as HostMutex, PoisonError};
 use std::time::Duration;
 
 use super::cell::{EAGAIN, EBUSY, EDEADLK, EPERM, ESRCH, ETIMEDOUT, OK, deadline};
 use super::pins::{self, Kind};
 use crate::clock::Deadline;
+use crate::parking::Shared;
 
 /// Locks alive at once (one pin slot each).
 pub const MAX: usize = pins::SLOTS;
 
-/// The write bit of the state word; the low bits count readers.
-const WRITER: u32 = 1 << 31;
-
 struct Rwlock {
     active: AtomicBool,
-    /// [`WRITER`] | read count.
-    state: AtomicU32,
+    /// Its readers, its writer, and the threads parked for it.
+    state: Shared,
     /// The write holder's thread id, or 0.
     writer: AtomicU64,
-    /// Threads parked (or about to park) on `wake`.
-    parked: AtomicU32,
-    /// Writers among them: new readers wait while there are any.
-    writers_waiting: AtomicU32,
     protocol: AtomicU32,
     name: AtomicU64,
-    park: HostMutex<()>,
-    wake: Condvar,
 }
 
 impl Rwlock {
     const fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
-            state: AtomicU32::new(0),
+            state: Shared::new(),
             writer: AtomicU64::new(0),
-            parked: AtomicU32::new(0),
-            writers_waiting: AtomicU32::new(0),
             protocol: AtomicU32::new(0),
             name: AtomicU64::new(0),
-            park: HostMutex::new(()),
-            wake: Condvar::new(),
         }
-    }
-
-    /// Adds a reader, unless a writer holds the lock or waits for it. The count only ever holds
-    /// real readers: one added on trial and taken back could be dropped in between by a guest
-    /// that unlocks twice, or be wiped by a destroy, and it woke parked threads for nothing.
-    fn try_read(&self) -> bool {
-        self.writers_waiting.load(Ordering::SeqCst) == 0
-            && self
-                .state
-                .try_update(Ordering::SeqCst, Ordering::Relaxed, |s| {
-                    (s & WRITER == 0).then_some(s + 1)
-                })
-                .is_ok()
-    }
-
-    /// Drops a reader: false (and nothing changed) when none holds it.
-    fn drop_reader(&self) -> bool {
-        let was = self
-            .state
-            .try_update(Ordering::SeqCst, Ordering::Relaxed, |s| {
-                (s & WRITER == 0 && s != 0).then(|| s - 1)
-            });
-        if was == Ok(1) {
-            self.wake_parked();
-        }
-        was.is_ok()
     }
 
     fn try_write(&self, tid: u64) -> bool {
-        let ok = self
-            .state
-            .compare_exchange(0, WRITER, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok();
+        let ok = self.state.try_write();
         if ok {
             self.writer.store(tid, Ordering::Relaxed);
         }
         ok
     }
 
-    /// Wakes parked threads, if any, after a release.
-    fn wake_parked(&self) {
-        if self.parked.load(Ordering::SeqCst) != 0 {
-            drop(self.park.lock().unwrap_or_else(PoisonError::into_inner));
-            self.wake.notify_all();
-        }
-    }
-
     /// Parks until `take` succeeds or the deadline passes (`false`).
     fn wait(&self, write: bool, deadline: Option<Deadline>, take: impl Fn() -> bool) -> bool {
-        let mut g = self.park.lock().unwrap_or_else(PoisonError::into_inner);
-        self.parked.fetch_add(1, Ordering::SeqCst);
-        if write {
-            self.writers_waiting.fetch_add(1, Ordering::SeqCst);
-        }
-        let got = loop {
-            if take() {
-                break true;
+        self.state.wait(write, take, |wake, g| match deadline {
+            None => (wake.wait(g).unwrap_or_else(PoisonError::into_inner), false),
+            Some(d) => {
+                let Some(left) = d.left() else {
+                    return (g, true);
+                };
+                let r = wake.wait_timeout(g, left);
+                (r.unwrap_or_else(PoisonError::into_inner).0, false)
             }
-            g = match deadline {
-                None => self.wake.wait(g).unwrap_or_else(PoisonError::into_inner),
-                Some(d) => match d.left() {
-                    Some(left) => {
-                        self.wake
-                            .wait_timeout(g, left)
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .0
-                    }
-                    None => break false,
-                },
-            };
-        };
-        self.parked.fetch_sub(1, Ordering::SeqCst);
-        if write && self.writers_waiting.fetch_sub(1, Ordering::SeqCst) == 1 && !got {
-            // The last waiting writer gave up: readers it held back may go.
-            drop(g);
-            self.wake.notify_all();
-        }
-        got
+        })
     }
 }
 
@@ -172,7 +104,7 @@ pub fn create(protocol: u32, name: [u8; 8]) -> Result<u32, i32> {
         .ok_or(EAGAIN)?;
     #[allow(clippy::cast_possible_truncation, reason = "i < MAX")]
     let id = i as u32 + 1;
-    r.state.store(0, Ordering::Relaxed);
+    r.state.reset();
     r.writer.store(0, Ordering::Relaxed);
     r.protocol.store(protocol, Ordering::Relaxed);
     r.name.store(u64::from_ne_bytes(name), Ordering::Relaxed);
@@ -201,12 +133,11 @@ pub fn destroy(id: u32) -> i32 {
     if !r.try_write(u64::MAX) {
         return EBUSY;
     }
-    let busy =
-        r.parked.load(Ordering::SeqCst) != 0 || pins::close(Kind::Rwlock, id, Duration::ZERO) != 0;
+    let busy = r.state.parked() != 0 || pins::close(Kind::Rwlock, id, Duration::ZERO) != 0;
     r.writer.store(0, Ordering::Relaxed);
-    r.state.fetch_and(!WRITER, Ordering::SeqCst);
+    r.state.drop_writer();
     if busy {
-        r.wake_parked();
+        r.state.wake_parked();
         return EBUSY;
     }
     r.active.store(false, Ordering::Release);
@@ -217,14 +148,13 @@ pub fn destroy(id: u32) -> i32 {
 #[must_use]
 pub fn rlock(id: u32, tid: u64, timeout_us: u64) -> i32 {
     pinned(id, |r| {
-        if r.try_read() {
+        if r.state.try_read() {
             return OK;
         }
-        if r.state.load(Ordering::Relaxed) & WRITER != 0 && r.writer.load(Ordering::Relaxed) == tid
-        {
+        if r.state.written() && r.writer.load(Ordering::Relaxed) == tid {
             return EDEADLK;
         }
-        if r.wait(false, deadline(timeout_us), || r.try_read()) {
+        if r.wait(false, deadline(timeout_us), || r.state.try_read()) {
             OK
         } else {
             ETIMEDOUT
@@ -235,13 +165,13 @@ pub fn rlock(id: u32, tid: u64, timeout_us: u64) -> i32 {
 /// `sys_rwlock_tryrlock`.
 #[must_use]
 pub fn tryrlock(id: u32) -> i32 {
-    pinned(id, |r| if r.try_read() { OK } else { EBUSY })
+    pinned(id, |r| if r.state.try_read() { OK } else { EBUSY })
 }
 
 /// `sys_rwlock_runlock`: `EPERM` with no read lock held.
 #[must_use]
 pub fn runlock(id: u32) -> i32 {
-    pinned(id, |r| if r.drop_reader() { OK } else { EPERM })
+    pinned(id, |r| if r.state.drop_reader() { OK } else { EPERM })
 }
 
 /// `sys_rwlock_wlock`: `EDEADLK` for the thread already holding it.
@@ -280,13 +210,12 @@ pub fn trywlock(id: u32, tid: u64) -> i32 {
 #[must_use]
 pub fn wunlock(id: u32, tid: u64) -> i32 {
     pinned(id, |r| {
-        if r.state.load(Ordering::Relaxed) & WRITER == 0 || r.writer.load(Ordering::Relaxed) != tid
-        {
+        if !r.state.written() || r.writer.load(Ordering::Relaxed) != tid {
             return EPERM;
         }
         r.writer.store(0, Ordering::Relaxed);
-        r.state.fetch_and(!WRITER, Ordering::SeqCst);
-        r.wake_parked();
+        r.state.drop_writer();
+        r.state.wake_parked();
         OK
     })
 }
@@ -294,7 +223,7 @@ pub fn wunlock(id: u32, tid: u64) -> i32 {
 /// Parked threads (tests).
 #[cfg(test)]
 pub fn parked(id: u32) -> u32 {
-    slot(id).map_or(0, |r| r.parked.load(Ordering::SeqCst))
+    slot(id).map_or(0, |r| r.state.parked())
 }
 
 pub mod ffi {

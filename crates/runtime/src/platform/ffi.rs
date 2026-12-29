@@ -2,11 +2,10 @@
 //!
 //! | Export | Last callers |
 //! |---|---|
-//! | `ps3_yield` | `cellGcmSys.c`, `ppu_sysprx.cpp`, the SPU files |
-//! | `CreateEventA`, `SetEvent`, `WaitForSingleObject` | `cellGcmSys.c` |
+//! | `ps3_yield` | the SPU files |
+//! | `CreateEventA`, `SetEvent`, `WaitForSingleObject` | `lv2_register.c` |
 //! | `CreateThread` | `spu_channels.c` (`SPU_PCSAMPLE`), C++ fixtures |
 //! | `CloseHandle` | C++ fixtures |
-//! | `SetThreadPriority` | `cellAudio.c` (Linux, Android) |
 //! | `VirtualQuery`, `VirtualAlloc` | `spu/mfc/host.rs`; Aphelion on macOS |
 
 use crate::platform::event::{Event, Reset};
@@ -132,30 +131,6 @@ pub unsafe extern "C" fn CreateThread(
             ends.set();
         })
         .map_or(null_mut(), |_| handle(done))
-}
-
-/// `BOOL SetThreadPriority(HANDLE h, int priority)` for the calling thread
-/// (`GetCurrentThread()`), as a nice value. Without the right to go below 0 the thread stays
-/// as it is.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn SetThreadPriority(h: Handle, priority: c_int) -> c_int {
-    const CURRENT_THREAD: isize = -2;
-    if h as isize != CURRENT_THREAD {
-        return 0;
-    }
-    let nice = match priority {
-        15.. => -20,
-        2..=14 => -10,
-        1 => -5,
-        0 => 0,
-        -1 => 5,
-        -2 => 10,
-        _ => 19,
-    };
-    // SAFETY: 0 is the calling thread: Linux keeps a nice value per thread.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
-    1
 }
 
 const MEM_COMMIT: u32 = 0x1000;

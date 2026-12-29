@@ -27,7 +27,7 @@ Run existing game ports, compare behavior with RPCS3, and report discrepancies. 
 ## Development Setup
 
 ### Prerequisites
-- **Python 3.10+** — for recompiler tools
+- **Rust** (latest stable) — for the recompiler tools (`ps3-tools`) and the runtime
 - **CMake 3.20+** — build system
 - **C17/C++20 compiler** — MSVC 19.x (VS 2019+), GCC 12+, or Clang 15+
 - **Ninja** — build tool used by the commands below
@@ -37,19 +37,16 @@ Run existing game ports, compare behavior with RPCS3, and report discrepancies. 
 On macOS, install the command-line dependencies with:
 
 ```bash
-brew install cmake ninja python@3.12 sdl2
+brew install cmake ninja sdl2
 ```
 
 ### Building from Source
 
 ```bash
-git clone https://github.com/sp00nznet/ps3recomp.git
-cd ps3recomp
+# From the root of this repository: the recompiler tools, in target/release/ps3-tools
+cargo build --release -p perihelion-compiler --bin ps3-tools
 
-# macOS (on Linux, use: python3 -m venv .venv)
-"$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+cd ps3recomp
 
 # Build the runtime library
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -58,9 +55,6 @@ cmake --build build
 
 On Windows with Visual Studio:
 ```powershell
-py -3 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
 cmake -B build
 cmake --build build --config Release
 ```
@@ -73,7 +67,9 @@ cmake --build build-tests
 ctest --test-dir build-tests --output-on-failure
 ```
 
-This builds and runs the deterministic runtime synchronization stress suite.
+This builds and runs the deterministic runtime synchronization stress suite. The
+standalone C and C++ fixtures and the SPU program tests run from the repository root with
+`cargo test -p perihelion-ctests`.
 
 ---
 
@@ -83,7 +79,7 @@ Quick orientation for newcomers. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 
 ```
 ps3recomp/
-├── tools/          # Python pipeline: ELF parsing → disassembly → code lifting
+├── tools/          # Ghidra export script; the pipeline is Rust, ../crates/compiler
 ├── runtime/        # Core C runtime: PPU/SPU contexts, virtual memory, LV2 syscalls
 ├── libs/           # HLE modules, one row each in docs/MODULE_STATUS.md (the bulk of the code)
 ├── include/ps3emu/ # Public API headers for game projects
@@ -91,7 +87,7 @@ ps3recomp/
 └── docs/           # Documentation (one Markdown file per topic)
 ```
 
-**Data flow:** PS3 ELF → `tools/` analyzes and lifts to C → game project links against `runtime/` + `libs/` → native executable.
+**Data flow:** PS3 ELF → `ps3-tools` analyzes and lifts to C → game project links against `runtime/` + `libs/` → native executable.
 
 ---
 
@@ -110,10 +106,8 @@ ps3recomp/
 - **C++20 standard** — game projects use C++ for convenience
 - **`extern "C"`** when including runtime/lib headers from C++
 
-### Python Code (tools/)
-- **Python 3.10+**, type hints encouraged
-- **snake_case** for functions and variables
-- Standard library preferred over external dependencies
+### Tools
+- Rust, in `crates/compiler`; run `cargo fmt`, `cargo clippy` and `cargo test` on what you touch
 
 ### General
 - No trailing whitespace

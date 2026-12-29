@@ -21,50 +21,13 @@ fn with_buf(init: &str, cap: usize, f: impl FnOnce(*mut c_char, usize)) -> Strin
 #[cfg(not(test))]
 mod real {
     use super::{Handler, with_buf};
-    use std::ffi::{CString, c_char, c_int};
-
-    /// A Rust string as a C one; an interior NUL cuts it, as C would.
-    fn cstr(s: &str) -> CString {
-        let end = s.find('\0').unwrap_or(s.len());
-        CString::new(&s[..end]).unwrap_or_default()
-    }
+    use std::ffi::{c_char, c_int};
 
     unsafe extern "C" {
         fn vm_write32(a: u64, v: u32);
         fn vm_write64(a: u64, v: u64);
-        fn ps3_vfs_override_path(guest: *const c_char, host: *mut c_char, cap: usize) -> c_int;
-        fn ps3_vfs_ps3game_fallback(path: *mut c_char, cap: usize);
         fn aph_menu_archive_path(path: *mut c_char, cap: usize, read_only: c_int);
-        fn ds_player_enabled() -> c_int;
-        fn ds_player_adpcm(
-            data: *const u8,
-            bytes: u32,
-            rate: u32,
-            spk: f32,
-            felt: f32,
-            owner: u32,
-            delay_ms: u32,
-            name: *const c_char,
-        );
-        fn ds_player_line(
-            data: *const u8,
-            bytes: u32,
-            rate: u32,
-            spk: f32,
-            delay_ms: u32,
-            name: *const c_char,
-        ) -> u32;
-        fn ds_player_line_read(token: u32, bytes: u32);
-        fn ps3_qpc_us() -> u64;
-        static g_aph_wav8_blocks: u64;
     }
-    #[cfg(not(all(unix, not(target_os = "android"), not(target_family = "wasm"))))]
-    unsafe extern "C" {
-        fn rsx_ww_host_write(host: *const std::ffi::c_void, len: usize);
-        fn rsx_ww_host_write_begin(host: *const std::ffi::c_void, len: usize);
-        fn rsx_ww_host_write_end(host: *const std::ffi::c_void, len: usize);
-    }
-    #[cfg(all(unix, not(target_os = "android"), not(target_family = "wasm")))]
     use crate::rsx::writewatch::{
         rsx_ww_host_write, rsx_ww_host_write_begin, rsx_ww_host_write_end,
     };
@@ -86,28 +49,9 @@ mod real {
     pub fn register(nid: u32, name: &'static std::ffi::CStr, f: Handler) {
         crate::ppu::hle::register_c_ctx(nid, name, f);
     }
-    /// `ps3_vfs_override_path`: `Some(None)` for a path the override refuses, `None` for one it
-    /// does not take.
-    #[allow(
-        clippy::option_option,
-        reason = "three answers: not taken, refused, a path"
-    )]
-    pub fn override_path(guest: &str, cap: usize) -> Option<Option<String>> {
-        let g = cstr(guest);
-        let mut rc = 0;
-        // SAFETY: `g` is a C string and the buffer holds `cap` bytes.
-        let out = with_buf("", cap, |p, n| {
-            rc = unsafe { ps3_vfs_override_path(g.as_ptr(), p, n) }
-        });
-        match rc {
-            0 => None,
-            r if r < 0 => Some(None),
-            _ => Some(Some(out)),
-        }
-    }
-    pub fn ps3game_fallback(path: &str, cap: usize) -> String {
-        // SAFETY: the buffer holds `cap` bytes and starts as `path`.
-        with_buf(path, cap, |p, n| unsafe { ps3_vfs_ps3game_fallback(p, n) })
+    /// The title's id when it runs from the hard disk.
+    pub fn hdd_title() -> Option<&'static str> {
+        crate::libs::system::game::hdd_title()
     }
     pub fn menu_archive_path(path: &str, cap: usize, read_only: bool) -> String {
         // SAFETY: the buffer holds `cap` bytes and starts as `path`.
@@ -116,67 +60,32 @@ mod real {
         })
     }
     pub fn ds_enabled() -> bool {
-        // SAFETY: a plain query.
-        unsafe { ds_player_enabled() != 0 }
+        crate::audio::ds_player::enabled()
     }
-    pub fn ds_adpcm(data: &[u8], rate: u32, spk: f32, owner: u32, delay: u32, name: &str) {
-        let n = cstr(name);
-        let bytes = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        // SAFETY: `data` holds `bytes` bytes; the player copies it.
-        unsafe {
-            ds_player_adpcm(
-                data.as_ptr(),
-                bytes,
-                rate,
-                spk,
-                0.0,
-                owner,
-                delay,
-                n.as_ptr(),
-            );
-        }
+    pub fn ds_adpcm(d: &[u8], rate: u32, spk: f32, owner: u32, delay: u32, name: &str) -> bool {
+        crate::audio::ds_player::adpcm(d, rate, spk, owner, delay, name)
     }
-    pub fn ds_line(data: &[u8], rate: u32, spk: f32, delay: u32, name: &str) -> u32 {
-        let n = cstr(name);
-        let bytes = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        // SAFETY: as `ds_adpcm`.
-        unsafe { ds_player_line(data.as_ptr(), bytes, rate, spk, delay, n.as_ptr()) }
+    pub fn ds_line(d: &[u8], rate: u32, spk: f32, delay: u32, name: &str) -> Option<u32> {
+        crate::audio::ds_player::line(d, rate, spk, delay, name)
     }
     pub fn ds_line_read(token: u32, bytes: u32) {
-        // SAFETY: a plain call.
-        unsafe { ds_player_line_read(token, bytes) }
+        crate::audio::ds_player::line_read(token, bytes);
     }
-    pub fn qpc_us() -> u64 {
-        // SAFETY: a plain call.
-        unsafe { ps3_qpc_us() }
-    }
+    pub use crate::clock::us as qpc_us;
     pub fn wav8_blocks() -> u64 {
-        // SAFETY: a counter cellAudio.c bumps; read as the C did, without a lock.
-        unsafe { std::ptr::read_volatile(&raw const g_aph_wav8_blocks) }
+        crate::audio::tap::wav8_blocks()
     }
     pub fn invoke_guest(opd: u32, a: [u64; 8]) {
         crate::hle::guest::call(opd, &a);
     }
     pub fn ww_open(host: *const u8, len: usize) {
-        // SAFETY: the watch only looks at the range's pages.
-        #[allow(unused_unsafe, reason = "C on some hosts, Rust on others")]
-        unsafe {
-            rsx_ww_host_write(host.cast(), len);
-        }
+        rsx_ww_host_write(host.cast(), len);
     }
     /// Runs `f`, a kernel write into guest memory, inside the watch's bracket.
     pub fn ww_bracket<R>(host: *const u8, len: usize, f: impl FnOnce() -> R) -> R {
-        #[allow(unused_unsafe, reason = "C on some hosts, Rust on others")]
-        // SAFETY: as `ww_open`; the end is given the same range.
-        unsafe {
-            rsx_ww_host_write_begin(host.cast(), len);
-        }
+        rsx_ww_host_write_begin(host.cast(), len);
         let r = f();
-        #[allow(unused_unsafe, reason = "C on some hosts, Rust on others")]
-        // SAFETY: as above.
-        unsafe {
-            rsx_ww_host_write_end(host.cast(), len);
-        }
+        rsx_ww_host_write_end(host.cast(), len);
         r
     }
 }
@@ -236,15 +145,8 @@ pub mod test {
         let name = name.to_str().unwrap_or("?");
         REGISTERED.lock().unwrap().push((nid, name, f));
     }
-    #[allow(
-        clippy::option_option,
-        reason = "three answers: not taken, refused, a path"
-    )]
-    pub const fn override_path(_: &str, _: usize) -> Option<Option<String>> {
+    pub const fn hdd_title() -> Option<&'static str> {
         None
-    }
-    pub fn ps3game_fallback(path: &str, _: usize) -> String {
-        path.to_owned()
     }
     pub fn menu_archive_path(path: &str, _: usize, _: bool) -> String {
         path.to_owned()
@@ -252,9 +154,11 @@ pub mod test {
     pub const fn ds_enabled() -> bool {
         false
     }
-    pub const fn ds_adpcm(_: &[u8], _: u32, _: f32, _: u32, _: u32, _: &str) {}
-    pub const fn ds_line(_: &[u8], _: u32, _: f32, _: u32, _: &str) -> u32 {
-        0
+    pub const fn ds_adpcm(_: &[u8], _: u32, _: f32, _: u32, _: u32, _: &str) -> bool {
+        false
+    }
+    pub const fn ds_line(_: &[u8], _: u32, _: f32, _: u32, _: &str) -> Option<u32> {
+        None
     }
     pub const fn ds_line_read(_: u32, _: u32) {}
     pub fn qpc_us() -> u64 {

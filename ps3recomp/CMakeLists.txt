@@ -30,7 +30,6 @@ file(GLOB_RECURSE HLE_SOURCES
     "libs/system/*.c"
     "libs/filesystem/*.c"
     "libs/input/*.c"
-    "libs/audio/*.c"
     "libs/video/*.c"
     "libs/spurs/*.c"
 )
@@ -110,7 +109,6 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/system"
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/filesystem"
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/input"
-    "${CMAKE_CURRENT_SOURCE_DIR}/libs/audio"
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/spurs"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu"
@@ -271,7 +269,7 @@ endif()
 if(WIN32)
     target_link_libraries(ps3recomp_runtime PRIVATE
         ws2_32      # Winsock for network modules
-        ole32       # COM for WASAPI audio
+        ole32       # COM for the runtime's WASAPI output (crates/runtime/src/audio)
         bcrypt      # BCryptGenRandom for SSL RNG
     )
     # aph: a Windows build that shares Android's SDL2 input/audio/window
@@ -286,12 +284,11 @@ if(WIN32)
         endif()
         target_link_libraries(ps3recomp_runtime PUBLIC SDL2::SDL2)
         target_compile_definitions(ps3recomp_runtime PUBLIC
-            PS3RECOMP_PAD_USE_SDL2 PS3RECOMP_AUDIO_USE_SDL2)
+            PS3RECOMP_PAD_USE_SDL2)
         message(STATUS "  SDL2:         Windows pad/audio/window via SDL2")
     endif()
 else()
-    # cellPad and cellAudio select their SDL2 backends unconditionally off
-    # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
+    # The pads and the sound use the SDL3 that sdl2-compat brings, so SDL2 is required
     # here -- docs/BUILDING.md already lists it as the Linux/macOS dependency.
     # A parent project (the Android build) may already have added SDL2 from
     # source; its target is then the SDL2 to use, and there is no package.
@@ -310,7 +307,7 @@ else()
         message(STATUS "  SDL2:         found (input + audio backends enabled)")
     else()
         message(FATAL_ERROR
-            "SDL2 not found. It provides the cellPad and cellAudio backends on "
+            "SDL2 not found. The window, the pads and the sound need it on "
             "non-Windows hosts.\n"
             "  macOS:  brew install sdl2\n"
             "  Debian: apt install libsdl2-dev\n"
@@ -487,15 +484,6 @@ if(PS3RECOMP_BUILD_TESTS)
     # null; Apple's ld64 refuses it unless told it may stay undefined.
     if(APPLE)
         add_link_options("LINKER:-U,_ps3_host_thread_started")
-    endif()
-    # cellGcm's FIFO walker without a backend: where GET_REPORT writes for
-    # each report DMA context. Links the runtime like the POSIX host below.
-    if(UNIX)
-        add_subdirectory(tests/gcm_reports)
-        # The per-call tile and zcull log lines, gated on PS3_VERBOSE.
-        add_subdirectory(tests/gcm_tile_log)
-        # The same walker's JUMP decode: the old and the new form.
-        add_subdirectory(tests/gcm_fifo_jump)
     endif()
     # PS3_LOG_FIRST, the saturating counter behind the "first n times" log lines.
     add_executable(test_log_first tests/test_log_first.c)

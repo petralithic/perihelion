@@ -266,7 +266,9 @@ impl Foreground {
         match self.phase {
             Phase::Idle => String::new(),
             Phase::Running if total == 0 => "Looking".into(),
-            Phase::Running => format!("{done} of {total}"),
+            Phase::Running => {
+                crate::host_ui::words::fill("{} of {}", &[&done.to_string(), &total.to_string()])
+            }
             Phase::Done => "Ready".into(),
             Phase::Skipped => "Skipped".into(),
             Phase::Nothing => "Play a while first".into(),

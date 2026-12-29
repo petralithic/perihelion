@@ -54,6 +54,7 @@ pub mod lv2;
 pub mod mouse_capture;
 pub mod msg_dialog;
 pub mod pad;
+mod parking;
 pub mod photo;
 pub mod platform;
 pub mod ppu;

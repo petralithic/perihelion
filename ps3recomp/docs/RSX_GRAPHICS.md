@@ -12,19 +12,19 @@ The RSX graphics pipeline has three layers, each in its own source file:
 Game code (recompiled C)
     │
     ▼
-cellGcmSys HLE                    ← libs/video/cellGcmSys.c (33+ functions)
+cellGcmSys HLE                    ← crates/runtime/src/rsx/gcm/ (Rust)
   │ State management: display buffers, IO mapping, flip/VBlank,
   │ tile/zcull config, command buffer control (put/get/ref),
   │ local memory allocator, offset tables, timestamps
   │
   ▼
-RSX Command Processor             ← libs/video/rsx_commands.c
+RSX Command Processor             ← crates/runtime/src/rsx/commands
   │ Parses NV47xx FIFO command buffer
   │ Tracks all GPU state with dirty flags
   │ Dispatches to registered backend via callbacks
   │
-  ├──▶ Null Backend               ← libs/video/rsx_null_backend.c
-  │    Win32 window + GDI clear color (debugging)
+  ├──▶ Null Backend               ← crates/runtime/src/rsx/null.rs
+  │    Headless: draws nothing
   │
   ├──▶ D3D12 Backend              ← libs/video/rsx_d3d12_backend.c
   │    Real GPU rendering (Windows) with compiled shaders
@@ -44,7 +44,7 @@ Supporting files:
 
 ## Layer 1: cellGcmSys (HLE Module)
 
-**File:** `libs/video/cellGcmSys.c` (~800 lines, 33+ functions)
+**Files:** `crates/runtime/src/rsx/gcm/` (Rust)
 
 The game interacts with the GPU through `cellGcmSys` — the PS3 SDK's RSX interface. Our HLE implementation provides:
 
@@ -85,7 +85,7 @@ The game interacts with the GPU through `cellGcmSys` — the PS3 SDK's RSX inter
 
 ## Layer 2: RSX Command Processor
 
-**File:** `libs/video/rsx_commands.c` (~400 lines) + `rsx_commands.h` (~300 lines)
+**Files:** `crates/runtime/src/rsx/commands/` + `libs/video/rsx_commands.h`
 
 ### How It Works
 
@@ -135,7 +135,6 @@ Each category has a **dirty flag**. When a method modifies state, the dirty flag
 // Game writes methods to command buffer via put pointer
 // We process them when the game calls flip or when we detect put > get
 
-int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size);
 // Parses headers, extracts method+data, calls rsx_process_method for each
 
 int rsx_process_method(rsx_state* state, u32 method, u32 data);
@@ -190,12 +189,12 @@ Register a backend with `rsx_set_backend(&my_backend)`. Only one backend can be 
 
 ### Null Backend
 
-**File:** `libs/video/rsx_null_backend.c`
+**File:** `crates/runtime/src/rsx/null.rs`
 
-Debug backend that creates a Win32 window and displays the RSX clear color via GDI. Shows an FPS counter and debug overlay text. Use this to verify the command pipeline works before switching to D3D12.
+Headless: no window and nothing drawn. Use it to check that the command pipeline runs on a machine with no GPU.
 
 ```c
-rsx_null_backend_init(1280, 720, "My Game");  // creates window
+rsx_null_backend_init(1280, 720, "My Game");
 // ... game runs ...
 rsx_null_backend_pump_messages();              // call each frame
 ```
@@ -395,14 +394,10 @@ For each unique shader program the game uses:
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `cellGcmSys.c` | 830 | RSX state management HLE (33+ functions) |
-| `cellGcmSys.h` | 310 | GCM struct definitions and constants |
 | `cellVideoOut.c` | 100 | Video output resolution/mode config |
 | `cellResc.c` | 254 | Resolution scaling (16 functions) |
-| `rsx_commands.c` | 400 | NV47xx FIFO parser + state tracker |
 | `rsx_commands.h` | 300 | Method defines, rsx_state, rsx_backend |
 | `rsx_d3d12_backend.c` | 700 | D3D12 rendering (device, PSO, VB, shaders) |
 | `rsx_d3d12_shaders.h` | 100 | Built-in HLSL shader strings |
-| `rsx_null_backend.c` | 260 | Win32 window + GDI clear |
 | `rsx_primitives.h` | 112 | Topology mapping + index conversion |
 | `rsx_vertex_formats.h` | 115 | Vertex type → DXGI format mapping |

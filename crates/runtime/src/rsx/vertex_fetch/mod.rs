@@ -29,12 +29,13 @@
 
 mod ffi;
 pub mod remap;
+mod state;
 #[cfg(test)]
 mod tests;
 
 use std::ffi::c_void;
 
-use super::dispatch::{Head, NUM_REGS, OFFSET_SEEN};
+use super::dispatch::{NUM_REGS, Rsx};
 
 /// `RSX_DSP_NUM_VERTEX_ATTR`.
 pub const NUM_ATTR: usize = 16;
@@ -187,20 +188,22 @@ pub struct Regs<'a> {
     seen: &'a [u32; NUM_REGS],
 }
 
-impl Regs<'_> {
+impl<'a> Regs<'a> {
+    #[must_use]
+    pub const fn new(rsx: &'a Rsx) -> Self {
+        Self {
+            regs: &rsx.regs,
+            seen: &rsx.seen,
+        }
+    }
+
     /// # Safety
     ///
     /// `rsx` points to a live `rsx_dispatch` that nothing writes during `'a`.
     #[must_use]
     pub const unsafe fn of(rsx: *const c_void) -> Self {
-        // SAFETY: the caller's contract; the struct starts with `Head` and holds `seen` at
-        // OFFSET_SEEN (checked on both sides).
-        unsafe {
-            Self {
-                regs: &(*rsx.cast::<Head>()).regs,
-                seen: &*rsx.byte_add(OFFSET_SEEN).cast(),
-            }
-        }
+        // SAFETY: the caller's contract.
+        Self::new(unsafe { &*rsx.cast::<Rsx>() })
     }
 
     const fn reg(&self, method: u32) -> u32 {
@@ -313,7 +316,7 @@ fn span(refs: &[Ref], el: impl Fn(Ref) -> u32) -> (u32, u32) {
 }
 
 /// `rsx_dsp_resolve_vertex_offset`: base + array offset, wrapped to a location's 2^28 bytes.
-const fn resolve_offset(base: u32, offset: u32) -> u32 {
+pub const fn resolve_offset(base: u32, offset: u32) -> u32 {
     base.wrapping_add(offset) & 0x0FFF_FFFF
 }
 
@@ -487,17 +490,6 @@ impl Plan {
             }
         }
         true
-    }
-}
-
-/// `rsx_vertex_topology_plan`: whether a primitive draws through an index buffer (a remapped
-/// triangle list, strips, fans and quads), or None when the renderer does not draw it.
-#[must_use]
-pub const fn topology_indexed(primitive: u32, refs_remapped: bool) -> Option<bool> {
-    match primitive {
-        5 => Some(refs_remapped),
-        6..=8 => Some(true),
-        _ => None,
     }
 }
 

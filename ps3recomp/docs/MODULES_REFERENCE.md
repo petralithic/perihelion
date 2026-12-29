@@ -279,7 +279,7 @@ struct CellPadData {
 
 ### cellAudio
 
-**File:** `libs/audio/cellAudio.c`
+**File:** `crates/runtime/src/libs/audio/cell.rs` (the calls), `crates/runtime/src/audio` (the ports, the mixing thread, the output)
 **Purpose:** PS3 audio output with real mixing
 
 **Backends:**

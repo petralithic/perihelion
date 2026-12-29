@@ -235,6 +235,67 @@ pub fn store(ea: u32, data: &[u8]) {
     block(ea, len, || write(ea, data));
 }
 
+/// Whether an SPU has ever reserved a line of `[ea, ea + len)`: a store there goes through
+/// [`copy`]. Looks at 64 lines at a time.
+#[cfg(not(test))]
+pub fn marked(ea: u32, len: u32) -> bool {
+    // SAFETY: as in `line_marked`.
+    let bits = unsafe { std::ptr::read_volatile(&raw const c::g_spu_coh_bits) };
+    if bits.is_null() || len == 0 {
+        return false;
+    }
+    let (first, last) = (ea >> 7, ea.saturating_add(len - 1) >> 7);
+    (first >> 6..=last >> 6).any(|w| {
+        // SAFETY: as in `line_marked`; these eight bytes hold the bits of 64 lines.
+        let word = unsafe { bits.cast::<[u8; 8]>().add(w as usize).read_volatile() };
+        let mut word = u64::from_le_bytes(word);
+        if w == first >> 6 {
+            word &= u64::MAX << (first & 63);
+        }
+        if w == last >> 6 {
+            word &= u64::MAX >> (63 - (last & 63));
+        }
+        word != 0
+    })
+}
+
+/// `memmove` in guest space, as coherent stores. An SPU's lock-line commands wait while a
+/// reserved line is stored to, so a long copy lets them in every 4 KB.
+///
+/// # Safety
+/// `src` and `dst` are `len` bytes each, `dst` guest memory at `ea`.
+#[cfg(not(test))]
+pub unsafe fn copy(ea: u32, dst: *mut u8, src: *const u8, len: u32) {
+    const PIECE: u32 = 4096;
+    if !marked(ea, len) {
+        // SAFETY: the caller's contract.
+        unsafe { std::ptr::copy(src, dst, len as usize) };
+        return;
+    }
+    let from = src.addr().wrapping_sub(crate::vm::base().addr());
+    let from = u32::try_from(from).ok();
+    let piece = |at: u32| {
+        let n = PIECE.min(len - at);
+        block(ea + at, n, || {
+            // SAFETY: the caller's contract, `at + n` at most `len`; the lock is held when the
+            // piece has a reserved line, and the source's soft lines are shut out with it.
+            unsafe {
+                if let Some(from) = from.filter(|_| marked(ea + at, n)) {
+                    c::spu_coh_soft_enter_impl(from.wrapping_add(at), n);
+                }
+                std::ptr::copy(src.add(at as usize), dst.add(at as usize), n as usize);
+            }
+        });
+    };
+    let pieces = (0..len).step_by(PIECE as usize);
+    // In the order that never overwrites what a later piece reads.
+    if dst.cast_const() <= src {
+        pieces.for_each(piece);
+    } else {
+        pieces.rev().for_each(piece);
+    }
+}
+
 /// Sets `len` guest bytes at `ea` to `v`, as one coherent block store.
 pub fn fill(ea: u32, v: u8, len: u32) {
     block(ea, len, || fill_raw(ea, v, len));

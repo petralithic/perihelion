@@ -15,6 +15,10 @@
 //!   of it there from the start and with no page protection, so commits and protection changes
 //!   succeed without doing anything and guard pages are not enforced.
 
+pub mod hle_window;
+
+#[cfg(all(unix, not(target_family = "wasm")))]
+use crate::rsx::writewatch;
 use std::ffi::c_int;
 
 /// `CELL_OK`.
@@ -78,6 +82,16 @@ fn ready() -> bool {
     !base().is_null() || unsafe { std::ptr::read_volatile(&raw const ppu_vm_size) } != 0
 }
 
+/// The host address of the `bytes` guest bytes at `ea`, or null when guest memory is not mapped
+/// or the range leaves its 4 GB.
+pub(crate) fn host(ea: u32, bytes: u32) -> *mut u8 {
+    if ready() && in_guest_space(ea, bytes) {
+        base().wrapping_add(ea as usize)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
 /// Whether `[addr, addr + size)` stays inside the 4 GB guest space. A range past it would
 /// reach host memory beyond the guest reservation.
 const fn in_guest_space(addr: u32, size: u32) -> bool {
@@ -136,6 +150,10 @@ const READ_WRITE: Access = Access {
 #[cfg(all(unix, not(target_family = "wasm")))]
 /// The host pages covering guest `[addr, addr + size)`: (offset from `vm_base`, length).
 fn host_span(addr: u32, size: u32) -> (usize, usize) {
+    if size == 0 {
+        // No page, not the one `addr` is in.
+        return (addr as usize, 0);
+    }
     let page = u64::from(host_page_size());
     let start = u64::from(addr) & !(page - 1);
     let end = align_up(u64::from(addr) + u64::from(size), page);
@@ -149,6 +167,9 @@ fn host_span(addr: u32, size: u32) -> (usize, usize) {
 /// Applies `access` to the host pages covering the guest range. False when the host refuses.
 #[cfg(all(unix, not(target_family = "wasm")))]
 fn set_access(addr: u32, size: u32, access: Access) -> bool {
+    if size == 0 {
+        return true;
+    }
     let mut prot = libc::PROT_NONE;
     if access.read {
         prot |= libc::PROT_READ;
@@ -161,12 +182,18 @@ fn set_access(addr: u32, size: u32, access: Access) -> bool {
     }
     let (offset, len) = host_span(addr, size);
     let host = base().wrapping_add(offset);
-    let bracket = WatchBracket::new(base().wrapping_add(addr as usize), size as usize, host, len);
+    // The RSX write watch keeps pages it tracks read-only, in both of their mappings where the PPU
+    // has its fastmem view, and this change reaches the arena only. Held open from here to the
+    // end, no page is left read-only in the view with the watch no longer knowing it (the title's
+    // next write there crashed: memory freed and allocated again while a texture in it was
+    // cached), and none is closed again behind this change.
+    let guest = base().wrapping_add(addr as usize).cast_const().cast();
+    writewatch::rsx_ww_host_write_begin(guest, size as usize);
     // SAFETY: `host..host + len` lies inside the 4 GB guest reservation (the span of a 32-bit
     // range widened to whole pages, and the reservation is 4 GB aligned), so this changes the
     // protection of guest pages only.
     let rc = unsafe { libc::mprotect(host.cast(), len, prot) };
-    bracket.done();
+    writewatch::rsx_ww_host_write_end(guest, size as usize);
     rc == 0
 }
 
@@ -174,57 +201,6 @@ fn set_access(addr: u32, size: u32, access: Access) -> bool {
 #[cfg(all(unix, not(target_family = "wasm")))]
 fn commit(addr: u32, size: u32) -> bool {
     set_access(addr, size, READ_WRITE)
-}
-
-/// Tells the RSX write watch about a protection change it did not make, so a page it keeps
-/// read-only to see the guest's writes is not opened (or closed) behind its back.
-#[cfg(all(unix, not(target_family = "wasm")))]
-struct WatchBracket {
-    #[cfg_attr(target_os = "android", allow(dead_code))]
-    guest: (*const u8, usize),
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    host: (*const u8, usize),
-}
-
-#[cfg(all(unix, not(target_family = "wasm")))]
-impl WatchBracket {
-    fn new(guest: *const u8, guest_len: usize, host: *const u8, host_len: usize) -> Self {
-        let b = Self {
-            guest: (guest, guest_len),
-            host: (host, host_len),
-        };
-        // Desktop POSIX: perihelion's own watch (rsx::writewatch). The range is held open from
-        // here to the end, so the watch cannot re-arm a page between the change and its end.
-        #[cfg(not(target_os = "android"))]
-        crate::rsx::writewatch::rsx_ww_host_write_begin(b.guest.0.cast(), b.guest.1);
-        // Android: the C watch the Android runtime carries (`rsx_writewatch.c`), over whole
-        // host pages, held open the same way. That opens a watched page in both of its mappings:
-        // the change this brackets reaches the arena only, and a page left read-only in the PPU's
-        // fastmem view, with the watch no longer knowing it, crashed the game at its next write
-        // (memory freed and allocated again while a texture there was cached).
-        #[cfg(target_os = "android")]
-        // SAFETY: the Android watch accepts any range and only records it.
-        unsafe {
-            rsx_ww_host_write_begin(b.host.0.cast(), b.host.1);
-        }
-        b
-    }
-
-    fn done(self) {
-        #[cfg(not(target_os = "android"))]
-        crate::rsx::writewatch::rsx_ww_host_write_end(self.guest.0.cast(), self.guest.1);
-        #[cfg(target_os = "android")]
-        // SAFETY: as in `new`.
-        unsafe {
-            rsx_ww_host_write_end(self.host.0.cast(), self.host.1);
-        }
-    }
-}
-
-#[cfg(target_os = "android")]
-unsafe extern "C" {
-    fn rsx_ww_host_write_begin(host: *const std::ffi::c_void, len: usize);
-    fn rsx_ww_host_write_end(host: *const std::ffi::c_void, len: usize);
 }
 
 #[cfg(windows)]
@@ -578,5 +554,6 @@ mod tests {
         assert_eq!(len, page);
         let (offset, len) = host_span(page as u32 - 1, 2);
         assert_eq!((offset, len), (0, 2 * page));
+        assert_eq!(host_span(0x1234, 0).1, 0, "no bytes, no page");
     }
 }

@@ -184,9 +184,11 @@ pub fn prepare(data: &MeshData<'_>, kind: MeshKind, flags: MeshFlags) -> Prepare
     let mut tris = Vec::new();
     pack_tris(&bvh, &corners, &mut tris);
     let build_cost = bvh.sah_cost();
-    if kind == MeshKind::Static {
-        indices = Vec::new();
-    }
+    let indices = if kind == MeshKind::Static {
+        Vec::new()
+    } else {
+        indices
+    };
     Prepared {
         kind,
         flags,

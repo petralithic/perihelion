@@ -1,14 +1,8 @@
 /* spu_lifted_job.h — run a lifted SPU job with the SPURS task ABI.
  *
- * The bridge between the lv2 SPU-thread-group layer (runtime/syscalls/lv2_register.c,
- * which runs SPU threads as registered PPU-fallbacks) and the lifted-execution layer
- * (a lifted spu_func from spu_lifter). A SPURS task / SPU thread receives its argument
- * (the job/task descriptor effective address) in r3 and runs against its 256 KB local
- * store; this helper sets that up, runs the lifted entry, and bridges the local store.
- *
- * Wiring into lv2: register `spu_lifted_fallback` for an SPU image's entry point with
- * `user` = the lifted entry fn; lv2's spu_fallback_thread_proc then calls it with
- * (tid, args_ea, args_size, user), and we run the lifted job on that thread's LS.
+ * A SPURS task or job receives its argument (the task's or job's descriptor address) in r3
+ * and runs against its 256 KB local store; this helper sets that up, runs the lifted entry and
+ * bridges the local store. lv2's SPU threads run in crates/runtime spu/lifted_thread.rs.
  */
 #ifndef SPU_LIFTED_JOB_H
 #define SPU_LIFTED_JOB_H
@@ -28,90 +22,6 @@ extern uint8_t* vm_base;
 
 
 
-/* Run an UN-LIFTED SPU image via the interpreter. Same context/LS/ABI bring-up
- * as spu_run_lifted_job (r1 = LS top, LS in/out, raw-thread arg EA in r3), but
- * the engine is the interpreter fetching from live local store — so a title's
- * SPU jobs run without lifting them first. The channel/DMA ABI (spu_wrch/rdch,
- * MFC) is shared, so DMA, mailboxes, and event signalling behave identically.
- * Returns the SPU's stop code. */
-/* inmbox_val: if nonzero, pre-loads the SPU inbound mailbox so the job's first
- * `rdch SPU_RdInMbox` returns it -- this is how a persistent-worker sim SPU
- * receives its per-frame work-descriptor EA (delivered by the game's per-frame
- * event-port send). 0 for the initial group_start run. */
-static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc,
-                                         uint32_t args_ea, int image_id,
-                                         uint32_t spu_id, uint32_t group_id,
-                                         uint32_t inmbox_val)
-{
-    extern uint8_t* vm_base;
-    spu_context ctx;
-    spu_context_init(&ctx, 0);
-    if (inmbox_val) spu_channel_write(&ctx.ch_in_mbox, inmbox_val);
-    /* Identify the context as the real thread so a WrOutMbox/WrOutIntrMbox the
-     * SPU issues reaches the RIGHT connected event queue: g_spu_out_mbox_hook ->
-     * ydkj_spu_out_mbox_deliver looks the thread up by spu_id. Left at 0 (the
-     * spu_context_init default), delivery finds no thread and silently drops the
-     * event -- which is why the sim SPUs' natural completion signals never woke
-     * the waiting PPU. */
-    ctx.spu_id       = spu_id;
-    ctx.spu_group_id = group_id;
-    /* SPU_CTX_LOG=1: one line per job context, with its address. "Three
-     * contexts for one dispatch" is otherwise unanswerable -- every other
-     * probe sees contexts only once they reserve. */
-    { static int s_cl = -1;
-      if (s_cl < 0) s_cl = getenv("SPU_CTX_LOG") ? 1 : 0;
-      if (s_cl) { fprintf(stderr, "[spu-ctx] new job context %p image=%d entry=0x%05X\n",
-                          (void*)&ctx, image_id, entry_pc); fflush(stderr); } }
-    ctx.image_id = image_id;
-    ctx.gpr[1]._u32[0] = SPU_LS_SIZE - 0x10;       /* SPU stack top, 16B aligned */
-    if (local_store) memcpy(ctx.ls, local_store, SPU_LS_SIZE);
-    /* Raw-SPU-thread ABI: sys_spu_thread_argument is 4 u64s (arg1..arg4) passed
-     * in r3..r6. Each is a 64-bit effective address the SPU treats as the pair
-     * {word0 = EA-low, word1 = EA-high}: DMA code writes MFC_EAL from word0 and
-     * asserts (dma.h) that word1 (EA-high) is 0 (main memory is 32-bit
-     * addressable). So the low 32 bits of the guest u64 go in word0, high in
-     * word1 -- NOT the plain big-endian doubleword order (which would put the EA
-     * in word1 and trip the assert on any real pointer arg). */
-    if (args_ea && vm_base) {
-        for (int i = 0; i < 4; i++) {
-            const uint8_t* p = vm_base + args_ea + i * 8;
-            uint32_t hi = ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
-            uint32_t lo = ((uint32_t)p[4]<<24)|((uint32_t)p[5]<<16)|((uint32_t)p[6]<<8)|p[7];
-            ctx.gpr[3 + i]._u32[0] = lo;
-            ctx.gpr[3 + i]._u32[1] = hi;
-        }
-    } else {
-        ctx.gpr[3]._u32[0] = args_ea;
-    }
-    spu_interp_run(&ctx, entry_pc);
-    /* Completion signal, exactly ONCE per run. Real hardware raises a PPU event
-     * only from WrOutIntrMbox; the plain mailbox is PPU-polled. But a sim SPU
-     * that finishes by writing only the PLAIN mailbox (Rubber Ducky's
-     * rbodycoll/isosurf/hfluid write 0x3F and never touch the intr mbox) then
-     * never wakes the PPU, which blocks in sys_event_queue_receive on its
-     * connected queue forever. Synthesise the event for that case here rather
-     * than forwarding every plain write from spu_wrch: a run writes the mailbox
-     * several times, and one event per WRITE oversupplies the queue until it
-     * desynchronises from the frame loop and wedges. One per RUN keeps the
-     * queue 1:1 with frames. Per-context, so concurrent SPUs can't race.
-     * ponytail: end-of-run check, not a channel-level counter -- the context
-     * already records which mailbox the run last used. */
-    if (!spu_channel_has_data(&ctx.ch_out_intr_mbox) &&
-         spu_channel_has_data(&ctx.ch_out_mbox)) {
-        extern void (*g_spu_out_mbox_hook)(uint32_t, uint32_t, int, uint32_t);
-        if (g_spu_out_mbox_hook)
-            g_spu_out_mbox_hook(ctx.spu_group_id, ctx.spu_id, 1, ctx.ch_out_mbox.value);
-    }
-    if (local_store) memcpy(local_store, ctx.ls, SPU_LS_SIZE);
-    /* `ctx` is about to go out of scope: take it out of the reserving set
-     * first, or the coherency walk dereferences this stack frame after it is
-     * gone. See spu_coh_unregister. */
-    spu_mfc_release(&ctx);
-    spu_coh_unregister(&ctx);
-    spu_mfc_release(&ctx);   /* or its MFC slot leaks and later SPUs share one engine */
-    return (int32_t)ctx.stop_code;
-}
-
 /* Run a lifted SPU job. `local_store` (256 KB, may be NULL) is the SPU thread's
  * local store; it is brought into the context, the job's arg EA is placed in r3
  * (the SPURS task ABI), the lifted entry runs, and the LS is written back.
@@ -130,38 +40,15 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
  * eaContext+0x10 descriptor: {0x40-marker handle, eaContext, queue/lock EA,
  * ...}). The claim CAS computes its atomic EA from r3.word2/3 & 0xFFFFFF80, so a
  * zero there locks address 0 and the runtime finds "no ready task". */
-/* Optional per-run setup for a RAW SPU THREAD (sys_spu_thread_*), as opposed to
- * a SPURS job. Pass NULL for the job case and nothing changes.
- *
- * A raw SPU thread is a persistent worker: it inits, hands the PPU a ready
- * handshake, then idles on its inbound mailbox waiting for commands. Three
- * things it needs that a fire-and-forget job does not:
- *
- *   inmbox_val    the command the PPU just wrote with
- *                 sys_spu_thread_write_spu_mb, pre-loaded so the worker's
- *                 `rdch SPU_RdInMbox` returns it.
- *   park_on_empty park (halt) instead of spinning when the inbox is empty, so
- *                 the run ENDS at the idle point and the host thread is free.
- *   spu_id        without it, a WrOutMbox the worker issues cannot be matched
- *                 back to an lv2 SPU thread, so the completion event is dropped
- *                 and the PPU waits in sys_event_queue_receive forever. The
- *                 interpreter path already sets this; the lifted path did not.
- */
-typedef struct spu_run_opts {
-    uint32_t inmbox_val;
-    int      park_on_empty;
-    uint32_t spu_id;
-    uint32_t group_id;
-} spu_run_opts;
-
 static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
                                              uint8_t* local_store,
                                              uint32_t args_ea,
                                              int image_id,
                                              int spurs_task_abi,
                                              const uint32_t* r3_override,
-                                             const spu_run_opts* opts)
+                                             const void* unused)
 {
+    (void)unused;   /* spu_workload.c still passes a null */
     if (!entry) return -1;
     spu_context ctx;
     spu_context_init(&ctx, 0);
@@ -170,24 +57,6 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
       if (s_cl) { fprintf(stderr, "[spu-ctx] new job context %p image=%d\n",
                           (void*)&ctx, image_id); fflush(stderr); } }
     ctx.image_id = image_id;     /* select this image's indirect-branch table */
-    if (opts) {
-        ctx.spu_id              = opts->spu_id;
-        ctx.spu_group_id        = opts->group_id;
-        ctx.park_on_empty_inmbox = opts->park_on_empty;
-        if (opts->inmbox_val) spu_channel_write(&ctx.ch_in_mbox, opts->inmbox_val);
-        /* Publish the LIVE context for the duration of the run so the PPU side
-         * (sys_spu_thread_write_spu_mb) can poke this worker's mailbox and wake
-         * it where it stands, instead of restarting it from its entry.
-         *
-         * This is what makes a persistent worker actually persistent: blocking
-         * inside rdch keeps the host thread's C stack alive, so the SPU's
-         * register state survives the wait. Park-and-restart cannot do that --
-         * local store persists but registers do not, so a re-run re-executes
-         * init and consumes the next command as though it were a startup
-         * parameter. */
-        extern void spu_thread_publish_ctx(uint32_t tid, void* c);
-        if (opts->spu_id) spu_thread_publish_ctx(opts->spu_id, &ctx);
-    }
     /* Initialize the SPU stack pointer to the top of local store (the SPU ABI
      * expects r1 = top-16, 16-byte aligned, with a NULL back-chain). Without
      * this it is 0 from spu_context_init, so the first `r1 -= frame` wraps
@@ -249,29 +118,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
             ctx.gpr[3]._u32[1] = args_ea;       /* eaContext -> r3.word1 */
         }
     } else {
-        /* RAW SPU THREAD (opts set): sys_spu_thread_argument is FOUR u64s
-         * (arg1..arg4) passed in r3..r6 -- not the address of that block. Each
-         * is a 64-bit EA the SPU reads as {word0 = EA-low, word1 = EA-high},
-         * so the guest u64's low half goes in word0 and the high half in word1
-         * (plain big-endian doubleword order would put the EA in word1 and trip
-         * the EA-high==0 assert in spu_dma.h on any real pointer argument).
-         * This is the same decode spu_run_interp_job already does.
-         *
-         * Handing the raw path `args_ea` itself instead made the worker read a
-         * pointer-to-its-arguments where it expected argument one: MultiStream's
-         * mixer ran ~12 hops of CRT, touched no channels at all, and returned
-         * (branch to LS 0) without ever reaching its service loop. */
-        if (opts && args_ea && vm_base) {
-            for (int i = 0; i < 4; i++) {
-                const uint8_t* p_ = vm_base + args_ea + i * 8;
-                uint32_t hi = ((uint32_t)p_[0]<<24)|((uint32_t)p_[1]<<16)|((uint32_t)p_[2]<<8)|p_[3];
-                uint32_t lo = ((uint32_t)p_[4]<<24)|((uint32_t)p_[5]<<16)|((uint32_t)p_[6]<<8)|p_[7];
-                ctx.gpr[3 + i]._u32[0] = lo;
-                ctx.gpr[3 + i]._u32[1] = hi;
-            }
-        } else {
-            ctx.gpr[3]._u32[0] = args_ea;                       /* simple-job arg -> r3 */
-        }
+        ctx.gpr[3]._u32[0] = args_ea;                           /* simple-job arg -> r3 */
     }
     /* The r3_override path already carries the game's 0x0040xxxx marker (which
      * passes the (r3.word0>>16)==0x40 gate), so do NOT clobber it. The earlier
@@ -299,40 +146,8 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
                 ctx.gpr[4]._u32[0], ctx.gpr[4]._u32[1], ctx.gpr[4]._u32[2], ctx.gpr[4]._u32[3]);
         fflush(stderr);
     }
-    int _halted = 0;
     { extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
-      _halted = spu_run_with_halt(entry, &ctx); }               /* run with halt pad   */
-    /* Raw-worker run summary (env SPU_WORKER_TRACE). A worker that produces no
-     * outbound word leaves the PPU blocked in sys_event_queue_receive forever,
-     * and the difference between "parked at its idle poll" and "fell over after
-     * three instructions" is invisible without this. */
-    if (opts && getenv("SPU_WORKER_TRACE")) {
-        fprintf(stderr, "[worker] spu=0x%X halted=%d steps=%llu status=0x%X pc=0x%05X "
-                "inmbox(n=%u) outmbox(n=%u v=0x%08X) outintr(n=%u v=0x%08X)\n",
-                ctx.spu_id, _halted, (unsigned long long)ctx.steps, (unsigned)ctx.status,
-                (unsigned)(ctx.pc & SPU_LS_MASK),
-                (unsigned)ctx.ch_in_mbox.count,
-                (unsigned)ctx.ch_out_mbox.count, ctx.ch_out_mbox.value,
-                (unsigned)ctx.ch_out_intr_mbox.count, ctx.ch_out_intr_mbox.value);
-        fflush(stderr);
-    }
-
-    /* Raw-thread completion signal. Hardware raises a PPU event only from
-     * WrOutIntrMbox; the plain mailbox is PPU-polled. A worker that reports
-     * completion on the PLAIN mailbox would otherwise never wake the PPU
-     * blocked in sys_event_queue_receive. Same one-per-RUN rule the
-     * interpreter path uses -- one event per WRITE oversupplies the queue.
-     * Jobs (opts == NULL) keep their old behaviour exactly. */
-    if (opts && !spu_channel_has_data(&ctx.ch_out_intr_mbox) &&
-        spu_channel_has_data(&ctx.ch_out_mbox)) {
-        extern void (*g_spu_out_mbox_hook)(uint32_t, uint32_t, int, uint32_t);
-        if (g_spu_out_mbox_hook)
-            g_spu_out_mbox_hook(ctx.spu_group_id, ctx.spu_id, 1, ctx.ch_out_mbox.value);
-    }
-    if (opts && opts->spu_id) {
-        extern void spu_thread_publish_ctx(uint32_t tid, void* c);
-        spu_thread_publish_ctx(opts->spu_id, 0);   /* run over: ctx is a stack local */
-    }
+      spu_run_with_halt(entry, &ctx); }                         /* run with halt pad   */
     /* ctx is a stack local that may have taken a lock-line reservation; left
      * in the reserver set it is walked by the next PPU store to that line.
      * GH3's Havok task returning is what first hit it. */
@@ -357,12 +172,5 @@ static inline int32_t spu_run_lifted_job(spu_lifted_entry_fn entry,
 {
     return spu_run_lifted_job_img(entry, local_store, args_ea, 0);
 }
-
-/* lv2 PPU-fallback wrapper: signature matches spu_ppu_fallback_fn so it can be
- * registered via spu_register_ppu_fallback(entry_point, spu_lifted_fallback, fn).
- * Defined where spu_thread_get_local_store() is available (the lv2 TU); declared
- * here for callers. (uint32_t tid, uint32_t args_ea, uint32_t args_size, void* user) */
-int32_t spu_lifted_fallback(uint32_t tid, uint32_t args_ea,
-                            uint32_t args_size, void* user);
 
 #endif /* SPU_LIFTED_JOB_H */

@@ -32,8 +32,6 @@ pub type XferHook =
     unsafe extern "C" fn(spu: *const c_void, cmd: u32, lsa: u32, ea: u32, size: u32);
 /// `g_spu_put_hook`.
 pub type PutHook = unsafe extern "C" fn(ea: u32, size: u32);
-/// `g_audio_put_hook`.
-pub type AudioPutHook = unsafe extern "C" fn(ea: u32, lsa: u32, size: u32);
 
 /// `g_spu_get_copy_hook_size`: the one GET size the title's copy hook can take (it returns 0 for
 /// every other size without looking further), or 0 when it may take any size. A title sets it
@@ -152,7 +150,6 @@ unsafe extern "C" {
     static g_spu_put_skip_hook: AtomicPtr<c_void>;
     static g_spu_put_hook: AtomicPtr<c_void>;
     static g_spu_xfer_hook: AtomicPtr<c_void>;
-    static g_audio_put_hook: AtomicPtr<c_void>;
     static g_aph_ring_on: AtomicI32;
     static g_aph_watch_ea: AtomicU32;
     static g_barrier_sync_watch: AtomicU32;
@@ -389,9 +386,7 @@ unsafe impl Host for CHost {
             if let Some(h) = hook::<XferHook>(&g_spu_xfer_hook, Ordering::Acquire) {
                 h(spu.as_c(), cmd, lsa, ea, size);
             }
-            if let Some(h) = hook::<AudioPutHook>(&g_audio_put_hook, Ordering::Relaxed) {
-                h(ea, lsa, size);
-            }
+            crate::libs::audio::cell::put(ea, lsa, size);
             if g_aph_watch_ea.load(Ordering::Relaxed) != 0 {
                 aph_watch_hit(spu.as_c(), ea, size);
             }

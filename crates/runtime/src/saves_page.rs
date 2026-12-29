@@ -1,5 +1,6 @@
 //! The in-game menu's Saves page: save sync's status, Sync now, and pairing with another
-//! device (show a one-time code, or enter the other device's).
+//! device: one on the same network, by comparing three words, or any other by a one-time code
+//! (shown here, or the other device's entered).
 //!
 //! Game-agnostic. What syncing and pairing do belongs to the game's side, a [`SyncHost`]
 //! registered with [`set_host`] from Rust or `rsx_host_ui_set_sync` from C; with none, the page
@@ -23,6 +24,9 @@ use crate::msg_dialog::{Event, Font, Op};
 pub const PAIR_WAIT: Duration = Duration::from_secs(600);
 /// How long one [`SyncHost::pair_wait`] call may block, so Cancel answers quickly.
 const WAIT_SLICE: Duration = Duration::from_millis(500);
+/// How long a question's words are up before its yes counts, so a press meant for the question
+/// before it can't answer this one.
+const READ: Duration = Duration::from_secs(1);
 /// How often the status lines are read again while the page is up.
 const STATUS_EVERY: Duration = Duration::from_secs(3);
 
@@ -62,10 +66,86 @@ pub trait SyncHost: Send + Sync {
     fn pair_with(&self, code: &str) -> Result<(), String>;
 }
 
+/// How often the devices on this network are read again.
+const LOOK_EVERY: Duration = Duration::from_millis(200);
+/// How long after pairing the first sync is tried, and again: the other device opens its saves
+/// for syncing a moment after the pairing.
+const FIRST_SYNC: Duration = Duration::from_secs(2);
+
+/// Pairing on this network ends once the page hasn't been drawn for this long (the menu was
+/// closed), so a device isn't shown to the network from a page nobody sees.
+const UNSEEN: Duration = Duration::from_secs(5);
+
+/// Where pairing on this network stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Near {
+    /// Looking for devices.
+    #[default]
+    Looking,
+    /// Connecting to the device of this name.
+    Calling(String),
+    /// Both screens show `words`.
+    Asking {
+        name: String,
+        words: String,
+        /// This player has said yes; the other device's hasn't yet.
+        agreed: bool,
+    },
+    /// Paired with the device of this name.
+    Paired(String),
+    /// The last try ended with this.
+    Failed(String),
+}
+
+/// What [`NearbyHost::look`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    pub step: Near,
+    /// The devices on this network that are pairing too: id and name.
+    pub devices: Vec<(String, String)>,
+}
+
+impl Look {
+    /// The name and words the player is being asked about.
+    fn question(&self) -> Option<(&str, &str)> {
+        match &self.step {
+            Near::Asking {
+                name,
+                words,
+                agreed: false,
+            } => Some((name, words)),
+            _ => None,
+        }
+    }
+}
+
+/// Pairing with a device on the same network, where the game has it.
+///
+/// `start` and `stop` come from the page's own thread and may block; the others may come from
+/// the event thread and return at once.
+pub trait NearbyHost: Send + Sync {
+    /// Shows this device to the others on the network and starts looking for them.
+    ///
+    /// # Errors
+    /// Why it couldn't.
+    fn start(&self) -> Result<(), String>;
+    /// The devices found, and where pairing stands.
+    fn look(&self) -> Look;
+    /// Asks device `id` to pair.
+    fn pick(&self, id: &str);
+    /// Whether the player says `words`, the ones the page showed, match. An answer to other words
+    /// than the ones being asked about now counts for nothing.
+    fn answer(&self, yes: bool, words: &str);
+    /// Stops being seen and ends any pairing that isn't done.
+    fn stop(&self);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Status, Sync now and the two ways to pair.
     Main,
+    /// The devices on this network, and the words to compare.
+    Near,
     /// This device's code on screen, waiting for the other device.
     Show,
     /// Typing or pasting the other device's code.
@@ -75,6 +155,11 @@ enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     SyncNow,
+    Nearby,
+    /// The device at this place in the list.
+    Device(usize),
+    Match,
+    NoMatch,
     ShowCode,
     EnterCode,
     Copy,
@@ -89,6 +174,10 @@ impl Row {
     const fn label(self) -> &'static str {
         match self {
             Self::SyncNow => "Sync now",
+            Self::Nearby => "Pair a device on this network",
+            Self::Device(_) => "Device",
+            Self::Match => "Yes, the words match",
+            Self::NoMatch => "No",
             Self::ShowCode => "Pair a device: show a code",
             Self::EnterCode => "Pair a device: enter a code",
             Self::Copy => "Copy the code",
@@ -108,6 +197,13 @@ pub const PASTE: u32 = 2;
 
 struct Inner {
     host: Option<Arc<dyn SyncHost>>,
+    nearby: Option<Arc<dyn NearbyHost>>,
+    /// The devices on this network as last read.
+    look: Look,
+    /// When the question in `look` came up.
+    asked_at: Instant,
+    /// When the page was last drawn.
+    drawn_at: Instant,
     mode: Mode,
     sel: usize,
     /// A job running on its own thread: what the page says meanwhile.
@@ -191,12 +287,78 @@ fn code_chars(s: &str) -> impl Iterator<Item = char> + '_ {
 }
 
 impl Inner {
-    fn rows(&self) -> &'static [Row] {
-        match (self.mode, self.host.is_some()) {
-            (_, false) => &[],
-            (Mode::Main, true) => &[Row::SyncNow, Row::ShowCode, Row::EnterCode],
-            (Mode::Show, true) => &[Row::Copy, Row::Cancel],
-            (Mode::Enter, true) => &[Row::Paste, Row::Pair, Row::Clear, Row::Back],
+    fn rows(&self) -> Vec<Row> {
+        if self.host.is_none() {
+            return Vec::new();
+        }
+        match self.mode {
+            Mode::Main if self.nearby.is_some() => {
+                vec![Row::SyncNow, Row::Nearby, Row::ShowCode, Row::EnterCode]
+            }
+            Mode::Main => vec![Row::SyncNow, Row::ShowCode, Row::EnterCode],
+            Mode::Near => match self.look.step {
+                Near::Asking { agreed: false, .. } => vec![Row::Match, Row::NoMatch],
+                Near::Looking | Near::Failed(_) => (0..self.look.devices.len())
+                    .map(Row::Device)
+                    .chain([Row::Cancel])
+                    .collect(),
+                _ => vec![Row::Cancel],
+            },
+            Mode::Show => vec![Row::Copy, Row::Cancel],
+            Mode::Enter => vec![Row::Paste, Row::Pair, Row::Clear, Row::Back],
+        }
+    }
+
+    fn label(&self, row: Row) -> String {
+        match row {
+            Row::Device(i) => self.look.devices.get(i).map(|d| d.1.clone()),
+            _ => None,
+        }
+        .unwrap_or_else(|| row.label().to_owned())
+    }
+
+    /// Takes in what the network look found, keeping the selection on the device it was on.
+    fn looked(&mut self, look: Look) {
+        let id = |s: &Self| match s.rows().get(s.sel) {
+            Some(&Row::Device(i)) => s.look.devices.get(i).map(|d| d.0.clone()),
+            _ => None,
+        };
+        let was = id(self);
+        let new_question = look.question().is_some() && look.question() != self.look.question();
+        let same_rows =
+            std::mem::discriminant(&self.look.step) == std::mem::discriminant(&look.step);
+        self.look = look;
+        let rows = self.rows();
+        self.sel = if new_question {
+            // On No, so a press meant for what was here before can't say these words match.
+            self.asked_at = Instant::now();
+            1
+        } else if let Some(k) = was.and_then(|w| self.look.devices.iter().position(|d| d.0 == w))
+            && matches!(rows.get(k), Some(Row::Device(_)))
+        {
+            k
+        } else if same_rows {
+            self.sel.min(rows.len().saturating_sub(1))
+        } else {
+            0
+        };
+        // Clicks count only where the new rows are drawn.
+        self.hit_y.clear();
+    }
+
+    /// Whether the question has been up long enough for a yes.
+    fn yes_counts(&self) -> bool {
+        self.asked_at.elapsed() >= READ
+    }
+
+    /// The words a press on `row` answers about, read with the row under one lock: none when it
+    /// answers nothing (yet).
+    fn answers(&self, row: Option<Row>) -> Option<String> {
+        let (_, words) = self.look.question()?;
+        match row? {
+            Row::Match if self.yes_counts() => Some(words.to_owned()),
+            Row::NoMatch => Some(words.to_owned()),
+            _ => None,
         }
     }
 
@@ -223,6 +385,10 @@ impl Page {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Inner {
             host: None,
+            nearby: None,
+            look: Look::default(),
+            asked_at: Instant::now(),
+            drawn_at: Instant::now(),
             mode: Mode::Main,
             sel: 0,
             busy: None,
@@ -255,6 +421,17 @@ impl Page {
         s.status.clear();
         s.status_at = None;
         s.go(Mode::Main);
+    }
+
+    /// Sets (or clears) pairing on the same network.
+    pub fn set_nearby(&self, nearby: Option<Arc<dyn NearbyHost>>) {
+        let mut s = lock(&self.0);
+        if s.mode == Mode::Near {
+            // Release pairs with the looking thread's Acquire load.
+            s.cancel.store(true, Ordering::Release);
+            s.go(Mode::Main);
+        }
+        s.nearby = nearby;
     }
 
     /// Runs `job` with the host on a thread of its own; `done` then applies its result to the
@@ -295,13 +472,30 @@ impl Page {
         }
     }
 
-    fn activate(&self, row: Row) -> u32 {
+    /// Does what `row` says; `words` are the ones it answers about ([`Inner::answers`]).
+    fn activate(&self, row: Row, words: Option<&str>) -> u32 {
         match row {
             Row::SyncNow => self.spawn(
                 "Syncing...",
                 |h, _| h.sync_now(),
                 |s, lines| s.note = sync_note(&lines),
             ),
+            Row::Nearby => self.pair_nearby(),
+            Row::Device(i) => {
+                let (nearby, id) = {
+                    let s = lock(&self.0);
+                    (s.nearby.clone(), s.look.devices.get(i).map(|d| d.0.clone()))
+                };
+                if let (Some(n), Some(id)) = (nearby, id) {
+                    n.pick(&id);
+                }
+            }
+            Row::Match | Row::NoMatch => {
+                let nearby = lock(&self.0).nearby.clone();
+                if let (Some(n), Some(words)) = (nearby, words) {
+                    n.answer(row == Row::Match, words);
+                }
+            }
             Row::ShowCode => self.show_code(),
             Row::EnterCode => {
                 let mut s = lock(&self.0);
@@ -320,6 +514,58 @@ impl Page {
             Row::Pair => self.pair_with(),
         }
         0
+    }
+
+    /// Looks for devices on this network until one is paired or the player goes back, then
+    /// syncs with it.
+    fn pair_nearby(&self) {
+        let nearby = {
+            let mut s = lock(&self.0);
+            let Some(n) = s.nearby.clone() else { return };
+            if s.busy.is_some() {
+                return;
+            }
+            s.cancel = Arc::new(AtomicBool::new(false));
+            n
+        };
+        let page = self.0.clone();
+        self.spawn(
+            "Looking at this network...",
+            move |h, cancel| {
+                nearby.start()?;
+                let name = watch_nearby(nearby.as_ref(), &page, cancel);
+                nearby.stop();
+                let name = name?;
+                {
+                    let mut s = lock(&page);
+                    if !cancel.load(Ordering::Acquire) {
+                        s.go(Mode::Main);
+                        s.busy = Some("Paired. Syncing...");
+                    }
+                }
+                let mut moved = String::new();
+                for _ in 0..3 {
+                    std::thread::sleep(FIRST_SYNC);
+                    moved = h.sync_now();
+                    if !moved.trim().is_empty() {
+                        break;
+                    }
+                }
+                Ok(format!(
+                    "Paired with {name}. Saves sync with it from now on.\n{}",
+                    moved.trim()
+                ))
+            },
+            |s, r: Result<String, String>| {
+                s.note = match r {
+                    Ok(note) => note.trim().to_owned(),
+                    Err(e) => e,
+                };
+                if s.mode == Mode::Near {
+                    s.go(Mode::Main);
+                }
+            },
+        );
     }
 
     fn show_code(&self) {
@@ -404,7 +650,7 @@ impl Page {
     /// Back to the main rows; a shown code stops waiting.
     fn back(&self) {
         let mut s = lock(&self.0);
-        if s.mode == Mode::Show {
+        if matches!(s.mode, Mode::Show | Mode::Near) {
             // Release pairs with the waiting thread's Acquire load.
             s.cancel.store(true, Ordering::Release);
         }
@@ -420,12 +666,13 @@ impl Page {
     )]
     #[allow(clippy::too_many_lines, reason = "one match over every input kind")]
     pub fn event(&self, e: &Event) -> u32 {
-        let (mode, row, has_host, typing) = {
+        let (mode, row, words, has_host, typing) = {
             let s = lock(&self.0);
-            let rows = s.rows();
+            let row = s.rows().get(s.sel).copied();
             (
                 s.mode,
-                rows.get(s.sel).copied(),
+                row,
+                s.answers(row),
                 s.host.is_some(),
                 s.mode == Mode::Enter,
             )
@@ -433,7 +680,7 @@ impl Page {
         if !has_host {
             return 0;
         }
-        let pick = |page: &Self| row.map_or(USED, |r| page.activate(r) | USED);
+        let pick = |page: &Self| row.map_or(USED, |r| page.activate(r, words.as_deref()) | USED);
         match e.kind {
             sdl::KEYDOWN => {
                 let shortcut = e.keymod & (sdl::KMOD_CTRL | sdl::KMOD_GUI) != 0;
@@ -510,13 +757,16 @@ impl Page {
                     if let Some(k) = k {
                         s.sel = k;
                     }
-                    let row = k.map(|k| s.rows()[k]);
+                    let row = k.and_then(|k| s.rows().get(k).copied());
+                    let words = s.answers(row);
                     drop(s);
-                    row
+                    row.map(|r| (r, words))
                 };
                 match hit {
-                    Some(r) if e.kind == sdl::MOUSEBUTTONDOWN && e.button == sdl::BUTTON_LEFT => {
-                        self.activate(r) | USED
+                    Some((r, words))
+                        if e.kind == sdl::MOUSEBUTTONDOWN && e.button == sdl::BUTTON_LEFT =>
+                    {
+                        self.activate(r, words.as_deref()) | USED
                     }
                     Some(_) => USED,
                     None => 0,
@@ -600,6 +850,7 @@ impl Page {
         let mut ops = Vec::new();
         let mut y = y0;
         let mut s = lock(&self.0);
+        s.drawn_at = Instant::now();
         let lines = |ops: &mut Vec<Op>, y: &mut f32, text: &str, rgba: u32, max: usize| {
             for l in f.wrap(text, maxw, max) {
                 if *y + lh > y1 {
@@ -651,6 +902,51 @@ impl Page {
         y += lh * 0.4;
         match s.mode {
             Mode::Main => {}
+            Mode::Near => {
+                head(&mut ops, &mut y, "Pair a device on this network");
+                let look = s.look.clone();
+                match &look.step {
+                    Near::Looking | Near::Failed(_) => {
+                        if let Near::Failed(e) = &look.step {
+                            lines(&mut ops, &mut y, e, amber, 2);
+                            y += lh * 0.3;
+                        }
+                        let t = if look.devices.is_empty() {
+                            "Looking... Open this page on the other device too. Both have to be on the same network."
+                        } else {
+                            "Pick the other device here, or this one on its screen."
+                        };
+                        lines(&mut ops, &mut y, t, grey, 3);
+                    }
+                    Near::Calling(name) => {
+                        lines(
+                            &mut ops,
+                            &mut y,
+                            &format!("Connecting to {name}..."),
+                            grey,
+                            2,
+                        );
+                    }
+                    Near::Asking {
+                        name,
+                        words,
+                        agreed,
+                    } => {
+                        let t = if *agreed {
+                            format!("Waiting for a yes on {name}, which shows these words too:")
+                        } else {
+                            format!("Pair with {name}? Its screen has to show the same words:")
+                        };
+                        lines(&mut ops, &mut y, &t, grey, 3);
+                        y += lh * 0.3;
+                        lines(&mut ops, &mut y, words, amber, 2);
+                    }
+                    Near::Paired(name) => {
+                        lines(&mut ops, &mut y, &format!("Paired with {name}."), grey, 2);
+                    }
+                }
+                y += lh * 0.4;
+            }
             Mode::Show => {
                 head(&mut ops, &mut y, "Pair a device: this device's code");
                 lines(
@@ -713,7 +1009,8 @@ impl Page {
             }
         }
         // The rows: greyed while a job runs (a shown code's own rows stay live).
-        let live = s.busy.is_none() || s.mode == Mode::Show;
+        let waiting = matches!(s.mode, Mode::Show | Mode::Near);
+        let live = s.busy.is_none() || waiting;
         let row_h = lh * 1.30;
         let rows = s.rows();
         s.hit_x = (x0 + pad * 0.5, x1 - pad * 0.5);
@@ -735,8 +1032,12 @@ impl Page {
             ops.push(Op::Text {
                 x: tx0,
                 y: y + (row_h - lh) * 0.5,
-                text: r.label().to_owned(),
-                rgba: if live { white } else { dim },
+                text: s.label(*r),
+                rgba: if live && (*r != Row::Match || s.yes_counts()) {
+                    white
+                } else {
+                    dim
+                },
             });
             if live {
                 s.hit_y.push((y, y + row_h));
@@ -744,7 +1045,7 @@ impl Page {
             y += row_h;
         }
         y += lh * 0.4;
-        if let Some(busy) = s.busy.filter(|_| s.mode != Mode::Show) {
+        if let Some(busy) = s.busy.filter(|_| !waiting) {
             lines(&mut ops, &mut y, busy, amber, 1);
         }
         let note = s.note.clone();
@@ -768,6 +1069,47 @@ impl Page {
     }
 }
 
+/// Shows what `nearby` finds on `page` until a device is paired: its name. Going back, the time
+/// running out or another host ends it.
+fn watch_nearby(
+    nearby: &dyn NearbyHost,
+    page: &Mutex<Inner>,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    {
+        let mut s = lock(page);
+        // Under the page's lock, as in show_code: set_host can't come in between.
+        if cancel.load(Ordering::Acquire) {
+            return Err("Pairing cancelled.".to_owned());
+        }
+        s.look = Look::default();
+        s.drawn_at = Instant::now();
+        s.go(Mode::Near);
+    }
+    let until = Instant::now() + PAIR_WAIT;
+    while Instant::now() < until {
+        let look = nearby.look();
+        {
+            let mut s = lock(page);
+            // Acquire pairs with the Release store of Cancel, Back and set_host.
+            if cancel.load(Ordering::Acquire) {
+                return Err("Pairing cancelled.".to_owned());
+            }
+            if let Near::Paired(name) = &look.step {
+                return Ok(name.clone());
+            }
+            if s.drawn_at.elapsed() > UNSEEN {
+                return Err("Pairing stopped when this page was closed.".to_owned());
+            }
+            if s.look != look {
+                s.looked(look);
+            }
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
+    Err("No device was paired in time.".to_owned())
+}
+
 const fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
     r | (g << 8) | (b << 16) | (a << 24)
 }
@@ -784,6 +1126,11 @@ pub fn set_host(host: Option<Arc<dyn SyncHost>>) {
     page().set_host(host);
 }
 
+/// Registers pairing on the same network with the menu's Saves page (`None`: codes only).
+pub fn set_nearby(nearby: Option<Arc<dyn NearbyHost>>) {
+    page().set_nearby(nearby);
+}
+
 pub mod ffi {
     //! The Saves page for `rsx_host_ui.c`, and `rsx_host_ui_set_sync` for a game in C or in
     //! another library.
@@ -792,7 +1139,7 @@ pub mod ffi {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{SyncHost, Wait, page};
+    use super::{Look, Near, NearbyHost, SyncHost, Wait, page};
     use crate::msg_dialog::Event;
 
     type Out = unsafe extern "C" fn(out: *mut c_char, n: c_int) -> c_int;
@@ -904,6 +1251,105 @@ pub mod ffi {
         // SAFETY: the caller's contract.
         let host = unsafe { api.as_ref() }.map(|a| host_from(*a));
         page().set_host(host);
+    }
+
+    /// `rsx_nearby_api`: pairing on the same network as C functions. Apart from `rsx_sync_api`,
+    /// so a library built with the older table still works, without this.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CNearby {
+        /// Shows this device and starts looking: 1, or 0 with the error in `out`.
+        pub start: Option<Out>,
+        /// Writes where pairing stands, then one line per device, tabs between fields:
+        /// `looking`, `calling NAME`, `asking NAME WORDS 0|1` (1: this player said yes),
+        /// `paired NAME` or `failed WHY`; `device ID NAME`.
+        pub look: Option<Out>,
+        /// Asks device `id` to pair.
+        pub pick: Option<unsafe extern "C" fn(id: *const c_char)>,
+        /// 1: `words`, the ones shown, match. Ignored when they aren't the ones being asked about.
+        pub answer: Option<unsafe extern "C" fn(yes: c_int, words: *const c_char)>,
+        /// Stops looking and ends a pairing that isn't done.
+        pub stop: Option<unsafe extern "C" fn()>,
+    }
+
+    struct CNear(CNearby);
+
+    /// Reads what `look` writes.
+    pub(super) fn parse_look(text: &str) -> Look {
+        let mut look = Look::default();
+        for (i, line) in text.lines().enumerate() {
+            let f: Vec<&str> = line.split('\t').collect();
+            // The first line alone says where pairing stands, whatever a name brings after it.
+            match f[..] {
+                ["device", id, name] => look.devices.push((id.to_owned(), name.to_owned())),
+                _ if i > 0 => {}
+                ["looking"] => look.step = Near::Looking,
+                ["calling", name] => look.step = Near::Calling(name.to_owned()),
+                ["asking", name, words, agreed] => {
+                    look.step = Near::Asking {
+                        name: name.to_owned(),
+                        words: words.to_owned(),
+                        agreed: agreed == "1",
+                    }
+                }
+                ["paired", name] => look.step = Near::Paired(name.to_owned()),
+                ["failed", why] => look.step = Near::Failed(why.to_owned()),
+                _ => {}
+            }
+        }
+        look
+    }
+
+    impl NearbyHost for CNear {
+        fn start(&self) -> Result<(), String> {
+            let f = self.0.start.ok_or("This game can't pair from here.")?;
+            // SAFETY: the registered function, with a buffer of the size it is told.
+            match call(|o, n| unsafe { f(o, n) }) {
+                (1, _) => Ok(()),
+                (_, e) => Err(e),
+            }
+        }
+
+        fn look(&self) -> Look {
+            self.0.look.map_or_else(Look::default, |f| {
+                // SAFETY: as above.
+                parse_look(&call(|o, n| unsafe { f(o, n) }).1)
+            })
+        }
+
+        fn pick(&self, id: &str) {
+            if let (Some(f), Ok(id)) = (self.0.pick, std::ffi::CString::new(id)) {
+                // SAFETY: `id` is NUL-terminated and outlives the call.
+                unsafe { f(id.as_ptr()) };
+            }
+        }
+
+        fn answer(&self, yes: bool, words: &str) {
+            if let (Some(f), Ok(words)) = (self.0.answer, std::ffi::CString::new(words)) {
+                // SAFETY: `words` is NUL-terminated and outlives the call.
+                unsafe { f(c_int::from(yes), words.as_ptr()) };
+            }
+        }
+
+        fn stop(&self) {
+            if let Some(f) = self.0.stop {
+                // SAFETY: the registered function; it takes nothing.
+                unsafe { f() };
+            }
+        }
+    }
+
+    /// `void rsx_host_ui_set_nearby(const rsx_nearby_api* api)`: pairing on the same network for
+    /// the Saves page; NULL removes it. The functions are copied.
+    ///
+    /// # Safety
+    /// `api` is NULL or points to a readable `rsx_nearby_api` whose functions stay callable from
+    /// any thread for as long as they are registered.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rsx_host_ui_set_nearby(api: *const CNearby) {
+        // SAFETY: the caller's contract.
+        let near = unsafe { api.as_ref() }.map(|a| Arc::new(CNear(*a)) as Arc<dyn NearbyHost>);
+        page().set_nearby(near);
     }
 
     /// `int rsx_sync_event(const rsx_msg_ev* e)`: [`super::Page::event`]'s bits (1 the page's,
@@ -1171,5 +1617,189 @@ mod tests {
         assert!(p.typing()); // the third row: enter a code
         let off = Event { y: -50.0, ..click };
         assert_eq!(p.event(&off), 0); // a tab or the panel: the menu's
+    }
+
+    /// Two devices on the network; picking one leads to the words, yes to a pairing.
+    #[derive(Default)]
+    struct FakeNear {
+        look: Mutex<Look>,
+        picked: Mutex<Vec<String>>,
+        answers: Mutex<Vec<(bool, String)>>,
+        stopped: AtomicBool,
+    }
+
+    impl NearbyHost for FakeNear {
+        fn start(&self) -> Result<(), String> {
+            self.look.lock().unwrap().devices = vec![
+                ("id-mac".to_owned(), "Mac".to_owned()),
+                ("id-phone".to_owned(), "Phone".to_owned()),
+            ];
+            Ok(())
+        }
+        fn look(&self) -> Look {
+            self.look.lock().unwrap().clone()
+        }
+        fn pick(&self, id: &str) {
+            self.picked.lock().unwrap().push(id.to_owned());
+            self.ask("Mac", "acorn river tiger");
+        }
+        fn answer(&self, yes: bool, words: &str) {
+            self.answers.lock().unwrap().push((yes, words.to_owned()));
+            self.look.lock().unwrap().step = if yes {
+                Near::Paired("Mac".to_owned())
+            } else {
+                Near::Failed("Not paired.".to_owned())
+            };
+        }
+        fn stop(&self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+
+    impl FakeNear {
+        fn ask(&self, name: &str, words: &str) {
+            self.look.lock().unwrap().step = Near::Asking {
+                name: name.to_owned(),
+                words: words.to_owned(),
+                agreed: false,
+            };
+        }
+    }
+
+    fn until(p: &Page, text: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !texts(p).iter().any(|t| t.contains(text)) {
+            assert!(Instant::now() < end, "no {text:?} in {:?}", texts(p));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn near_page() -> (Page, Arc<FakeNear>) {
+        let (p, near) = (Page::new(), Arc::new(FakeNear::default()));
+        p.set_host(Some(Arc::new(Fake::default())));
+        p.set_nearby(Some(near.clone()));
+        p.event(&key(sdl::K_DOWN));
+        p.event(&key(sdl::K_RETURN)); // on this network
+        until(&p, "Phone");
+        (p, near)
+    }
+
+    #[test]
+    fn a_device_on_this_network_pairs_with_the_words_and_syncs() {
+        let (p, near) = near_page();
+        p.event(&key(sdl::K_RETURN)); // the first device
+        assert_eq!(*near.picked.lock().unwrap(), ["id-mac"]);
+        until(&p, "acorn river tiger");
+        // A second press of the same button says no, never yes.
+        {
+            let s = lock(&p.0);
+            assert_eq!(s.rows()[s.sel], Row::NoMatch);
+        }
+        p.event(&key(sdl::K_UP));
+        std::thread::sleep(READ);
+        p.event(&key(sdl::K_RETURN));
+        assert_eq!(
+            *near.answers.lock().unwrap(),
+            [(true, "acorn river tiger".to_owned())]
+        );
+        assert!(p.idle(Duration::from_secs(10)));
+        assert!(near.stopped.load(Ordering::Acquire));
+        until(&p, "Paired with Mac.");
+        until(&p, "SLOT_1"); // the first sync
+    }
+
+    /// One device gives up and another asks between two looks: a yes on its way to the first
+    /// doesn't answer the second, by key or by click.
+    #[test]
+    fn a_yes_never_answers_the_next_question() {
+        let (p, near) = near_page();
+        p.event(&key(sdl::K_RETURN));
+        until(&p, "acorn river tiger");
+        p.event(&key(sdl::K_UP)); // on Yes
+        std::thread::sleep(READ);
+
+        near.ask("Stranger", "badge camel zebra");
+        until(&p, "badge camel zebra");
+        let (x, y) = {
+            let s = lock(&p.0);
+            assert_eq!(s.rows()[s.sel], Row::NoMatch);
+            assert_eq!(s.rows()[0], Row::Match);
+            (s.hit_x.0 + 5.0, s.hit_y[0].0 + 1.0)
+        };
+        let click = Event {
+            kind: sdl::MOUSEBUTTONDOWN,
+            button: sdl::BUTTON_LEFT,
+            x,
+            y,
+            ..Event::default()
+        };
+        p.event(&click);
+        p.event(&key(sdl::K_RETURN)); // the click left the selection on Yes
+        assert!(near.answers.lock().unwrap().is_empty());
+
+        // The same name with other words is another question too.
+        near.ask("Stranger", "cabin delta otter");
+        until(&p, "cabin delta otter");
+        p.event(&key(sdl::K_RETURN));
+        assert_eq!(
+            *near.answers.lock().unwrap(),
+            [(false, "cabin delta otter".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_no_goes_back_to_the_devices() {
+        let (p, near) = near_page();
+        p.event(&key(sdl::K_RETURN));
+        until(&p, "acorn river tiger");
+        p.event(&key(sdl::K_RETURN));
+        until(&p, "Not paired.");
+        until(&p, "Phone");
+        assert!(!near.stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn going_back_stops_being_seen() {
+        let (p, near) = near_page();
+        assert_eq!(p.event(&key(sdl::K_ESCAPE)), USED);
+        assert!(p.idle(Duration::from_secs(5)));
+        assert!(near.stopped.load(Ordering::Acquire));
+        assert!(texts(&p).iter().any(|t| t == "Sync now"));
+    }
+
+    #[test]
+    fn a_page_nobody_sees_stops_being_seen() {
+        let (p, near) = near_page();
+        // Not drawn from here on, as when F1 closes the menu.
+        assert!(p.idle(UNSEEN + Duration::from_secs(5)));
+        assert!(near.stopped.load(Ordering::Acquire));
+        assert!(texts(&p).iter().any(|t| t == "Sync now"));
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_device_when_another_appears() {
+        let (p, near) = near_page();
+        p.event(&key(sdl::K_DOWN)); // Phone
+        near.look
+            .lock()
+            .unwrap()
+            .devices
+            .insert(0, ("id-tv".to_owned(), "TV".to_owned()));
+        until(&p, "TV");
+        p.event(&key(sdl::K_RETURN));
+        assert_eq!(*near.picked.lock().unwrap(), ["id-phone"]);
+    }
+
+    #[test]
+    fn a_look_written_by_c_reads_back() {
+        let l = ffi::parse_look("asking\tMac\tacorn river tiger\t1\ndevice\tab12\tMy Mac\n");
+        assert_eq!(l.devices, [("ab12".to_owned(), "My Mac".to_owned())]);
+        assert!(matches!(l.step, Near::Asking { agreed: true, .. }));
+        assert_eq!(ffi::parse_look("nonsense"), Look::default());
+        // A line break in a name can't put other words up.
+        let l = ffi::parse_look("asking\tx\nasking\tMac\tbadge camel zebra\t0");
+        assert_eq!(l.step, Near::Looking);
+        let l = ffi::parse_look("looking\ndevice\tab12\tx\nasking\tMac\tbadge camel zebra\t0");
+        assert_eq!(l.step, Near::Looking);
     }
 }

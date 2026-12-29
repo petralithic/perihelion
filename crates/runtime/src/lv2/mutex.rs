@@ -14,11 +14,12 @@
 //! the mutex it was asked for, and else gives the word back and answers `ESRCH`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex as HostMutex, OnceLock, PoisonError};
+use std::sync::{Mutex as HostMutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use super::cell::{EAGAIN, EBUSY, EDEADLK, EPERM, ESRCH, ETIMEDOUT, OK, deadline};
 use crate::clock::Deadline;
+use crate::parking::Owner;
 
 /// Mutexes alive at once. lv2's pool is far larger than 256: Resistance: Fall of Man has 256
 /// alive by its first intro movie (456 created, 200 destroyed).
@@ -39,17 +40,11 @@ pub struct Mutex {
     recursive: AtomicBool,
     protocol: AtomicU32,
     name: AtomicU64,
-    /// The guest thread id holding it, 0 when free.
-    owner: AtomicU64,
+    /// The guest thread id holding it, and the threads parked acquiring it (a lock, or a
+    /// condition wait's re-lock).
+    owner: Owner,
     /// Lock depth; written only by the owner.
     count: AtomicU32,
-    /// Threads parked acquiring it (a lock, or a condition wait's re-lock).
-    waiters: AtomicU32,
-    /// A wake is on its way to a parked thread: further releases need not send another until
-    /// it has run (each one is a syscall the owner pays for).
-    woken: AtomicBool,
-    park: HostMutex<()>,
-    wake: Condvar,
 }
 
 impl Mutex {
@@ -59,19 +54,15 @@ impl Mutex {
             recursive: AtomicBool::new(false),
             protocol: AtomicU32::new(0),
             name: AtomicU64::new(0),
-            owner: AtomicU64::new(0),
+            owner: Owner::new(),
             count: AtomicU32::new(0),
-            waiters: AtomicU32::new(0),
-            woken: AtomicBool::new(false),
-            park: HostMutex::new(()),
-            wake: Condvar::new(),
         }
     }
 
     /// The guest thread holding it, 0 when free.
     #[must_use]
     pub fn owner(&self) -> u64 {
-        self.owner.load(Ordering::Acquire)
+        self.owner.id(Ordering::Acquire)
     }
 
     /// Its lock depth (meaningful to the owner).
@@ -83,7 +74,7 @@ impl Mutex {
     /// Threads parked acquiring it.
     #[must_use]
     pub fn waiters(&self) -> u32 {
-        self.waiters.load(Ordering::SeqCst)
+        self.owner.waiters()
     }
 
     /// Its 8-byte attribute name.
@@ -102,54 +93,31 @@ impl Mutex {
         for _ in 0..YIELDS {
             crate::platform::yield_now();
             // Read before swapping, so waiters share the line until it is free.
-            if self.owner.load(Ordering::Relaxed) == 0 && self.try_take(tid) {
+            if self.owner.id(Ordering::Relaxed) == 0 && self.try_take(tid) {
                 return true;
             }
         }
-        // SeqCst on both sides: a releaser that reads no waiters stored 0 before this
-        // increment, so the swap below sees the mutex free.
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        let mut g = self.park.lock().unwrap_or_else(PoisonError::into_inner);
         let mut waited = 0u32;
-        let got = loop {
-            // Under the parking lock: a wake sent before this thread held it found nobody, and
-            // one sent after waits for this thread to park.
-            self.woken.store(false, Ordering::SeqCst);
-            if self
-                .owner
-                .compare_exchange(0, tid, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                break true;
+        self.owner.take(tid, |wake, g| match (deadline, watch) {
+            (Some(d), _) => {
+                let Some(left) = d.left() else {
+                    return (g, true);
+                };
+                let r = wake.wait_timeout(g, left);
+                (r.unwrap_or_else(PoisonError::into_inner).0, false)
             }
-            match (deadline, watch) {
-                (Some(d), _) => {
-                    let Some(left) = d.left() else {
-                        break false;
-                    };
-                    g = self
-                        .wake
-                        .wait_timeout(g, left)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
+            (None, Some((id, lr))) => {
+                let (g, t) = wake
+                    .wait_timeout(g, Duration::from_secs(5))
+                    .unwrap_or_else(PoisonError::into_inner);
+                if t.timed_out() {
+                    waited += 5;
+                    self.report(tid, id, lr, waited);
                 }
-                (None, Some((id, lr))) => {
-                    let (ng, t) = self
-                        .wake
-                        .wait_timeout(g, Duration::from_secs(5))
-                        .unwrap_or_else(PoisonError::into_inner);
-                    g = ng;
-                    if t.timed_out() {
-                        waited += 5;
-                        self.report(tid, id, lr, waited);
-                    }
-                }
-                (None, None) => g = self.wake.wait(g).unwrap_or_else(PoisonError::into_inner),
+                (g, false)
             }
-        };
-        drop(g);
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
-        got
+            (None, None) => (wake.wait(g).unwrap_or_else(PoisonError::into_inner), false),
+        })
     }
 
     /// After taking the owner word: true if this is still the mutex of `life`. Else it gives the
@@ -165,21 +133,12 @@ impl Mutex {
     }
 
     fn try_take(&self, tid: u64) -> bool {
-        self.owner
-            .compare_exchange(0, tid, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok()
+        self.owner.try_take(tid)
     }
 
     /// Frees the owner word and wakes one parked thread, if any and none is already waking.
     fn release(&self) {
-        self.owner.store(0, Ordering::SeqCst);
-        if self.waiters.load(Ordering::SeqCst) > 0 && !self.woken.swap(true, Ordering::SeqCst) {
-            // Pass through the parking lock so a waiter between its failed swap and its park
-            // has parked, then wake one after dropping it (a waiter woken under the lock
-            // would only block on it again).
-            drop(self.park.lock().unwrap_or_else(PoisonError::into_inner));
-            self.wake.notify_one();
-        }
+        self.owner.release();
     }
 
     /// Gives the mutex up entirely for a condition wait: its depth.
@@ -294,7 +253,7 @@ pub fn lock(id: u32, tid: u64, timeout_us: u64, lr: u32) -> i32 {
     let Some((m, life)) = alive(id) else {
         return ESRCH;
     };
-    if m.owner.load(Ordering::Relaxed) == tid {
+    if m.owner.id(Ordering::Relaxed) == tid {
         if !m.recursive.load(Ordering::Relaxed) {
             return EDEADLK;
         }
@@ -319,7 +278,7 @@ pub fn trylock(id: u32, tid: u64) -> i32 {
     let Some((m, life)) = alive(id) else {
         return ESRCH;
     };
-    if m.owner.load(Ordering::Relaxed) == tid {
+    if m.owner.id(Ordering::Relaxed) == tid {
         if !m.recursive.load(Ordering::Relaxed) {
             return EDEADLK;
         }
@@ -340,7 +299,7 @@ pub fn trylock(id: u32, tid: u64) -> i32 {
 #[must_use]
 pub fn unlock(id: u32, tid: u64) -> i32 {
     let Some(m) = get(id) else { return ESRCH };
-    if m.owner.load(Ordering::Relaxed) != tid || tid == 0 {
+    if m.owner.id(Ordering::Relaxed) != tid || tid == 0 {
         return EPERM;
     }
     if m.count.fetch_sub(1, Ordering::Relaxed) <= 1 {

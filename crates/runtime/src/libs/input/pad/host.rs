@@ -300,11 +300,6 @@ mod live {
         );
         fn aph_stick_byte(keys: f32, mouse: f32) -> c_int;
         fn aph_camera_active(now_ns: u64) -> c_int;
-        // cellAudio.c: audio haptics carry a DualSense's rumble.
-        static g_aph_ds_haptics: std::sync::atomic::AtomicI32;
-        static g_aph_rumble_lg: std::sync::atomic::AtomicI32;
-        static g_aph_rumble_sm: std::sync::atomic::AtomicI32;
-        static g_aph_rumble_ms: std::sync::atomic::AtomicU64;
         // cellGcmSys.c.
         fn ps3_qpc_us() -> u64;
     }
@@ -495,17 +490,10 @@ mod live {
             crate::trackpad::trackpad_fire(held, now_ms)
         }
         fn ds_haptics(&self) -> bool {
-            // SAFETY: cellAudio.c's flag, an int read atomically.
-            unsafe { g_aph_ds_haptics.load(std::sync::atomic::Ordering::Relaxed) != 0 }
+            crate::audio::speaker::RUMBLE.here()
         }
         fn haptics_motors(&self, large: u8, small: u8, now_ms: u64) {
-            use std::sync::atomic::Ordering::Relaxed;
-            // SAFETY: cellAudio.c's motor words, written atomically.
-            unsafe {
-                g_aph_rumble_lg.store(i32::from(large), Relaxed);
-                g_aph_rumble_sm.store(i32::from(small), Relaxed);
-                g_aph_rumble_ms.store(now_ms, Relaxed);
-            }
+            crate::audio::speaker::RUMBLE.set(large, small != 0, now_ms);
         }
         fn haptics_strength(&self, percent: i32) {
             crate::haptics::set_strength(percent);

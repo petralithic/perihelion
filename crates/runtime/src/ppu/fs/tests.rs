@@ -7,6 +7,9 @@ use super::*;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
 
+mod paths;
+mod syscalls;
+
 const MEM: usize = 4 << 20;
 const PATH: u32 = 0x100;
 const PATH2: u32 = 0x300;
@@ -655,7 +658,7 @@ fn guest_paths_map_to_the_root() {
     }
     assert_eq!(
         host_path("/dev_hdd0\\x\\y").replace('\\', "/"),
-        format!("{root}/dev_hdd0/x/y")
+        format!("{root}/x/y")
     );
     assert!(
         path::cut("ab\u{e9}".into(), 4) == "ab",

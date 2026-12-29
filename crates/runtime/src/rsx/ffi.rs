@@ -5,32 +5,14 @@
 //! (Aphelion: crates/engine), so one copy of Rust's std serves both. A standalone ps3recomp
 //! build links `crates/ffi` instead. Nothing here panics.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int};
 use std::sync::OnceLock;
 
 use super::texture;
-#[cfg(all(unix, not(target_os = "android"), not(target_family = "wasm")))]
-use super::writewatch;
 use super::{
-    depth_maps, dispatch, fp_no_end, fp_texmode, hdr, index, present, present_mode, reshape,
-    shader_keys, texmask, vk_submit,
+    depth_maps, fp_no_end, fp_texmode, hdr, index, present, present_mode, reshape, shader_keys,
+    texmask, vk_submit,
 };
-
-/// Where the write watch isn't built (Android, Windows, WebAssembly): always off, so callers
-/// take their unwatched path.
-#[cfg(not(all(unix, not(target_os = "android"), not(target_family = "wasm"))))]
-mod writewatch {
-    use std::ffi::{c_int, c_uint, c_void};
-    pub const fn rsx_ww_on() -> c_int {
-        0
-    }
-    pub const fn rsx_ww_epoch() -> c_uint {
-        0
-    }
-    pub const fn rsx_ww_written_since(_: *const c_void, _: c_uint, _: c_uint) -> c_int {
-        1
-    }
-}
 
 /// `void rsx_texture_component_remap(u32 control1, u32 rsx_fmt, u8 out[4])`
 /// (`libs/video/rsx_texture_layout.h`): which resource component each output of the
@@ -124,96 +106,6 @@ pub extern "C" fn rsx_tex_height_limit(device_max: u32) -> u32 {
     texmask::height_limit(device_max)
 }
 
-/// `uint32_t rsx_index_scan(const uint8_t* src, uint32_t count, uint32_t esz, uint32_t base,
-/// int restart_en, uint32_t restart_val, uint32_t* out, uint32_t* lo, uint32_t* hi)`: the draw
-/// engine's index read ([`index::scan`]): up to `count` big-endian indices of `esz` bytes (2 or
-/// 4) into vertex elements at `out`, stopping before a restart index when `restart_en`; returns
-/// how many it converted. Null pointers or a zero count convert nothing.
-///
-/// # Safety
-///
-/// `src` points to `count * esz` readable bytes, `out` to `count` writable `u32`s, and `lo`
-/// and `hi` to one `u32` each, or any of them is null.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn rsx_index_scan(
-    src: *const u8,
-    count: u32,
-    esz: u32,
-    base: u32,
-    restart_en: c_int,
-    restart_val: u32,
-    out: *mut u32,
-    lo: *mut u32,
-    hi: *mut u32,
-) -> u32 {
-    if src.is_null() || out.is_null() || lo.is_null() || hi.is_null() || count == 0 {
-        return 0;
-    }
-    let (n, esz) = (count as usize, if esz == 4 { 4 } else { 2 });
-    let restart = (restart_en != 0).then_some(restart_val);
-    // SAFETY (these three): the caller passes `count * esz` readable bytes at `src`, `count`
-    // writable words at `out` and one word each at `lo` and `hi`; the engine's buffers don't
-    // overlap.
-    let src = unsafe { std::slice::from_raw_parts(src, n * esz) };
-    let out = unsafe { std::slice::from_raw_parts_mut(out, n) };
-    let (lo, hi) = unsafe { (&mut *lo, &mut *hi) };
-    let n = if esz == 4 {
-        index::scan::<4>(src, base, restart, out, lo, hi)
-    } else {
-        index::scan::<2>(src, base, restart, out, lo, hi)
-    };
-    n as u32
-}
-
-/// `int rsx_index_bounds16_kept(const uint8_t* src, uint32_t count, int restart_en,
-/// uint32_t restart_val, uint32_t* lo, uint32_t* hi)`: the smallest and largest of `count`
-/// big-endian 16-bit indices ([`index::bounds16`]), kept per index buffer while the write watch
-/// sees no write to it ([`index::BoundsMemo`], one per thread; without a write watch every call
-/// reads the indices). Returns 0, writing nothing, when `count` is 0, a pointer is null or
-/// (with `restart_en`) one of them is the restart index.
-///
-/// # Safety
-///
-/// `src` points to `count * 2` readable bytes of guest memory the write watch covers or not at
-/// all, and `lo` and `hi` to one `u32` each, or any of them is null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_index_bounds16_kept(
-    src: *const u8,
-    count: u32,
-    restart_en: c_int,
-    restart_val: u32,
-    lo: *mut u32,
-    hi: *mut u32,
-) -> c_int {
-    use std::cell::RefCell;
-    thread_local! {
-        #[allow(clippy::missing_const_for_thread_local, reason = "already const: the lint misfires on emulated-TLS targets (Android)")]
-        static MEMO: RefCell<index::BoundsMemo> = const { RefCell::new(index::BoundsMemo::new()) };
-    }
-    if src.is_null() || lo.is_null() || hi.is_null() || count == 0 {
-        return 0;
-    }
-    // SAFETY: the caller passes `count * 2` readable bytes.
-    let s = unsafe { std::slice::from_raw_parts(src, count as usize * 2) };
-    let restart = (restart_en != 0).then_some(restart_val);
-    // Without a write watch the memo is left alone: an answer kept then would carry an epoch
-    // from before the watch saw writes, and read as unwritten once it turned on.
-    let r = if writewatch::rsx_ww_on() == 0 {
-        index::bounds16(s, restart)
-    } else {
-        let now = writewatch::rsx_ww_epoch();
-        let unwritten = |e| writewatch::rsx_ww_written_since(src.cast(), count * 2, e) == 0;
-        MEMO.with_borrow_mut(|m| m.get(s, restart, now, unwritten))
-    };
-    let Some((l, h)) = r else {
-        return 0;
-    };
-    // SAFETY: one writable word each (fn contract).
-    unsafe { (*lo, *hi) = (u32::from(l), u32::from(h)) };
-    1
-}
-
 /// `void rsx_index_swap16(uint8_t* dst, const uint8_t* src, uint32_t count)`: `count`
 /// big-endian 16-bit indices copied into `dst` in the host's order ([`index::swap16`]).
 ///
@@ -235,35 +127,6 @@ pub unsafe extern "C" fn rsx_index_swap16(dst: *mut u8, src: *const u8, count: u
         )
     };
     index::swap16(d, s);
-}
-
-/// `void rsx_dispatch_methods(rsx_dispatch* rsx, u32 method, const u8* be, u32 count,
-/// int incrementing, void (*slow)(rsx_dispatch*, u32, u32))`: a packet's `count` big-endian
-/// data words into the register file ([`dispatch::Dispatch::methods`]), the methods with
-/// effects of their own through `slow` (`rsx_dispatch_method`). A null pointer does nothing.
-///
-/// # Safety
-///
-/// `rsx` points to a live `rsx_dispatch` only this thread uses during the call, `be` to
-/// `count * 4` readable bytes, and `slow` is `rsx_dispatch_method`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_dispatch_methods(
-    rsx: *mut c_void,
-    method: u32,
-    be: *const u8,
-    count: u32,
-    incrementing: c_int,
-    slow: Option<dispatch::SlowFn>,
-) {
-    let Some(slow) = slow else { return };
-    if rsx.is_null() || be.is_null() {
-        return;
-    }
-    // SAFETY: the caller passes `count * 4` readable bytes at `be`.
-    let words = unsafe { std::slice::from_raw_parts(be.cast::<[u8; 4]>(), count as usize) };
-    // SAFETY: the caller's contract is dispatch::Dispatch's.
-    let mut d = unsafe { dispatch::Dispatch::new(rsx, slow) };
-    d.methods(method, words, incrementing != 0);
 }
 
 /// `int rsx_gpu_time_on(void)`: 1 when `RSX_GPU_TIME=1`, read once.
@@ -793,22 +656,6 @@ pub extern "C" fn rsx_host_ui_set_pumps(on: c_int) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rsx_host_ui_pumps_events() -> c_int {
     c_int::from(super::host_events::pumps())
-}
-
-/// `void rsx_fifo_jump_taken(uint32_t to)`: the walker took a JUMP to `to`
-/// ([`super::fifo_edge::Jumps`]).
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_fifo_jump_taken(to: u32) {
-    super::fifo_edge::jumps().push(to);
-}
-
-/// `uint32_t rsx_fifo_block_start_for(uint32_t put)`: where put's block starts, from the last
-/// JUMPs taken, or `0xFFFFFFFF`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_fifo_block_start_for(put: u32) -> u32 {
-    super::fifo_edge::jumps()
-        .block_start_for(put)
-        .unwrap_or(u32::MAX)
 }
 
 /// `void rsx_fp_no_end(uint32_t window, uint32_t reg, uint32_t loc, uint32_t off,

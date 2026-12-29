@@ -49,7 +49,7 @@ returns. A blocked workload still requires an available physical slot for its
 producer. Instances with all configured SPUs occupied cannot gain capacity by
 creating additional workers.
 
-Run `python3 tools/test_spurs_scheduler.py` on a POSIX host. The fixture links
+`tools/test_spurs_scheduler.py`, since removed, checked this on a POSIX host. The fixture linked
 the real SDK scheduler, policy runner, halt/unwind path, channels, and coherency
 implementation with manufactured policy modules. It checks producer/consumer
 progress, contention and worker caps, stable physical slots, fair admission,

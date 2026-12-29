@@ -1,9 +1,9 @@
-//! The GCM FIFO walker (once `gcm_rsx_process_fifo_unlocked` in `libs/video/cellGcmSys.c`).
+//! The GCM FIFO walker.
 //!
 //! What lives here: how a command word decodes (JUMP, CALL, RETURN, a method header), when a
 //! semaphore release publishes `get` before its label lands, when an SPU transfer wakes the
 //! walker, and the clock `GET_REPORT` stamps its reports with. The drain pass that asks these
-//! is [`drain`].
+//! is [`drain`], and [`host`] runs it.
 //!
 //! Upstream ps3recomp fixes brought in here (MIT, see CREDITS.md):
 //! - #797: an NV4097 back-end or texture-read semaphore release (0x1D70, 0x1D74) publishes
@@ -13,8 +13,8 @@
 //! - #753: `PS3RECOMP_GCM_REPORT_BUSY_SCALE=<0..1>` leaves that share of the walker's own
 //!   drain time out of the report clock. 1 (the default) is the plain host time.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{MutexGuard, OnceLock, PoisonError};
 
 /// A FIFO command word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,110 +210,49 @@ fn shared() -> &'static Shared {
     })
 }
 
-pub mod drain;
+/// The stamp for host time `now`, strictly after `last`, the one handed out before.
+pub fn report_stamp(now: u64, last: u64) -> u64 {
+    shared()
+        .clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stamp(now, last)
+}
 
-pub mod ffi {
-    //! The C side (`libs/video/cellGcmSys.c`). Nothing here panics.
-    use super::{Word, decode, nv4097_release_publishes_get, shared, spu_put_kick};
-    use std::sync::PoisonError;
-    use std::sync::atomic::Ordering;
+/// The report clock over a pass.
+pub mod report_clock {
+    use super::{MutexGuard, Ordering, PoisonError, ReportClock, shared};
+    use crate::clock::guest_ns;
 
-    /// A decoded word for C (`struct ph_gcm_word`).
-    #[repr(C)]
-    #[derive(Default)]
-    pub struct CWord {
-        /// JUMP or CALL target.
-        pub target: u32,
-        pub method: u32,
-        pub count: u32,
-        pub subch: u32,
-        /// 1 incrementing, 0 non-incrementing.
-        pub incrementing: u32,
-    }
-
-    /// `uint32_t ph_gcm_decode(uint32_t w, struct ph_gcm_word* out)`: 1 JUMP, 2 CALL, 3
-    /// RETURN, 4 method header, 0 other; the fields that kind uses are filled in.
-    ///
-    /// # Safety
-    /// `out` is null or valid for a write.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ph_gcm_decode(w: u32, out: *mut CWord) -> u32 {
-        let mut c = CWord::default();
-        let kind = match decode(w) {
-            Word::Jump(t) => {
-                c.target = t;
-                1
-            }
-            Word::Call(t) => {
-                c.target = t;
-                2
-            }
-            Word::Ret => 3,
-            Word::Methods {
-                method,
-                count,
-                subch,
-                incrementing,
-            } => {
-                c.method = method;
-                c.count = count;
-                c.subch = subch;
-                c.incrementing = u32::from(incrementing);
-                4
-            }
-            Word::Other => 0,
-        };
-        // SAFETY: the caller's contract.
-        if let Some(o) = unsafe { out.as_mut() } {
-            *o = c;
-        }
-        kind
-    }
-
-    /// `int ph_gcm_release_publishes_get(uint32_t method)` (#797).
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_gcm_release_publishes_get(method: u32) -> i32 {
-        i32::from(nv4097_release_publishes_get(method))
-    }
-
-    /// `int ph_gcm_spu_put_kick(uint32_t ea, uint32_t size, uint32_t put_ea)` (#816): wake
-    /// the walker for this SPU transfer.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_gcm_spu_put_kick(ea: u32, size: u32, put_ea: u32) -> i32 {
-        i32::from(spu_put_kick(ea, size, put_ea))
-    }
-
-    /// `int ph_gcm_report_hides_drain(void)`: the walker should time its drain passes.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_gcm_report_hides_drain() -> i32 {
-        i32::from(shared().hides.load(Ordering::Relaxed))
-    }
-
-    /// `void ph_gcm_report_drain(int begin, uint64_t now)`: a drain pass begins or ends.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_gcm_report_drain(begin: i32, now: u64) {
-        let mut c = shared()
-            .clock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if begin != 0 {
-            c.drain_begin(now);
-        } else {
-            c.drain_end(now);
-        }
-    }
-
-    /// `uint64_t ph_gcm_report_stamp(uint64_t now, uint64_t last)`: the stamp for host time
-    /// `now`, strictly after the last one handed out.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_gcm_report_stamp(now: u64, last: u64) -> u64 {
+    fn clock() -> MutexGuard<'static, ReportClock> {
         shared()
             .clock
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .stamp(now, last)
+    }
+
+    /// A pass, from here to where this is dropped. `None` when nothing is left out of the clock.
+    #[must_use]
+    pub fn in_drain() -> Option<Timed> {
+        shared().hides.load(Ordering::Relaxed).then(|| {
+            clock().drain_begin(guest_ns());
+            Timed
+        })
+    }
+
+    pub struct Timed;
+
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            clock().drain_end(guest_ns());
+        }
     }
 }
+
+pub mod drain;
+#[cfg(not(test))]
+pub mod host;
+pub mod notes;
 
 #[cfg(test)]
 mod tests;

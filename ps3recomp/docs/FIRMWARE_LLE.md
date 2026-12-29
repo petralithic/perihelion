@@ -12,7 +12,7 @@ applies to any decrypted PRX from `dev_flash`, not just SPURS.
 2. [Prerequisite: you supply the firmware](#prerequisite-you-supply-the-firmware)
 3. [Pipeline overview](#pipeline-overview)
 4. [Step 1: obtain the decrypted PRX](#step-1-obtain-the-decrypted-prx)
-5. [Step 2: relocate and lift with `lift_prx.py`](#step-2-relocate-and-lift-with-lift_prxpy)
+5. [Step 2: relocate and lift with `ps3-tools lift-prx`](#step-2-relocate-and-lift-with-ps3-tools-lift-prx)
 6. [Step 3: lift the image to C](#step-3-lift-the-image-to-c)
 7. [Step 4: load, patch, and bind at runtime](#step-4-load-patch-and-bind-at-runtime)
 8. [What is proven vs. what is expected](#what-is-proven-vs-what-is-expected)
@@ -70,12 +70,12 @@ in scope; your own lifted kernel output stays local.
        |
        v
   +-------------------+
-  | lift_prx.py        |  Step 2: relocate + emit metadata
+  | lift-prx           |  Step 2: relocate + emit metadata
   +-------+-----------+
           |  <name>_image.bin, _functions.json, _exports.json, _imports.json
           v
   +-------------------+
-  | ppu_lifter.py       |  Step 3: lift the image to C (--raw --base mode)
+  | ppu-lifter          |  Step 3: lift the image to C (--raw --base mode)
   | --raw --base        |
   +-------+-----------+
           |  C source, compiled into the runtime like any other module
@@ -97,14 +97,14 @@ not the encrypted SELF-wrapped form Sony ships on disc; if you only have the enc
 decrypt it first with your own tooling (this is the same class of step as decrypting a game's
 `EBOOT.BIN`, see [GAME_PORTING_GUIDE.md](GAME_PORTING_GUIDE.md), Phase 2).
 
-## Step 2: relocate and lift with `lift_prx.py`
+## Step 2: relocate and lift with `ps3-tools lift-prx`
 
 ```bash
-python tools/lift_prx.py libsre.prx --base 0x02000000 --output out/
+ps3-tools lift-prx libsre.prx --base 0x02000000 --output out/
 ```
 
 `--base` is the guest address the module's LOAD segments are placed at; pick a region that
-does not collide with your game's own memory map. `lift_prx.py` reads the PRX's ELF headers
+does not collide with your game's own memory map. `ps3-tools lift-prx` reads the PRX's ELF headers
 and its `SCE_PPURELA` relocation section, places each LOAD segment at `base + p_vaddr`, and
 applies every relocation in place (types ADDR32, ADDR16_LO/HI/HA, REL64; an unrecognized type
 raises rather than silently mis-relocating).
@@ -114,7 +114,7 @@ It writes four files into `--output`:
 | File | Contents |
 |------|----------|
 | `<name>_image.bin` | The relocated flat image; load this at `--base` in the runner. |
-| `<name>_functions.json` | Function seeds for `ppu_lifter.py` in `--raw --base` mode: every exported function's code address plus internal functions found by scanning the image for `{code, toc}` OPD pairs (needed because some entry points, such as PPU handler threads SPURS hands to `sys_ppu_thread_create`, are referenced only through data, never through a direct branch, and would otherwise be invisible to branch-following discovery). |
+| `<name>_functions.json` | Function seeds for `ps3-tools ppu-lifter` in `--raw --base` mode: every exported function's code address plus internal functions found by scanning the image for `{code, toc}` OPD pairs (needed because some entry points, such as PPU handler threads SPURS hands to `sys_ppu_thread_create`, are referenced only through data, never through a direct branch, and would otherwise be invisible to branch-following discovery). |
 | `<name>_exports.json` | `{library: {fnid_hex: opd_ea_hex}}`, the module's own exported functions by NID, at their real relocated addresses. This is what a game's import calls get bound to. |
 | `<name>_imports.json` | `{library: {fnid_hex: stub_slot_ea_hex}}`, the module's own imports (SPURS itself calls into other firmware libraries): the stub slot addresses a runner would patch if it also wants to satisfy those imports. |
 
@@ -123,12 +123,12 @@ counts, function seed count) so you can sanity-check the lift before proceeding.
 
 ## Step 3: lift the image to C
 
-Feed `<name>_functions.json` to `ppu_lifter.py` as the function boundary list, in the lifter's
+Feed `<name>_functions.json` to `ps3-tools ppu-lifter` as the function boundary list, in the lifter's
 raw-image mode (load a flat binary at a fixed base rather than parsing an ELF with its own
 entry point):
 
 ```bash
-python tools/ppu_lifter.py out/libsre_image.bin --raw --base 0x02000000 \
+ps3-tools ppu-lifter out/libsre_image.bin --raw --base 0x02000000 \
     --functions out/libsre_functions.json --output recomp_prx/
 ```
 
@@ -189,7 +189,7 @@ practical prerequisite for this method to work, not an unrelated side project.
 This is not legal advice, but the risk contours are worth stating plainly, because static
 recompilation differs from emulation in one way that matters here.
 
-The tooling and this document are the safe part. `lift_prx.py` is a general-purpose relocator
+The tooling and this document are the safe part. `ps3-tools lift-prx` is a general-purpose relocator
 that transforms a PRX the user supplies; it contains no firmware and does no decryption, the
 same footing as any disassembler or an emulator's module loader. Running it on firmware you
 dumped from your own console, for your own use, is the same bring-your-own-firmware model that
@@ -205,7 +205,7 @@ not something owned outright the way a purchased game disc is, so distributing a
 that embeds lifted firmware is legally fraught and is the user's own responsibility. Keep the
 lifted output local; do not distribute binaries that embed it without understanding that step.
 
-Decryption is deliberately outside this pipeline. `lift_prx.py` takes an already-decrypted PRX,
+Decryption is deliberately outside this pipeline. `ps3-tools lift-prx` takes an already-decrypted PRX,
 which keeps the tooling clear of anti-circumvention questions that are separate from, and
 touchier than, copyright.
 
@@ -216,6 +216,6 @@ This method touches firmware, so the project's clean-room rules apply without ex
 - No Sony SDK material is used anywhere in this pipeline or its tooling.
 - No firmware bytes, decrypted or otherwise, and no output derived from lifting firmware
   (image, JSON metadata, generated C) are ever committed to this repository.
-- The tooling (`lift_prx.py`) only implements the public PRX/ELF relocation format as
+- The tooling (`ps3-tools lift-prx`) only implements the public PRX/ELF relocation format as
   documented by third-party PS3 research (the same class of format-level knowledge the rest of
   `tools/` already relies on for ELF and PRX parsing), it contains no Sony code or data.

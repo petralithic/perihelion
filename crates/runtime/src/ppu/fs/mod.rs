@@ -1,10 +1,12 @@
-//! cellFs over the host file system (ported from ps3recomp's `runtime/ppu/ppu_fs.cpp`, MIT, see
-//! CREDITS.md).
+//! cellFs and lv2's file system calls over the host file system (ported from ps3recomp's
+//! `runtime/ppu/ppu_fs.cpp` and `runtime/syscalls/sys_fs.c`, MIT, see CREDITS.md).
 //!
 //! Backs the game's file I/O with real host files so it can load its data, config and assets.
 //! Guest PS3 paths (`/dev_bdvd/...`, `/app_home/...`, `/dev_hdd0`, ...) map to a host root, the game
 //! folder that holds `PS3_GAME`, which the boot harness sets from the EBOOT path or
-//! `$PS3_VFS_ROOT` ([`ffi::ppu_vfs_root`]). The handlers are context-aware HLE: guest pointers
+//! `$PS3_VFS_ROOT` ([`ffi::ppu_vfs_root`]); `path.rs` has the one resolver. The system calls
+//! (`syscalls.rs`) share the handlers and the descriptors here, as on the console, where cellFs is
+//! a thin layer over them. The handlers are context-aware HLE: guest pointers
 //! (paths, buffers, out-parameters) are read and written through `vm_base`, big-endian.
 //!
 //! Guest threads open, read and close concurrently (FIOS media threads, audio streamers):
@@ -32,13 +34,14 @@ mod dualsense;
 mod host;
 mod path;
 mod stream;
+pub mod syscalls;
 #[cfg(test)]
 mod tests;
 
 use dualsense::Span;
 use host::Ctx;
 pub(crate) use path::host_path;
-use path::{GUEST_MAX, HOST_MAX, cut};
+use path::{GUEST_MAX, HOST_MAX, cut, own_path};
 use std::cell::Cell;
 use std::ffi::CStr;
 use std::fs::{File, ReadDir};
@@ -61,6 +64,14 @@ pub const EMFILE: i32 = 0x8001_002C_u32 as i32;
 pub const EINVAL: i32 = 0x8001_0002_u32 as i32;
 pub const ENOSYS: i32 = 0x8001_0003_u32 as i32;
 const EFAULT: u32 = 0x8001_000D;
+const EBUSY: i32 = 0x8001_000A_u32 as i32;
+const EROFS: i32 = 0x8001_0026_u32 as i32;
+const EACCES: i32 = 0x8001_0029_u32 as i32;
+const ENOTDIR: i32 = 0x8001_002E_u32 as i32;
+const EXDEV: i32 = 0x8001_0030_u32 as i32;
+const ENAMETOOLONG: i32 = 0x8001_0034_u32 as i32;
+const ENOTEMPTY: i32 = 0x8001_0036_u32 as i32;
+const ENOTSUP: i32 = 0x8001_0037_u32 as i32;
 const S_IFDIR: u32 = 0x4000;
 const S_IFREG: u32 = 0x8000;
 const O_RDONLY: u32 = 0;
@@ -147,11 +158,12 @@ fn first(n: &AtomicU32, limit: u32) -> bool {
 fn vfs_root() -> String {
     // SAFETY: the port sets it before guest code runs, to a string it keeps.
     let p = unsafe { std::ptr::read_volatile(&raw const ffi::ppu_vfs_root) };
-    // SAFETY: as above; never null (it starts as ".").
-    if p.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    // SAFETY: as above.
+    let root = unsafe { host::text(p) }.unwrap_or_default();
+    // A port that set none may have named it in the environment only.
+    match env("PS3_VFS_ROOT").filter(|e| root == "." && !e.is_empty()) {
+        Some(named) => named.to_owned(),
+        None => root,
     }
 }
 
@@ -171,6 +183,9 @@ fn limit() -> u64 {
 /// # Safety
 /// The range is mapped guest memory nothing else holds a reference into.
 unsafe fn guest<'a>(addr: u32, len: usize) -> &'a mut [u8] {
+    if len == 0 {
+        return &mut [];
+    }
     // SAFETY: the caller's contract.
     unsafe { std::slice::from_raw_parts_mut(host::base().wrapping_add(addr as usize), len) }
 }
@@ -193,10 +208,14 @@ fn guest_be64(a: u32) -> u64 {
     (u64::from(guest_be32(a)) << 32) | u64::from(guest_be32(a.wrapping_add(4)))
 }
 
-/// The NUL-terminated guest string at `addr`, at most 1023 bytes.
-fn guest_str(addr: u32) -> String {
+/// The guest path at `addr`. One too long for the console is refused, not cut: the cut one names
+/// another file.
+fn guest_path(addr: u32) -> Result<String, i32> {
     let mut s = Vec::new();
-    for i in 0..GUEST_MAX as u32 - 1 {
+    for i in 0.. {
+        if i as usize == GUEST_MAX {
+            return Err(ENAMETOOLONG);
+        }
         let a = addr.wrapping_add(i);
         if host::size() != 0 && a >= host::size() {
             break;
@@ -206,7 +225,9 @@ fn guest_str(addr: u32) -> String {
             c => s.push(c),
         }
     }
-    String::from_utf8_lossy(&s).into_owned()
+    // A name in another encoding is read byte by byte, so two different ones stay different.
+    Ok(String::from_utf8(s)
+        .unwrap_or_else(|e| e.as_bytes().iter().map(|&b| char::from(b)).collect()))
 }
 
 /// Pre-faults a guest range so the kernel can write into it.
@@ -289,17 +310,53 @@ impl Dir {
 
 enum Slot {
     Free,
+    /// Promised to an open under way.
+    Taken,
     File(Arc<Open>),
     Dir(Arc<Mutex<Dir>>),
 }
 
 static TABLE: Mutex<[Slot; FS_MAX]> = Mutex::new([const { Slot::Free }; FS_MAX]);
 
-fn alloc(s: Slot) -> Option<i32> {
+/// A descriptor kept for a file about to be opened. Opening first and finding the table full after
+/// left a file created, or emptied, by a call that failed.
+struct Taken(usize);
+
+impl Taken {
+    fn new() -> Option<Self> {
+        let mut t = lock(&TABLE);
+        let i = (3..FS_MAX).find(|&i| matches!(t[i], Slot::Free))?;
+        t[i] = Slot::Taken;
+        Some(Self(i))
+    }
+
+    /// Gives it to `s`; the descriptor.
+    fn fill(self, s: Slot) -> u32 {
+        let i = self.0;
+        // Not ours from here on: closed at once and promised to another open, it would look like
+        // this promise still, and the drop would take that one back.
+        std::mem::forget(self);
+        lock(&TABLE)[i] = s;
+        i as u32
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let s = &mut lock(&TABLE)[self.0];
+        if matches!(s, Slot::Taken) {
+            *s = Slot::Free;
+        }
+    }
+}
+
+/// Closes descriptor `fd` if it is what `kind` says. A read under way on another thread keeps its
+/// file until it ends.
+fn release(fd: i32, kind: fn(&Slot) -> bool) -> Option<Slot> {
+    let i = usize::try_from(fd).ok()?;
     let mut t = lock(&TABLE);
-    let i = (3..FS_MAX).find(|&i| matches!(t[i], Slot::Free))?;
-    t[i] = s;
-    i32::try_from(i).ok()
+    let s = t.get_mut(i).filter(|s| kind(s))?;
+    Some(std::mem::replace(s, Slot::Free))
 }
 
 fn file(fd: i32) -> Option<Arc<Open>> {
@@ -330,13 +387,36 @@ fn ret(c: &mut Ctx, rc: i32) {
 /// What cellFs answers for a transfer the host refused. As a count of 0 and `CELL_OK`, a failed
 /// read was the end of the file, and a write to a full disk was one to try again, for good.
 fn transfer_error(e: &std::io::Error) -> i32 {
-    use std::io::ErrorKind::{FileTooLarge, PermissionDenied, QuotaExceeded, StorageFull};
+    use std::io::ErrorKind::{
+        FileTooLarge, InvalidInput, PermissionDenied, QuotaExceeded, StorageFull,
+    };
     match e.kind() {
         StorageFull | QuotaExceeded | FileTooLarge => ENOSPC,
         // The descriptor isn't open for this: EBADF on Unix, access denied on Windows.
         PermissionDenied => EBADF,
+        InvalidInput => EINVAL,
         #[cfg(unix)]
         _ if e.raw_os_error() == Some(libc::EBADF) => EBADF,
+        _ => EIO,
+    }
+}
+
+/// What the console answers for a call on a path that the host refused.
+fn path_error(e: &std::io::Error) -> i32 {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound | K::NotADirectory => ENOENT,
+        K::AlreadyExists => EEXIST,
+        K::IsADirectory => EISDIR,
+        K::DirectoryNotEmpty => ENOTEMPTY,
+        K::PermissionDenied => EACCES,
+        K::ReadOnlyFilesystem => EROFS,
+        K::ResourceBusy => EBUSY,
+        K::CrossesDevices => EXDEV,
+        K::InvalidInput => EINVAL,
+        K::InvalidFilename => ENAMETOOLONG,
+        K::Unsupported => ENOTSUP,
+        K::StorageFull | K::QuotaExceeded | K::FileTooLarge => ENOSPC,
         _ => EIO,
     }
 }
@@ -412,13 +492,45 @@ fn open_host(path: &str, flags: u32) -> std::io::Result<File> {
         .open(path)
 }
 
+/// Opens `path`, trying again for three seconds while the host is only busy. On Windows a virus
+/// scanner or the indexer may hold a file for a moment, which once ended a title's boot at random
+/// ("Cg shader file could not be read"). A missing file is missing at once: titles look for files
+/// that aren't there, and waiting for each looked like a hang.
+fn open_patiently(path: &str, flags: u32) -> std::io::Result<File> {
+    let busy = |e: &std::io::Error| {
+        let code = e.raw_os_error();
+        #[cfg(windows)]
+        // Sharing and lock violations, no resources; access denied, which for a write is also
+        // a read-only file's answer.
+        return matches!(code, Some(32 | 33 | 1450)) || code == Some(5) && flags & 3 == O_RDONLY;
+        #[cfg(not(windows))]
+        return matches!(
+            code,
+            Some(libc::EMFILE | libc::ENFILE | libc::EINTR | libc::EAGAIN)
+        );
+    };
+    for _ in 0..3000 {
+        match open_host(path, flags) {
+            // A second try with O_EXCL could meet the file its first one made.
+            Err(e) if busy(&e) && flags & O_EXCL == 0 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            done => return done,
+        }
+    }
+    open_host(path, flags)
+}
+
 /// The hook the Android companion sets to hear which level is loading.
 static LEVEL_HOOK: OnceLock<unsafe extern "C" fn(*const std::ffi::c_char)> = OnceLock::new();
 
 // ---- handlers ----
 
 fn open(c: &mut Ctx) {
-    let gpath = guest_str(c.gpr[3] as u32);
+    let gpath = match guest_path(c.gpr[3] as u32) {
+        Ok(p) => p,
+        Err(e) => return ret(c, e),
+    };
     let flags = c.gpr[4] as u32;
     let fd_ptr = c.gpr[5] as u32;
     let read_only = flags & (3 | O_CREAT | O_TRUNC | O_APPEND) == O_RDONLY;
@@ -429,7 +541,7 @@ fn open(c: &mut Ctx) {
     if std::fs::metadata(&hpath).is_ok_and(|m| m.is_dir()) {
         return ret(c, EISDIR);
     }
-    // APH_SKIP_MOVIES=1 (see sys_fs_open): a Bink movie reads as absent, so the title skips it.
+    // APH_SKIP_MOVIES=1 (Aphelion's switch): a Bink movie reads as absent, so the title skips it.
     static SKIP: OnceLock<bool> = OnceLock::new();
     if *SKIP.get_or_init(|| {
         env("APH_SKIP_MOVIES").is_some_and(|e| !e.is_empty() && !e.starts_with('0'))
@@ -441,20 +553,29 @@ fn open(c: &mut Ctx) {
         eprintln!("[movies] skipping {gpath} (APH_SKIP_MOVIES)");
         return ret(c, ENOENT);
     }
-    let f = open_host(&hpath, flags);
-    if f.as_ref()
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
-    {
+    let Some(slot) = Taken::new() else {
+        return ret(c, EMFILE);
+    };
+    let f = match open_patiently(&hpath, flags) {
+        Ok(f) => f,
         // O_CREAT with O_EXCL: the title asked not to touch a file that is there.
-        return ret(c, EEXIST);
-    }
-    let Ok(f) = f else {
-        eprintln!("[fs] open FAIL '{gpath}' -> '{hpath}' (flags={flags:#X})");
-        if env("PS3_FS_TRAP").is_some_and(|t| !t.is_empty() && gpath.contains(t)) {
-            eprintln!("[fs] PS3_FS_TRAP hit");
-            std::process::abort();
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return ret(c, EEXIST),
+        Err(e) => {
+            eprintln!("[fs] open FAIL '{gpath}' -> '{hpath}' (flags={flags:#X}): {e}");
+            if env("PS3_FS_TRAP").is_some_and(|t| !t.is_empty() && gpath.contains(t)) {
+                eprintln!("[fs] PS3_FS_TRAP hit");
+                std::process::abort();
+            }
+            // Titles know this call's ENOENT; a disk that is full is another matter.
+            return ret(
+                c,
+                if path_error(&e) == ENOSPC {
+                    ENOSPC
+                } else {
+                    ENOENT
+                },
+            );
         }
-        return ret(c, ENOENT);
     };
     let stream = Stream::new(f, flags & O_APPEND != 0 && flags & 3 != O_RDONLY);
     let path = cut(gpath.clone(), 192);
@@ -480,11 +601,9 @@ fn open(c: &mut Ctx) {
         spans,
         mute: Mutex::default(),
     };
-    let Some(fd) = alloc(Slot::File(Arc::new(open))) else {
-        return ret(c, EMFILE);
-    };
+    let fd = slot.fill(Slot::File(Arc::new(open)));
     if fd_ptr != 0 {
-        host::write32(fd_ptr, fd.cast_unsigned());
+        host::write32(fd_ptr, fd);
     }
     eprintln!("[fs] open '{gpath}' -> fd {fd}");
     ret(c, 0);
@@ -492,16 +611,12 @@ fn open(c: &mut Ctx) {
 
 fn close(c: &mut Ctx) {
     let fd = fd_arg(c.gpr[3]);
-    let mut t = lock(&TABLE);
-    if let Some(s) = usize::try_from(fd).ok().and_then(|i| t.get_mut(i))
-        && let Slot::File(f) = s
+    if let Some(Slot::File(f)) = release(fd, |s| matches!(s, Slot::File(_)))
+        && f.usm
+        && env("PS3_FSLOG_READS").is_some()
     {
-        if f.usm && env("PS3_FSLOG_READS").is_some() {
-            eprintln!("[USMRD] CLOSE usm fd={fd}");
-        }
-        *s = Slot::Free;
+        eprintln!("[USMRD] CLOSE usm fd={fd}");
     }
-    drop(t);
     ret(c, 0);
 }
 
@@ -533,7 +648,7 @@ fn read(c: &mut Ctx) {
     let raw = c.gpr[5];
     let nread_ptr = c.gpr[6] as u32;
     let Some(o) = file(fd) else {
-        return ret(c, EBADF);
+        return none_moved(c, nread_ptr);
     };
     let mut s = lock(&o.stream);
     let before = s.pos();
@@ -678,13 +793,22 @@ fn null_buffer_trace() {
     eprintln!("[FSBT] null-buf read caller rvas: {}", rvas.join(" "));
 }
 
+/// A transfer on a descriptor that isn't open: `EBADF`, and a count of 0 for a caller that looks at
+/// nothing else.
+fn none_moved(c: &mut Ctx, count: u32) {
+    if count != 0 {
+        host::write64(count, 0);
+    }
+    ret(c, EBADF);
+}
+
 fn write(c: &mut Ctx) {
     let fd = fd_arg(c.gpr[3]);
     let buf = c.gpr[4] as u32;
     let nbytes = c.gpr[5];
     let nwr_ptr = c.gpr[6] as u32;
     let Some(o) = file(fd) else {
-        return ret(c, EBADF);
+        return none_moved(c, nwr_ptr);
     };
     let want = nbytes.min(limit().saturating_sub(u64::from(buf)));
     // The kernel reads the buffer: the same reserved-page trap.
@@ -773,7 +897,10 @@ fn lseek(c: &mut Ctx) {
 }
 
 fn stat(c: &mut Ctx) {
-    let gpath = guest_str(c.gpr[3] as u32);
+    let gpath = match guest_path(c.gpr[3] as u32) {
+        Ok(p) => p,
+        Err(e) => return ret(c, e),
+    };
     let sb = c.gpr[4] as u32;
     let log = env("PS3_FSLOG").is_some();
     let Ok(m) = path::metadata(&host_path(&gpath)) else {
@@ -834,7 +961,10 @@ fn fstat(c: &mut Ctx) {
 }
 
 fn opendir(c: &mut Ctx) {
-    let gpath = guest_str(c.gpr[3] as u32);
+    let gpath = match guest_path(c.gpr[3] as u32) {
+        Ok(p) => p,
+        Err(e) => return ret(c, e),
+    };
     let fd_ptr = c.gpr[4] as u32;
     let hpath = host_path(&gpath);
     let d = std::fs::read_dir(&hpath);
@@ -848,15 +978,16 @@ fn opendir(c: &mut Ctx) {
         return ret(c, ENOENT);
     };
     let d = Dir {
-        path: cut(hpath, 1024),
+        path: hpath,
         dots: 0,
         entries,
     };
-    let Some(fd) = alloc(Slot::Dir(Arc::new(Mutex::new(d)))) else {
+    let Some(slot) = Taken::new() else {
         return ret(c, EMFILE);
     };
+    let fd = slot.fill(Slot::Dir(Arc::new(Mutex::new(d))));
     if fd_ptr != 0 {
-        host::write32(fd_ptr, fd.cast_unsigned());
+        host::write32(fd_ptr, fd);
     }
     ret(c, 0);
 }
@@ -881,13 +1012,15 @@ fn readdir(c: &mut Ctx) {
     let dot = name == "." || name == "..";
     let is_dir = dot || std::fs::metadata(format!("{}/{name}", d.path)).is_ok_and(|m| m.is_dir());
     drop(d);
-    let nl = name.len().min(255);
-    // SAFETY: the guest's dirent buffer.
-    let out = unsafe { guest(dirent, 2 + nl + 1) };
-    out[0] = if is_dir { TYPE_DIR } else { TYPE_REG };
-    out[1] = nl as u8;
-    out[2..2 + nl].copy_from_slice(&name.as_bytes()[..nl]);
-    out[2 + nl] = 0;
+    if dirent != 0 {
+        let nl = name.len().min(255);
+        // SAFETY: the guest's dirent buffer.
+        let out = unsafe { guest(dirent, 2 + nl + 1) };
+        out[0] = if is_dir { TYPE_DIR } else { TYPE_REG };
+        out[1] = nl as u8;
+        out[2..2 + nl].copy_from_slice(&name.as_bytes()[..nl]);
+        out[2 + nl] = 0;
+    }
     if nread_ptr != 0 {
         host::write64(nread_ptr, 0x102);
     }
@@ -927,9 +1060,8 @@ fn get_directory_entries(c: &mut Ctx) {
             Some(Ok(n)) => n,
         };
         let Ok(m) = std::fs::metadata(format!("{}/{name}", d.path)) else {
-            // The entry vanished or can't be inspected.
-            c.gpr[3] = u64::from(EIO.cast_unsigned());
-            break;
+            // The entry vanished or can't be inspected: the rest are still there.
+            continue;
         };
         let t = stream::times(&m);
         let out = entries + count * 312;
@@ -955,13 +1087,7 @@ fn get_directory_entries(c: &mut Ctx) {
 
 fn closedir(c: &mut Ctx) {
     let fd = fd_arg(c.gpr[3]);
-    let mut t = lock(&TABLE);
-    if let Some(s) = usize::try_from(fd).ok().and_then(|i| t.get_mut(i))
-        && matches!(s, Slot::Dir(_))
-    {
-        *s = Slot::Free;
-    }
-    drop(t);
+    drop(release(fd, |s| matches!(s, Slot::Dir(_))));
     ret(c, 0);
 }
 
@@ -969,7 +1095,10 @@ fn closedir(c: &mut Ctx) {
 /// that create a folder and wait for it (LBP's boot waits for `/dev_hdd0/game/<title>/USRDIR`).
 /// An existing folder is fine.
 fn mkdir(c: &mut Ctx) {
-    let gpath = guest_str(c.gpr[3] as u32);
+    let gpath = match guest_path(c.gpr[3] as u32) {
+        Ok(p) => p,
+        Err(e) => return ret(c, e),
+    };
     let hpath = host_path(&gpath);
     let p = hpath.trim_end_matches(['/', '\\']);
     let p = if p.is_empty() {
@@ -977,14 +1106,34 @@ fn mkdir(c: &mut Ctx) {
     } else {
         p
     };
-    let ok = std::fs::create_dir_all(p).is_ok() || std::fs::metadata(p).is_ok_and(|m| m.is_dir());
+    let made = std::fs::create_dir_all(p);
+    let ok = made.is_ok() || std::fs::metadata(p).is_ok_and(|m| m.is_dir());
     if env("PS3_FSLOG").is_some() {
         eprintln!(
             "[fs] mkdir '{gpath}' -> '{hpath}' ({})",
             if ok { "OK" } else { "FAIL" }
         );
     }
-    ret(c, 0);
+    // A title told that its save folder is there went on to save into nothing.
+    ret(
+        c,
+        made.map_or_else(|e| if ok { 0 } else { path_error(&e) }, |()| 0),
+    );
+}
+
+/// Moves a file or folder, replacing a file that is there in one step. What a title wrote to the
+/// file is on the disk before the new name is ([`crate::durable::rename`]).
+fn move_path(from: &str, to: &str, make_folders: bool) -> Result<(), i32> {
+    if path::is_mount(from) || path::is_mount(to) {
+        return Err(EBUSY);
+    }
+    let (here, there) = (own_path(from).ok_or(ENOENT)?, own_path(to).ok_or(ENOENT)?);
+    let (here, there) = (std::path::Path::new(&here), std::path::Path::new(&there));
+    if make_folders && let Some(folder) = there.parent() {
+        // The rename says what is wrong, if anything is.
+        let _ = std::fs::create_dir_all(folder);
+    }
+    crate::durable::rename(here, there).map_err(|e| path_error(&e))
 }
 
 /// `cellFsRename(from, to)`: moves a file or folder, making the folders on the way to its new
@@ -995,15 +1144,13 @@ fn rename(c: &mut Ctx) {
         c.gpr[3] = u64::from(EFAULT);
         return;
     }
-    let (from, to) = (guest_str(from), guest_str(to));
-    let (here, there) = (host_path(&from), host_path(&to));
-    if let Some(folder) = std::path::Path::new(&there).parent() {
-        // The rename says what is wrong, if anything is.
-        let _ = std::fs::create_dir_all(folder);
-    }
-    let moved = std::fs::rename(&here, &there);
-    println!("[fs] rename '{from}' -> '{to}': {moved:?}");
-    ret(c, if moved.is_ok() { 0 } else { ENOENT });
+    let (from, to) = match (guest_path(from), guest_path(to)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(e), _) | (_, Err(e)) => return ret(c, e),
+    };
+    let rc = move_path(&from, &to, true).err().unwrap_or(0);
+    println!("[fs] rename '{from}' -> '{to}': {rc:#X}");
+    ret(c, rc);
 }
 
 fn ok(c: &mut Ctx) {
@@ -1014,9 +1161,18 @@ fn none(c: &mut Ctx) {
     ret(c, ENOENT);
 }
 
-/// Writes go straight to the host file, so there is nothing to flush.
+/// `(fd)`: what was written is on the disk. Writes go straight to the host, so only a power cut
+/// could lose them; a title that asks is about to rely on them.
 fn fsync(c: &mut Ctx) {
-    ret(c, 0);
+    let fd = fd_arg(c.gpr[3]);
+    let Some(o) = file(fd) else {
+        return ret(c, EBADF);
+    };
+    let r = lock(&o.stream).flush();
+    if let Err(e) = &r {
+        eprintln!("[fs] fsync '{}': {e}", o.path);
+    }
+    ret(c, r.map_or_else(|e| transfer_error(&e), |()| 0));
 }
 
 /// `(fd, u64 size)`. The libs/filesystem version looked fds up in a table cellFsOpen here never
@@ -1034,7 +1190,7 @@ fn ftruncate(c: &mut Ctx) {
             if r.is_ok() { 0 } else { -1 }
         );
     }
-    ret(c, if r.is_ok() { 0 } else { EIO });
+    ret(c, r.map_or_else(|e| transfer_error(&e), |()| 0));
 }
 
 /// `(path, u32* block_size, u64* free_block_count)`: a 4 KiB block and 32 GiB free, enough for

@@ -112,7 +112,7 @@ Module: "cellFs"
     ...
 ```
 
-The `tools/elf_parser.py` extracts these import tables during the analysis phase.
+`ps3-tools ppu-loader` extracts these import tables during the analysis phase.
 
 ### In Static Recompilation
 
@@ -306,43 +306,13 @@ Modules start unloaded. The `cellSysmodule` HLE module manages loading/unloading
 
 ---
 
-## NID Database Tools
+## NID Tools
 
-### `tools/nid_database.py`
-
-The Python NID database tool provides:
-
-1. **2000+ precomputed NID-to-name mappings** derived from RPCS3's function tables and Sony SDK headers
-2. **NID computation** for new function names
-3. **Reverse lookup** from NID to function name
-4. **Module classification** — which NIDs belong to which modules
-
-### Usage
-
-```bash
-# Look up a NID
-python tools/nid_database.py --lookup 0x718BF5F8
-# Output: cellFsOpen (module: cellFs)
-
-# Compute a NID from a function name
-python tools/nid_database.py --compute cellFsOpen
-# Output: 0x718BF5F8
-
-# List all NIDs for a module
-python tools/nid_database.py --module cellFs
-# Output: 0x718BF5F8  cellFsOpen
-#         0x4D5FF8E2  cellFsRead
-#         ...
-```
-
-### Database Sources
-
-The NID database is compiled from:
-
-1. **RPCS3 source code** — the most comprehensive source, with module-by-module NID tables
-2. **Sony SDK headers** — official function declarations with NID annotations
-3. **Community research** — reverse-engineered NIDs from homebrew and analysis tools
-4. **ps3recomp discoveries** — NIDs found during game analysis
+- `ps3-tools ppu-loader` writes a binary's imports, library and NID each, to `<name>.imports.json`.
+- `ps3-tools gen-hle-nids --all --out FILE` computes the NID of every handler in `libs/` and writes
+  the table that registers them, names included.
+- `ps3_compute_nid` (`include/ps3emu/nid.h`) and `compute_nid`
+  (`crates/compiler/src/tools/hle_nids.rs`) compute one from a name.
 
 ---
 
@@ -373,11 +343,8 @@ In practice, the vast majority of game-facing libraries use the default suffix (
 
 ### Steps to Resolve
 
-1. **Look up the NID** in the database:
-   ```bash
-   python tools/nid_database.py --lookup 0xABCDEF01
-   ```
-   If found, you now know the function name.
+1. **Look up the NID** in RPCS3's module sources, which list most names. A name is right when its
+   computed NID matches.
 
 2. **Check if it's already implemented** under a different module name (some functions are registered in unexpected modules).
 

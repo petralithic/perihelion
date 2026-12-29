@@ -225,6 +225,13 @@ pub fn compile_class(foreground: bool) {
     }
 }
 
+/// Puts the calling thread at the class of the frame's critical threads. Apple only.
+#[cfg(target_vendor = "apple")]
+pub fn interactive() {
+    // SAFETY: a plain call on the calling thread; a bad class only makes the call fail.
+    unsafe { apple::pthread_set_qos_class_self_np(apple::USER_INTERACTIVE, 0) };
+}
+
 /// The calling thread's number as the system's own tools show it.
 #[must_use]
 pub fn host_id() -> u64 {

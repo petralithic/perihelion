@@ -1,6 +1,7 @@
-//! `libs/audio`: the microphone and voice chat libraries. Neither captures or plays anything.
-//! cellAudio, the mixer and output path, is still C.
+//! `libs/audio`: cellAudio ([`cell`]; its mixer and output are [`crate::audio`]), and the
+//! microphone and voice chat libraries, neither of which captures or plays anything.
 
+pub mod cell;
 pub mod mic;
 pub mod voice;
 
@@ -9,9 +10,24 @@ use crate::hle::Export;
     clippy::wildcard_imports,
     reason = "the export table names every handler"
 )]
-use {mic::*, voice::*};
+use {cell::*, mic::*, voice::*};
 
 pub static EXPORTS: &[Export] = crate::hle_exports![
+    cellAudioInit,
+    cellAudioQuit,
+    cellAudioPortOpen,
+    cellAudioPortClose,
+    cellAudioPortStart,
+    cellAudioPortStop,
+    cellAudioCreateNotifyEventQueue,
+    cellAudioSetNotifyEventQueue,
+    cellAudioRemoveNotifyEventQueue,
+    cellAudioGetPortConfig,
+    cellAudioPortGetStatus,
+    cellAudioGetPortBlockTag,
+    cellAudioGetPortTimestamp,
+    cellAudioSetPersonalDevice,
+    cellAudioUnsetPersonalDevice,
     cellMicInit,
     cellMicEnd,
     cellMicOpen,

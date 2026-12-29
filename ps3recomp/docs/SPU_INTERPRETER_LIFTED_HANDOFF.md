@@ -30,7 +30,7 @@ that confirmed transfer.
 
 ## Reproduction and validation
 
-Run `python3 tools/test_spu_interpreter_handoff.py` with a POSIX C compiler.
+Run `cargo test -p perihelion-ctests --test spu spu_interpreter_handoff`.
 The fixture links the real channel runtime, interpreter, function registry,
 drain driver, and helpers. It uses hand-encoded synthetic instructions and
 small generated-style C functions. External PPU/event hooks are link-only

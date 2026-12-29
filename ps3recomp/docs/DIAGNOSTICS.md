@@ -31,14 +31,12 @@ not changed while a title runs.
 | `RT_*` | 6 |
 | `DRAW_*` | 6 |
 | `RD_*` | 4 |
-| `TCONST_*` | 4 |
 | `SEM_*` | 3 |
 | `SYS_*` | 3 |
 | `DBG_*` | 3 |
 | `VTX_*` | 3 |
 | `TTY_*` | 2 |
 | `GCM2D_*` | 2 |
-| `A2O_*` | 2 |
 | `SUBVP_*` | 2 |
 | `D3D12_*` | 2 |
 | `CULL_*` | 2 |
@@ -49,7 +47,6 @@ not changed while a title runs.
 | `PT_*` | 1 |
 | `ALLOCPROBE_*` | 1 |
 | `BCTRL_*` | 1 |
-| `LWM_*` | 1 |
 | `LV2_*` | 1 |
 | `WAITBT_*` | 1 |
 | `AUDIO_*` | 1 |
@@ -59,11 +56,6 @@ not changed while a title runs.
 | `FLIP_*` | 1 |
 | `NV309E_*` | 1 |
 | `NV3089_*` | 1 |
-| `SURFDBG_*` | 1 |
-| `VDATA_*` | 1 |
-| `LOAD_*` | 1 |
-| `SEQ_*` | 1 |
-| `MVPDBG_*` | 1 |
 | `PERF_*` | 1 |
 | `TEXUP_*` | 1 |
 | `BLENDDBG_*` | 1 |
@@ -91,13 +83,6 @@ not changed while a title runs.
 | `TEXFMTDBG_*` | 1 |
 | `PS3RECOMP_*` | 1 |
 
-## `A2O`
-
-- **`A2O_DBG`** — _(no description in source)_
-  `libs/video/cellGcmSys.c:2087`
-- **`A2O_FAILDBG`** — _(no description in source)_
-  `libs/video/cellGcmSys.c:2138`
-
 ## `AUDIO`
 
 - **`AUDIO_PEAK`** — AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data, vs which block the read cursor is on -- distinguishes "writer never writes" from "writer and reader cycle out of phase". */
@@ -105,22 +90,10 @@ not changed while a title runs.
 
 ## `CELLMARK`
 
-- **`CELLMARK_BLINKDBG`** — _(no description in source)_
-  `libs/video/cellGcmSys.c:1772`  _(+1 more sites)_
 
 ## `FLIP`
 
-- **`FLIP_DBG`** — _(no description in source)_
   `libs/video/cellGcmSys.c:540`  _(+2 more sites)_
-
-## `FLOW`
-
-- **`FLOW_FSDBG`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:473`
-- **`FLOW_TITLEFIX`** — DIAGNOSTIC (FLOW_TITLEFIX): the game builds the title path with an EMPTY filename (a stale-lift string-construction bug) -> opens the dir. Redirect a bare ".../Data/Titles/" open to the language file so we can confirm the render path. */
-  `runtime/syscalls/sys_fs.c:287`
-- **`FLOW_TITLEOPEN`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:273`
 
 ## `FS`
 
@@ -141,22 +114,18 @@ not changed while a title runs.
   `libs/video/cellGcmSys.c:2750`
 - **`GCM_FIFO_CIRCLE_PASSES`** — _(no description in source)_
   `libs/video/cellGcmSys.c:1631`
-- **`GCM_FLIPCB_ONTICK`** — _(no description in source)_
+- **`GCM_FLIPCB_ONTICK`** — the flip handler runs only when a flip completes, not at the request too
   `libs/video/cellGcmSys.c:162`
-- **`GCM_FLIPCOUNT`** — _(no description in source)_
+- **`GCM_FLIPCOUNT`** — prints when each flip was asked for
   `libs/video/cellGcmSys.c:1388`  _(+1 more sites)_
 - **`GCM_FLIP_BT`** — _(no description in source)_
   `libs/video/cellGcmSys.c:1889`
-- **`GCM_FLIP_NEEDS_FIFO`** — _(no description in source)_
+- **`GCM_FLIP_NEEDS_FIFO`** — `1`: `cellGcm_request_tick` completes the last flip whenever the walker has read up to `put`
   `libs/video/cellGcmSys.c:608`
 - **`GCM_GET_EQ_PUT`** — _(no description in source)_
   `libs/video/cellGcmSys.c:1739`
-- **`GCM_RECDBG`** — _(no description in source)_
-  `libs/video/cellGcmSys.c:1101`  _(+3 more sites)_
 - **`GCM_REFLOG`** — _(no description in source)_
   `libs/video/cellGcmSys.c:1121`
-- **`GCM_REFPUB`** — stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered when redirected, so its interleaving with an stderr probe is not a timeline. Same stream = same ordering. */
-  `libs/video/cellGcmSys.c:1156`
 - **`GCM_SEMA_ACQUIRE`** — _(no description in source)_
   `libs/video/cellGcmSys.c:1500`
 - **`GCM_SUBCH1_2D`** — _(no description in source)_
@@ -195,40 +164,15 @@ not changed while a title runs.
 - **`LBP_WS_DRAIN`** — one-shot SPU model the producer task ran to completion already, so the signal never arrives and the consumer blocks forever (movie/audio/loading deadlock). If set, after <secs> of no real signal we RETURN rc=0 as if the kernel resumed the task with "no pending work" -- lets it run its post-wait path (complete its loop / set completion flags) instead of hanging. 0/unset keeps the block-forever behaviour. Reversible, opt-in. */
   `runtime/spu/spu_workload.c:980`
 
-## `LOAD`
-
-- **`LOAD_DBG`** — _(no description in source)_
-  `libs/video/rsx_commands.c:578`
-
 ## `LV2`
 
 - **`LV2_ERRDBG`** — LV2_ERRDBG=1: every syscall that returns non-OK, deduped by (number, result). A guest that asserts on a result once per frame is easier to find from this side than by reading its lifted code. */
-  `runtime/syscalls/lv2_register.c:2070`
-
-## `LWM`
-
-- **`LWM_COUNT`** — _(no description in source)_
-  `runtime/ppu/ppu_sysprx.cpp:118`  _(+1 more sites)_
+  `crates/runtime/src/lv2/syscalls.rs`
 
 ## `MSGDIALOG`
 
 - **`MSGDIALOG_ANSWER`** — _(no description in source)_
   `libs/system/cellMsgDialog.c:119`
-
-## `MVPDBG`
-
-- **`MVPDBG`** — MVPDBG: dump every non-zero vertex-constant slot the FIRST time a G-buffer draw (surf0=0xCC0000) is dispatched -- the true MVP the GPU will use, read live (no snapshot/parity indirection). */
-  `libs/video/rsx_commands.c:683`
-
-## `NV3089`
-
-- **`NV3089_DBG`** — _(no description in source)_
-  `libs/video/cellGcmSys.c:830`  _(+1 more sites)_
-
-## `NV309E`
-
-- **`NV309E_BLIT`** — On by default: this is the mip/blur pyramid. Without it textures have no mip levels, which shows up as aliased blocky tiles and a noise patch where a minified surface should be, and the shell that samples the pyramid draws untextured. NV309E_BLIT=0 disables. */
-  `libs/video/cellGcmSys.c:807`
 
 ## `PAD`
 
@@ -267,8 +211,6 @@ not changed while a title runs.
   `runtime/ppu/ppu_fs.cpp:335`  _(+2 more sites)_
 - **`PS3_FSLOG_TOC`** — data.toc read -> who parses it?
   `runtime/ppu/ppu_fs.cpp:421`
-- **`PS3_FSTRACE`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:458`
 - **`PS3_HDD0_ROOT`** — _(no description in source)_
   `runtime/ppu/ppu_fs.cpp:99`  _(+1 more sites)_
 - **`PS3_HLE_ARGS`** — _(no description in source)_
@@ -277,10 +219,6 @@ not changed while a title runs.
   `runtime/ppu/ppu_hle.cpp:690`
 - **`PS3_HLE_TRACE`** — _(no description in source)_
   `runtime/ppu/ppu_hle.cpp:236`
-- **`PS3_LWMUTEX_TRACE`** — PS3_LWMUTEX_TRACE=1: reconstruct the lwmutex lock-convoy that stalls LBP's loader. Records, per mutex, the acquiring tid + a QPC microsecond timestamp; on a contended block it logs who holds it and for how long; on unlock it flags a long hold. The leaf holder (the one blocked on a non-lwmutex wait) is the convoy root. Default OFF. */
-  `runtime/ppu/ppu_sysprx.cpp:162`
-- **`PS3_MEMTRACE`** — _(no description in source)_
-  `runtime/ppu/ppu_sysprx.cpp:420`  _(+1 more sites)_
 - **`PS3_NET_ONLINE`** — _(no description in source)_
   `libs/network/cellNetCtl.c:47`
 - **`PS3_NO_AUDIO`** — PS3_NO_AUDIO=1: report that the audio library is unavailable. Middleware that drives its mixer through SPU jobs will otherwise block the whole boot waiting on work we cannot yet complete; failing here lets a title take its silent path and keep going. Diagnostic first, workaround second. */
@@ -290,15 +228,15 @@ not changed while a title runs.
 - **`PS3_NO_SPURS_PM`** — _(no description in source)_
   `libs/spurs/cellSpurs.c:1438`
 - **`PS3_SDK_VERSION`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:1866`
+  `crates/runtime/src/lv2/process.rs`
 - **`PS3_SYNCLOG`** — PS3_SYNCLOG: which guest object each cond id belongs to, and who made it. A deadlock report names a cond by id; without this there is no way back from "nothing signals cond 3" to the subsystem that owns cond 3. */
   `runtime/syscalls/sys_cond.c:121`
-- **`PS3_USRDIR_BASE`** — PS3_USRDIR_BASE: a title installed as a full /dev_hdd0/game/<ID> tree keeps its USRDIR there, not at the vfs root, so the flattening above sends it to a directory that does not exist. ps1_netemu writes its settings with a bare "/USRDIR/CONFIG" and read them back the same way; both missed, and it printed "save config file: /USRDIR/CONFIG" / "failed" on every boot. Opt-in so flattened trees keep the old path. */
-  `runtime/syscalls/sys_fs.c:175`
+- **`PS3_USRDIR_BASE`** — Where a bare `/USRDIR/...` path goes: `ps1_netemu` writes its settings to `/USRDIR/CONFIG`, with its install tree elsewhere.
+  `crates/runtime/src/ppu/fs/path.rs`
 - **`PS3_VERBOSE`** — _(no description in source)_
   `runtime/ps3_log.h:41`
 - **`PS3_VFS_ROOT`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:200`
+  `crates/runtime/src/ppu/fs/mod.rs`
 - **`PS3_WAITBT`** — The guest stack of each thread's first receive on each event queue.
   `crates/runtime/src/lv2/event_queue.rs`
 - **`PS3_WAIT_OBJ`** — `=<return address>`: the first 8 `sys_timer_usleep` calls from there: the registers that may hold what the loop waits on, the memory they point at, and the callers.
@@ -311,21 +249,19 @@ not changed while a title runs.
 
 ## `RD`
 
-- **`RD_SPU_DONE_EVENT`** — EXPERIMENT (RD_SPU_DONE_EVENT): on SPU thread completion, deliver an event to the connected queue -- PPU code may block in sys_event_queue_receive for the SPU's completion signal (which normally comes from a WrOutIntrMbox the SPU issues before finishing). Tests whether the render hang is that wait. */
-  `runtime/syscalls/lv2_register.c:634`
 - **`RD_SPU_FRAME_MBOX`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:784`
+  `crates/runtime/src/lv2/spu_group.rs`
 - **`RD_SPU_INTERP`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:722`  _(+1 more sites)_
+  `crates/runtime/src/lv2/spu_group.rs`  _(+1 more sites)_
 - **`RD_SPU_INTERP_ASYNC`** — exists so such a worker does its full init + ready handshake and then PARKS at its first idle mailbox poll -- the whole point being that no async host thread races the PPU. Spawning one anyway meant the group_start run and a write_spu_mb re-run competed for the same mailbox word: one run consumed it, the other polled an empty box and parked, and which got it varied run to run. */
-  `runtime/syscalls/lv2_register.c:927`
+  `crates/runtime/src/lv2/spu_group.rs`
 
 ## `RSX`
 
 - **`RSX_LIVE_FEED_DBG`** — _(no description in source)_
   `libs/video/cellGcmSys.c:1576`  _(+2 more sites)_
-- **`RSX_TRACE`** — RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250). The fixed 250 was spent entirely on boot-time setup, so the methods around the first real draw -- exactly the ones worth seeing -- were never traced. */
-  `libs/video/rsx_commands.c:295`
+- **`RSX_TRACE`** — Log the first N methods (a bare 1 means 250). `RSX_TRACE_SKIP=<n>` starts after the first n; `RSX_TRACE_IDLE=1` waits for flips that carried no draws. Default: off.
+  `crates/runtime/src/rsx/commands/ffi.rs`
 
 ## `RTT`
 
@@ -339,15 +275,8 @@ not changed while a title runs.
 - **`SEM_ERRDBG`** — _(no description in source)_
   `crates/runtime/src/lv2/semaphore.rs`
 
-## `SEQ`
-
-- **`SEQ_DBG`** — _(no description in source)_
-  `libs/video/rsx_commands.c:605`  _(+1 more sites)_
-
 ## `SPU`
 
-- **`SPU_ARGS_DUMP`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:699`
 - **`SPU_ARGWATCH`** — _(no description in source)_
   `runtime/spu/spu_channels.c:181`
 - **`SPU_ATOMTRACE`** — _(no description in source)_
@@ -379,7 +308,7 @@ not changed while a title runs.
 - **`SPU_DUMP_GET`** — _(no description in source)_
   `runtime/spu/spu_dma.h:473`
 - **`SPU_DUMP_IMPORT`** — SPU_DUMP_IMPORT=<dir>: save each unique imported ELF (FMOD's runtime- materialized SPU overlay plugins) so they can be lifted + registered. Extent = max(p_off+p_fsz) over PT_LOADs, re-walked here cheaply. */
-  `runtime/syscalls/lv2_register.c:1688`
+  `crates/runtime/src/lv2/spu_image.rs`
 - **`SPU_DUMP_MISS`** — SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be lifted and registered. SPURS job binaries are raw code+data blobs the title loads from its own data files -- unlike sys_spu_image programs they are NOT embedded ELFs in the EBOOT, so tools/extract_spu_images.py cannot find them and this is the only place the bytes exist. One file per fingerprint. */
   `runtime/spu/spu_workload.c:734`
 - **`SPU_EXITTRACE`** — _(no description in source)_
@@ -387,13 +316,9 @@ not changed while a title runs.
 - **`SPU_HOST_DEPTH_MAX`** — _(no description in source)_
   `runtime/spu/spu_drain.c:308`
 - **`SPU_HOST_STACK_BIG`** — Lifted SPU loops can become deep C tail-call recursion; give SPU host threads a large stack (reserved). Bumped to 512 MB to diagnose whether the cri/taskset-policy dispatch chain overflows (env SPU_HOST_STACK_BIG). */
-  `runtime/syscalls/lv2_register.c:942`
+  `crates/runtime/src/lv2/spu_group.rs`
 - **`SPU_IBCOV`** — SPU_IBCOV: image-3 (Bink SPU) PC-page coverage. Track which 0x1000-byte LS pages the task's indirect branches land in; dump the set periodically. If coverage stays in the kernel/wait region (~0x13xxx) the decode routine never runs; if it spans a wide high range, decode executes but doesn't output. */
   `runtime/spu/spu_channels.c:1622`
-- **`SPU_IMAGE_DIAG`** — SPU_IMAGE_DIAG=1: r6 is a caller-supplied guest buffer that differs on every call, which this handler ignores -- it points the segments at the source image instead. Show the segments written and what the caller's buffer holds, to establish whether the caller expects it to be filled. */
-  `runtime/ppu/ppu_sysprx.cpp:701`
-- **`SPU_IMG_DUMP`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:573`
 - **`SPU_INTERP_UNLIFTED`** — _(no description in source)_
   `runtime/spu/spu_channels.c:1767`
 - **`SPU_IRQTRACE`** — _(no description in source)_
@@ -414,8 +339,6 @@ not changed while a title runs.
   `runtime/spu/spu_lockstep.c:85`
 - **`SPU_LSDUMP`** — _(no description in source)_
   `runtime/spu/spu_channels.c:863`  _(+1 more sites)_
-- **`SPU_LSREAD_TRACE`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:1479`  _(+1 more sites)_
 - **`SPU_LS_DUMP`** — SPU_LS_DUMP=<prefix>: write this job's whole local store when it ends. A reference dump from real hardware is a full local store, so the only way to ask "what ELSE is different" -- rather than checking one guessed word at a time -- is to diff all 256 KB. */
   `runtime/spu/spu_workload.c:679`
 - **`SPU_LS_LOWREAD`** — _(no description in source)_
@@ -436,14 +359,6 @@ not changed while a title runs.
   `runtime/spu/spu_context.h:662`
 - **`SPU_POLLTRACE`** — _(no description in source)_
   `runtime/spu/spu_channels.c:289`  _(+3 more sites)_
-- **`SPU_RAW_DBG`** — _(no description in source)_
-  `runtime/spu/spu_raw.c:93`
-- **`SPU_RAW_DUMP`** — SPU_RAW_DUMP=<path>: write the image exactly as the guest presents it, so a fingerprint that does not match the registered one can be diffed against the file the offline extractor produced. */
-  `runtime/spu/spu_raw.c:202`
-- **`SPU_SEED_DBG`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:774`
-- **`SPU_SIGSTAT`** — _(no description in source)_
-  `runtime/spu/spu_raw.c:355`
 - **`SPU_SMC_HI`** — _(no description in source)_
   `runtime/spu/spu_context.h:524`  _(+1 more sites)_
 - **`SPU_SMC_LO`** — _(no description in source)_
@@ -452,8 +367,6 @@ not changed while a title runs.
   `runtime/spu/spu_context.h:521`  _(+1 more sites)_
 - **`SPU_SN_DEFER`** — _(no description in source)_
   `runtime/spu/spu_drain.c:181`
-- **`SPU_SPEED`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:785`
 - **`SPU_STEPCAP`** — _(no description in source)_
   `runtime/spu/spu_interp.c:345`
 - **`SPU_STEPTRACE`** — _(no description in source)_
@@ -484,12 +397,6 @@ not changed while a title runs.
   `runtime/spu/spu_dma.h:855`
 - **`SPU_WHOPOLLS`** — _(no description in source)_
   `runtime/spu/spu_channels.c:841`
-- **`SPU_WORKDESC_DUMP`** — buffer left untouched. Seeding only a real descriptor keeps the completion handshake intact and gives the workers their input. */ SPU_WORKDESC_DUMP=1: the work descriptor the PPU hands the worker. Its pointers are where the job DMAs from and to, so a job that writes only scratch is either reading the wrong descriptor or the descriptor does not name the buffer we expect. */
-  `runtime/syscalls/lv2_register.c:759`
-- **`SPU_WORKDESC_HDR`** — _(no description in source)_
-  `runtime/syscalls/lv2_register.c:768`
-- **`SPU_WORKER_TRACE`** — Raw-worker run summary (env SPU_WORKER_TRACE). A worker that produces no outbound word leaves the PPU blocked in sys_event_queue_receive forever, and the difference between "parked at its idle poll" and "fell over after three instructions" is invisible without this. */
-  `runtime/spu/spu_lifted_job.h:289`
 
 ## `SPURS`
 
@@ -524,46 +431,15 @@ not changed while a title runs.
 - **`SPURS_TRACE`** — _(no description in source)_
   `runtime/ppu/ppu_hle.cpp:332`  _(+5 more sites)_
 
-## `SURFDBG`
-
-- **`SURFDBG`** — _(no description in source)_
-  `libs/video/rsx_commands.c:131`
-
 ## `SYS`
 
-- **`SYS_RSX_DBG`** — _(no description in source)_
-  `libs/video/sys_rsx.c:141`
-- **`SYS_RSX_DMACTL_OFF`** — _(no description in source)_
-  `libs/video/sys_rsx.c:294`
-
-## `TCONST`
-
-- **`TCONST_ALL`** — _(no description in source)_
-  `libs/video/rsx_commands.c:602`
-- **`TCONST_DBG`** — _(no description in source)_
-  `libs/video/rsx_commands.c:599`
-- **`TCONST_MAX`** — _(no description in source)_
-  `libs/video/rsx_commands.c:601`
+- **`SYS_RSX_DBG`** — Log every `sys_rsx_*` call. Default: off.
+  `crates/runtime/src/rsx/sys_rsx.rs`
 
 ## `TEX`
 
 - **`TEX_RGBA`** — _(no description in source)_
   `libs/video/rsx_texture_layout.c:77`
-
-## `VDATA`
-
-- **`VDATA_DBG`** — _(no description in source)_
-  `libs/video/rsx_commands.c:570`
-
-## `VP`
-
-- **`VP_NOFREQ`** — _(no description in source)_
-  `libs/video/rsx_vertex_fetch.c:55`
-
-## `VTX`
-
-- **`VTX_TYPEDBG`** — _(no description in source)_
-  `libs/video/rsx_vertex_fetch.c:101`
 
 ## `WAITBT`
 
@@ -600,10 +476,6 @@ not changed while a title runs.
   `runtime/spu/spu_channels.c:1602`  _(+1 more sites)_
 - **`YDKJ_POLTRACE`** — _(no description in source)_
   `runtime/spu/spu_channels.c:1646`
-- **`YDKJ_SPUREADY`** — EXPERIMENT (YDKJ_SPUREADY): the lifted libsre cellSpursInitialize busy-polls the SPU-thread descriptor field at img_ea+0x38 (e.g. 0x101671A8) for a non-zero "thread created/ready" status BEFORE it populates the SPURS instance / starts the group — but nothing in our HLE ever writes it (real lv2 does). Write the tid there to clear the poll so libsre can proceed past init. Diagnostic; value may need tuning. */
-  `runtime/syscalls/lv2_register.c:597`
-- **`YDKJ_SPURSKERNEL`** — Empty image (entry=0) OR the real SPURS kernel-A entry (0x818, now that _sys_spu_image_import parses the kernel ELF) on a cellSpurs SPU thread -> route to the HLE SPURS kernel (YDKJ_SPURSKERNEL) so group_start runs a live SPU instead of an instant no-op. */
-  `runtime/syscalls/lv2_register.c:566`
 - **`YDKJ_SPU_LSDUMP`** — State-diff oracle: dump full LS + all GPRs at the branch-to-0 so it can be compared byte-for-byte against the RPCS3 savestate LS of the same (cri_mpv) task. Path from YDKJ_SPU_LSDUMP, else ./recomp_spu_ls.bin. */
   `runtime/spu/spu_channels.c:2093`
 - **`YDKJ_SPU_TRACE`** — YDKJ_SPU_TRACE=N: log the last N PCs into a ring buffer and dump them when the interp halts -- shows the path to a branch-to-0 (the cri task/policy wall). */

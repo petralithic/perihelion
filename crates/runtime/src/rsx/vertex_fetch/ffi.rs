@@ -5,7 +5,7 @@ use std::ffi::{c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::remap::Remap;
-use super::{GuestPtrFn, Layout, NUM_ATTR, Plan, Ref, Regs, topology_indexed};
+use super::{GuestPtrFn, Layout, NUM_ATTR, Plan, Ref, Regs};
 
 /// `rsx_vertex_remap`: the occurrence map the draw engine reads, and the Rust tables behind it
 /// (null until the first build). All-zero is empty.
@@ -259,25 +259,4 @@ pub unsafe extern "C" fn rsx_vertex_remap_destroy(remap: *mut CRemap) {
     }
     c.state = std::ptr::null_mut();
     c.occurrence_to_unique = std::ptr::null();
-}
-
-/// `int rsx_vertex_topology_plan(u32 primitive, int refs_remapped, int* indexed)`: 0 for a
-/// primitive the renderer does not draw.
-///
-/// # Safety
-///
-/// `indexed` is null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_vertex_topology_plan(
-    primitive: u32,
-    refs_remapped: c_int,
-    indexed: *mut c_int,
-) -> c_int {
-    // SAFETY: the caller's contract.
-    let Some(out) = (unsafe { indexed.as_mut() }) else {
-        return 0;
-    };
-    let i = topology_indexed(primitive, refs_remapped != 0);
-    *out = c_int::from(i == Some(true));
-    c_int::from(i.is_some())
 }
