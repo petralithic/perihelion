@@ -18,6 +18,10 @@ This page documents the tools that exploit it and what they found.
 
 ## The toolchain
 
+> These Python scripts are no longer in this repository; upstream
+> [ps3recomp](https://github.com/sp00nznet/ps3recomp) has them. `ps3-tools find-functions` takes
+> their `--seed-json` output.
+
 Each tool takes the *unwrapped* ELF (run `unfself.py` first).
 
 | Tool | What it does |
@@ -35,7 +39,7 @@ Typical flow:
 ```bash
 python tools/unfself.py EBOOT.BIN -o EBOOT.elf
 python tools/elf_symbols.py EBOOT.elf -o syms.json
-python tools/find_functions.py EBOOT.elf --seed-json syms.json -o funcs.json
+ps3-tools find-functions EBOOT.elf --seed-json syms.json -o funcs.json
 python tools/dwarf_abi.py EBOOT.elf --diff-headers
 python tools/spu_ident.py EBOOT.elf
 python tools/dwarf_line.py EBOOT.elf 0x004F4A98
@@ -47,7 +51,7 @@ Self-checks (no binary needed): `test_unfself.py`, `test_dwarf.py`, `test_nid_fr
 
 ## What the ground truth found
 
-**Function detection.** Scoring `find_functions.py` against the symbol tables (43,788
+**Function detection.** Scoring `ps3-tools find-functions` against the symbol tables (43,788
 real functions in Dungeon Siege III, 59,192 in *What if*) gave the detector its first
 real accuracy measurement — and exposed a silent recall bug: because a function is
 scanned only to its first `blr`, every `bl` after an early return sat in an "uncovered"

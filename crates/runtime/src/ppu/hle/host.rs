@@ -18,7 +18,6 @@ mod real {
         fn vm_read32(a: u64) -> u32;
         #[link_name = "vm_write64"]
         fn c_vm_write64(a: u64, v: u64);
-        fn ppu_gcm_pump();
         fn ps3_indirect_call(ctx: *mut PpuContext);
         fn ppu_dump_guest_stack(ctx: *mut PpuContext, tag: *const c_char);
         fn ppu_hle_register_all();
@@ -36,11 +35,7 @@ mod real {
         unsafe { c_vm_write64(a, v) }
     }
 
-    #[inline]
-    pub fn gcm_pump() {
-        // SAFETY: called on a guest thread, as the C dispatcher did.
-        unsafe { ppu_gcm_pump() }
-    }
+    pub use crate::rsx::gcm::pump::pump as gcm_pump;
 
     pub use crate::ppu::prx::export as prx_export;
 

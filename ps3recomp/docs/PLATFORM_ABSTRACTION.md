@@ -160,17 +160,9 @@ pthread_setschedparam(thread, SCHED_OTHER, &param);
 | **Non-blocking** | `ioctlsocket(fd, FIONBIO, &mode)` | `fcntl(fd, F_SETFL, O_NONBLOCK)` |
 | **Poll** | `WSAPoll()` | `poll()` |
 
-### Offline by default, host sockets with `PS3_NET_ONLINE`
+### Always offline
 
-Without `PS3_NET_ONLINE`, every libnet import is answered by the offline model in
-`runtime/ppu/ppu_sysprx.cpp`: receives and polls would-block, sends vanish, DNS
-fails. With it set, `ps3_net_host_register()` (`libs/network/sysNet.c`) registers
-real host-socket handlers under libnet's export NIDs (`socket`, `sendto`,
-`socketpoll`, `socketselect`, `_sys_net_errno_loc`, ...) ahead of the offline
-ones; the first registration of a NID wins.
-
-`libs/network/tests/test_sys_net.c` drives every handler through its NID over
-loopback, and runs in CI on all three platforms.
+The `sys_net` calls the game imports answer as a console with no network (`crates/runtime/src/libs/network/sys_net.rs`). There are no host sockets.
 
 ### Error Code Translation
 

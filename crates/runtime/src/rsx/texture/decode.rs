@@ -15,7 +15,9 @@
 //! Ported from ps3recomp (MIT, Copyright (c) 2026 Ned Heller / sp00nznet and contributors,
 //! notice in `ps3recomp/LICENSE`).
 
-use super::layout::{Layout, TexFmt, log2_ceil, swizzle_offset};
+#[cfg(test)]
+use super::layout::swizzle_offset;
+use super::layout::{Layout, TexFmt, log2_ceil, swizzle_offset_3d};
 
 /// A 5-, 6- or 4-bit field widened to 8 bits, as the draw engine widens them.
 #[inline(always)]
@@ -198,6 +200,13 @@ fn head<const S: usize, const D: usize>(s: [u8; S]) -> [u8; D] {
     d
 }
 
+/// Where a slice is in a swizzled volume of 2^`log2` slices. The default is a 2D image.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Depth {
+    pub z: u32,
+    pub log2: u32,
+}
+
 /// Decode `w` x `h` texels of `src` into `dst` rows `dst_pitch` apart (`rsx_texture_decode`).
 /// `tl` is the layout of the same format and size; `argb_as_rgba` is [`super::argb_is_rgba`].
 /// Nothing is written for an empty request.
@@ -206,7 +215,6 @@ fn head<const S: usize, const D: usize>(s: [u8; S]) -> [u8; D] {
 ///
 /// When `src` is shorter than the layout reads or `dst` shorter than `dst_pitch` times the
 /// rows (callers size both from the layout).
-#[allow(clippy::too_many_lines)] // one arm per format's monomorphised loop
 pub fn decode(
     dst: &mut [u8],
     dst_pitch: usize,
@@ -214,6 +222,36 @@ pub fn decode(
     w: u32,
     h: u32,
     tl: &Layout,
+    argb_as_rgba: bool,
+) {
+    decode_slice(
+        dst,
+        dst_pitch,
+        src,
+        w,
+        h,
+        tl,
+        Depth::default(),
+        argb_as_rgba,
+    );
+}
+
+/// [`decode`] of one slice of a volume. A swizzled one is picked out of `src`, the whole Morton
+/// block; any other starts at `src`, and `at` means nothing.
+///
+/// # Panics
+///
+/// As [`decode`].
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)] // one arm per format's monomorphised loop
+pub fn decode_slice(
+    dst: &mut [u8],
+    dst_pitch: usize,
+    src: &[u8],
+    w: u32,
+    h: u32,
+    tl: &Layout,
+    at: Depth,
     argb_as_rgba: bool,
 ) {
     if w == 0 || h == 0 {
@@ -242,13 +280,15 @@ pub fn decode(
     // disjoint), each from one table.
     let (l2w, l2h) = (log2_ceil(w), log2_ceil(h));
     let cols: Vec<u32> = if swizzled {
-        (0..w).map(|x| swizzle_offset(x, 0, l2w, l2h)).collect()
+        (0..w)
+            .map(|x| swizzle_offset_3d(x, 0, 0, l2w, l2h, at.log2))
+            .collect()
     } else {
         (0..w).collect()
     };
     let row_at = |y: u32| -> usize {
         if swizzled {
-            swizzle_offset(0, y, l2w, l2h) as usize * sbpp
+            swizzle_offset_3d(0, y, at.z, l2w, l2h, at.log2) as usize * sbpp
         } else {
             y as usize * row_bytes
         }

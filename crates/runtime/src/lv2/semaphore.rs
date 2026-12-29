@@ -18,22 +18,17 @@ use std::time::Duration;
 
 use super::cell::{EAGAIN, EBUSY, EINVAL, ESRCH, ETIMEDOUT, OK, deadline};
 use super::pins::{self, Kind};
+use crate::parking::Count;
 
 /// Semaphores alive at once (one pin slot each).
 pub const MAX: usize = pins::SLOTS;
 
 struct Sem {
     active: AtomicBool,
-    /// The count. Taken and given with compare-and-swap, so an uncontended wait or post
-    /// touches no lock.
-    value: AtomicI32,
+    /// The count and who waits for it.
+    count: Count,
     max: AtomicI32,
-    /// Threads parked (or about to park) in a wait. SeqCst against `value`: a post that reads
-    /// none made its count visible before the waiter's increment, so the waiter's next take
-    /// sees it.
-    waiters: AtomicI32,
     name: AtomicU64,
-    park: HostMutex<()>,
     wake: wake::Channel,
 }
 
@@ -41,28 +36,11 @@ impl Sem {
     const fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
-            value: AtomicI32::new(0),
+            count: Count::new(),
             max: AtomicI32::new(0),
-            waiters: AtomicI32::new(0),
             name: AtomicU64::new(0),
-            park: HostMutex::new(()),
             wake: wake::Channel::new(),
         }
-    }
-
-    /// Takes one count if there is one.
-    fn take(&self) -> bool {
-        let mut v = self.value.load(Ordering::Relaxed);
-        while v > 0 {
-            match self
-                .value
-                .compare_exchange_weak(v, v - 1, Ordering::SeqCst, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(now) => v = now,
-            }
-        }
-        false
     }
 }
 
@@ -107,9 +85,8 @@ pub fn create(name: [u8; 8], initial: i32, max: i32) -> Result<u32, i32> {
         .ok_or(EAGAIN)?;
     #[allow(clippy::cast_possible_truncation, reason = "i < MAX")]
     let id = i as u32 + 1;
-    s.value.store(initial, Ordering::Relaxed);
+    s.count.reset(initial);
     s.max.store(max, Ordering::Relaxed);
-    s.waiters.store(0, Ordering::Relaxed);
     s.name.store(u64::from_ne_bytes(name), Ordering::Relaxed);
     if !s.wake.open() {
         return Err(EAGAIN);
@@ -127,7 +104,7 @@ pub fn destroy(id: u32) -> i32 {
     let Some(s) = slot(id).filter(|s| s.active.load(Ordering::Acquire)) else {
         return ESRCH;
     };
-    let blocked = s.waiters.load(Ordering::SeqCst) > s.value.load(Ordering::SeqCst);
+    let blocked = s.count.waiters() > s.count.value();
     if blocked || pins::close(Kind::Semaphore, id, Duration::from_millis(20)) != 0 {
         return EBUSY;
     }
@@ -142,28 +119,21 @@ pub fn destroy(id: u32) -> i32 {
 pub fn wait(id: u32, timeout_us: u64) -> i32 {
     job_hook();
     pinned(id, |s| {
-        if s.take() {
+        if s.count.try_take() {
             return OK;
         }
         let deadline = deadline(timeout_us);
-        let mut g = s.park.lock().unwrap_or_else(PoisonError::into_inner);
-        s.waiters.fetch_add(1, Ordering::SeqCst);
-        let r = loop {
-            if s.take() {
-                break OK;
-            }
+        let got = s.count.wait(|m, g| {
             let left = match deadline {
                 None => None,
                 Some(d) => match d.left() {
                     Some(l) => Some(l),
-                    None => break ETIMEDOUT,
+                    None => return (g, true),
                 },
             };
-            g = s.wake.wait(&s.park, g, left);
-        };
-        s.waiters.fetch_sub(1, Ordering::SeqCst);
-        drop(g);
-        r
+            (s.wake.wait(m, g, left), false)
+        });
+        if got { OK } else { ETIMEDOUT }
     })
 }
 
@@ -171,7 +141,7 @@ pub fn wait(id: u32, timeout_us: u64) -> i32 {
 #[must_use]
 pub fn trywait(id: u32) -> i32 {
     job_hook();
-    pinned(id, |s| if s.take() { OK } else { EBUSY })
+    pinned(id, |s| if s.count.try_take() { OK } else { EBUSY })
 }
 
 /// `sys_semaphore_post`: adds `count` (above 0), `EBUSY` past the maximum.
@@ -185,27 +155,11 @@ pub fn post(id: u32, count: i32) -> i32 {
     }
     pinned(id, |s| {
         let max = s.max.load(Ordering::Relaxed);
-        let mut v = s.value.load(Ordering::Relaxed);
-        loop {
-            if i64::from(v) + i64::from(count) > i64::from(max) {
-                return EBUSY;
-            }
-            match s
-                .value
-                .compare_exchange_weak(v, v + count, Ordering::SeqCst, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(now) => v = now,
-            }
+        if s.count.give(count, max, |n| s.wake.notify(n)) {
+            OK
+        } else {
+            EBUSY
         }
-        let waiting = s.waiters.load(Ordering::SeqCst);
-        if waiting > 0 {
-            // Through the parking lock, so a waiter between its failed take and its park has
-            // parked; then wake as many as the post can satisfy.
-            drop(s.park.lock().unwrap_or_else(PoisonError::into_inner));
-            s.wake.notify(count.min(waiting));
-        }
-        OK
     })
 }
 
@@ -216,7 +170,7 @@ pub fn post(id: u32, count: i32) -> i32 {
 pub fn value(id: u32) -> Result<i32, i32> {
     let mut v = 0;
     match pinned(id, |s| {
-        v = s.value.load(Ordering::SeqCst);
+        v = s.count.value();
         OK
     }) {
         OK => Ok(v),
@@ -227,7 +181,7 @@ pub fn value(id: u32) -> Result<i32, i32> {
 /// Parked waiters (tests).
 #[cfg(test)]
 pub fn waiters(id: u32) -> i32 {
-    slot(id).map_or(0, |s| s.waiters.load(Ordering::SeqCst))
+    slot(id).map_or(0, |s| s.count.waiters())
 }
 
 /// The 8-byte attribute name of semaphore `id`.
@@ -238,16 +192,14 @@ pub fn name(id: u32) -> Option<[u8; 8]> {
         .map(|s| s.name.load(Ordering::Relaxed).to_ne_bytes())
 }
 
-/// The per-port SPU-job-completion hook (`job_complete_weak.c`): an engine job manager may spin
-/// on semaphores waiting for completions a lifted policy module never writes.
+/// What a port runs before every wait and try-wait: an engine's job manager may wait on a
+/// semaphore for SPU job completions that nothing but the port writes.
+static JOB_HOOK: OnceLock<unsafe extern "C" fn()> = OnceLock::new();
+
 fn job_hook() {
-    #[cfg(not(test))]
-    {
-        unsafe extern "C" {
-            fn ps3_spu_job_complete_pending();
-        }
-        // SAFETY: a plain C call with no arguments.
-        unsafe { ps3_spu_job_complete_pending() }
+    if let Some(run) = JOB_HOOK.get() {
+        // SAFETY: the hook's contract (`ps3_set_spu_job_complete_hook`): callable on any thread.
+        unsafe { run() }
     }
 }
 
@@ -343,13 +295,12 @@ mod wake {
             drop(g);
             let ms = if left.is_some() { 1 } else { INFINITE };
             let h: HANDLE = self.0.load(Ordering::Acquire);
-            let (ev, pump) = gcm_pump();
-            if let (false, Some(pump)) = (ev.is_null(), pump) {
+            let ev = callbacks();
+            if !ev.is_null() {
                 let hs = [h, ev];
                 // SAFETY: two live handles.
                 if unsafe { WaitForMultipleObjects(2, hs.as_ptr(), 0, ms) } == WAIT_OBJECT_0 + 1 {
-                    // SAFETY: the GCM layer's pump, called on a guest thread as an HLE call is.
-                    unsafe { pump() };
+                    crate::rsx::gcm::pump::pump();
                 }
             } else {
                 // SAFETY: a live handle.
@@ -367,21 +318,13 @@ mod wake {
         }
     }
 
-    /// `ph_sem_wait_pump` (`runtime/syscalls/sem_wait_pump.c`): the GCM pump event and pump,
-    /// or null when the build has no GCM.
-    fn gcm_pump() -> (HANDLE, Option<unsafe extern "C" fn()>) {
+    /// The event that fires when a callback is due (`rsx::gcm::pump`), null when there is none.
+    fn callbacks() -> HANDLE {
         #[cfg(not(test))]
-        {
-            unsafe extern "C" {
-                fn ph_sem_wait_pump(pump: *mut Option<unsafe extern "C" fn()>) -> *mut c_void;
-            }
-            let mut pump = None;
-            // SAFETY: an out-parameter of our own.
-            let ev = unsafe { ph_sem_wait_pump(&raw mut pump) };
-            (ev, pump)
-        }
+        let ev = crate::rsx::gcm::pump::waiting::event();
         #[cfg(test)]
-        (std::ptr::null_mut(), None)
+        let ev = std::ptr::null_mut();
+        ev
     }
 }
 
@@ -433,6 +376,19 @@ pub mod ffi {
             super::report_bad_id(c, id, op);
         }
         bad
+    }
+
+    /// `void ps3_set_spu_job_complete_hook(void (*hook)(void))`: `hook` runs before every
+    /// semaphore wait and try-wait. Once, at start-up; later calls are ignored. (A port used to
+    /// define `ps3_spu_job_complete_pending` for this.)
+    ///
+    /// # Safety
+    /// `hook` may be called from any thread, for the rest of the process.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ps3_set_spu_job_complete_hook(hook: Option<unsafe extern "C" fn()>) {
+        if let Some(hook) = hook {
+            let _ = super::JOB_HOOK.set(hook);
+        }
     }
 
     /// `int64_t sys_semaphore_create(ppu_context*)`: r3 = id out (u32*), r4 = attribute,

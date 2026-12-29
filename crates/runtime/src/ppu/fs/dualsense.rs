@@ -21,7 +21,7 @@
 //!
 //! A line the controller plays starts with a read of its 48-byte VAG header ("VAGp", data size
 //! at +12, sample rate at +16) right before its data; the controller's own player
-//! (`libs/audio/ds_player.c`) plays it from the file, and the game's reads of its data are
+//! ([`crate::audio::ds_player`]) plays it from the file, and the game's reads of its data are
 //! zeroed, so the TV plays silence where the controller plays the line: moved, not doubled
 //! (owner, v59; `APH_DS_LINES_ON_TV=1` keeps both). The game also reads whole files in 256 KB
 //! staging chunks; no header read precedes those, so they are left alone. Streamed sounds
@@ -581,10 +581,10 @@ fn play(
             env("APH_DS_LINE_DELAY_MS").map_or(70, |e| u32::try_from(super::atoll(e)).unwrap_or(0))
         });
         if line {
-            Some(host::ds_line(&d, rate, level, delay, name))
+            // Not played (the player is full): the TV keeps it.
+            host::ds_line(&d, rate, level, delay, name)
         } else {
-            host::ds_adpcm(&d, rate, level, owner, delay, name);
-            Some(0)
+            host::ds_adpcm(&d, rate, level, owner, delay, name).then_some(0)
         }
     });
     if let (Some(t), Some(played)) = (token, played) {

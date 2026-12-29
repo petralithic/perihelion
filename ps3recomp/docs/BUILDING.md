@@ -28,7 +28,7 @@ Complete guide to building the ps3recomp runtime library and game projects.
 | **CMake** | 3.20 | Build system generator |
 | **C Compiler** | C17 support | Compile runtime and HLE modules |
 | **C++ Compiler** | C++20 support | Compile templates, module registration |
-| **Python** | 3.10+ (CI uses 3.12) | Recompiler tools |
+| **Rust** | Latest stable | Recompiler tools (`ps3-tools`) and the runtime |
 
 ### Recommended
 
@@ -53,8 +53,8 @@ CI builds with the compilers on GitHub's `windows-latest`, `ubuntu-latest` and `
 
 **macOS:**
 - Xcode or the Xcode Command Line Tools (Apple Clang)
-- CMake, Ninja, Python 3.12 and SDL2:
-  `brew install cmake ninja python@3.12 sdl2`
+- CMake, Ninja and SDL2:
+  `brew install cmake ninja sdl2`
 - Optional guest-shader translation: `brew install glslang`
 
 ---
@@ -196,7 +196,7 @@ cargo test -p perihelion-ctests --test ppu ppu_scaffold_compiles
 
 It writes a stub `ppu_recomp.h` from the Rust lifter's own `HEADER_PREAMBLE`
 (`perihelion_compiler::ppu::lift`, not a copy, so it cannot drift from what games
-really get) and compiles `ppu_loader.cpp` and `ppu_sysprx.cpp` against it. It does not link and runs nothing;
+really get) and compiles `ppu_loader.cpp` against it. It does not link and runs nothing;
 it proves only that every declaration the scaffold reaches for exists on this
 platform. Any compiler error fails it (the old per-toolchain error-count baseline
 was at zero everywhere and is gone).
@@ -227,7 +227,7 @@ two backends:
 | Backend | Source | Use |
 |---------|--------|-----|
 | Vulkan (`-DPS3RECOMP_RSX_VULKAN=ON`) | `libs/video/rsx_vulkan_backend.c` | The renderer, on every platform; MoltenVK on macOS and iOS. |
-| null / headless software | `libs/video/rsx_null_backend.c` | The command stream is executed and validated, but no GPU draws it. |
+| null (headless) | `crates/runtime/src/rsx/null.rs` | The command stream is executed, and nothing is drawn. |
 
 ### The Vulkan backend
 
@@ -254,9 +254,12 @@ NVIDIA's L4T driver (Vulkan 1.2, Tegra X1).
 
 | `PS3RECOMP_VK_GUEST_PROGRAMS=1` | Run the guest's own vertex/fragment programs (needs the translator, below); also makes the draw engine the default path |
 | `PS3RECOMP_RSX_ENGINE=dispatch\|vtable` | Pick the draw path explicitly -- the engine's own switch |
-| `RSX_ENGINE_COHERENCE_LOG=<n>` | Log the first *n* syncs between guest memory and the engine's surfaces around NV3089 transfers, with how many non-zero pixels moved |
+| `RSX_ENG_STATS=1` | Every 120 presents: how the draws ended, where their time went, and what the geometry, texture and target caches did |
+| `RSX_HITCH=<ms>` | One line for each frame that took that long or longer: its draws, uploads, new pipelines and targets, and waits. `off` turns it off; Android has it at 50 without being asked |
+| `RSX_ENG_VERIFY=<bits>` | Check the caches against guest memory and log what differs: 1 textures, 2 geometry, 4 vertex blocks, 8 texture units a program samples with nothing bound. Slow |
+| `RSX_ENG_FRAMELOG_GATE=<file>` | When *file* appears, remove it and log the next frame's draws: target, depth buffer, pipeline and textures |
 | `RSX_ENGINE_PASS_DUMP=<dir>` | Capture draws pass by pass into an existing *dir*: each pass's colour targets as PPM, its zeta as PGM, and one line per pass in `passes.txt` (targets, depth range, clears, the first draw's state and textures). Starts after `RSX_ENGINE_PASS_DUMP_AFTER=<sec>` or on the frame after one of `RSX_ENGINE_PASS_DUMP_MINDRAWS=<n>` guest draws, and stops after `RSX_ENGINE_PASS_DUMP_MAX=<n>` passes (default 64). `RSX_ENGINE_PASS_DUMP_DRAWS=1` adds one line per draw to `draws.txt`. Every pass stalls the GPU for its readbacks |
-| `RSX_ENGINE_SHADER_DUMP=<dir>` | Write each new pipeline's translated programs to an existing *dir* as `pipe<handle>.vs.hlsl` and `.ps.hlsl`, the handles `passes.txt` names |
+| `RSX_ENGINE_SHADER_DUMP=<dir>` | Write each new pipeline's translated programs to an existing *dir* as `pipe<handle>.vs.hlsl` and `.ps.hlsl`, the handles `passes.txt` names. One that failed is `failed<n>` |
 
 #### Guest programs and the draw engine
 
@@ -347,9 +350,8 @@ guarded now (see `include/ps3emu/endian.h`) and that is no longer true.
 ### Linux
 
 > **Renderer:** the opt-in Vulkan backend (see [below](#the-vulkan-backend)).
-> The default is the null backend's headless software path
-> (`libs/video/rsx_null_backend.c`), which rasterises into host memory: a
-> correctness probe for CI, not a renderer. Running a recompiled title from
+> Without it a host starts the headless null backend
+> (`crates/runtime/src/rsx/null.rs`), which draws nothing. Running a recompiled title from
 > this tree additionally needs the PPU boot scaffold to boot one on POSIX, the
 > same gap macOS has.
 
@@ -365,7 +367,7 @@ guarded now (see `include/ps3emu/endian.h`) and that is no longer true.
 ### macOS
 
 ```bash
-brew install cmake ninja python@3.12 sdl2
+brew install cmake ninja sdl2
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
@@ -421,7 +423,6 @@ file(GLOB_RECURSE HLE_SOURCES
     "libs/system/*.c"
     "libs/filesystem/*.c"
     "libs/input/*.c"
-    "libs/audio/*.c"
     "libs/video/*.c"
     "libs/network/*.c"
     "libs/spurs/*.c"
@@ -546,7 +547,9 @@ cp -r ps3recomp/templates/project/ my_game/
 # - stubs.cpp: add game-specific function overrides
 
 # Run the recompiler (generates C source files)
-python ps3recomp/tools/ppu_lifter.py disasm/ --output my_game/recompiled/
+ps3-tools ppu-loader game/EBOOT.ELF -o out/
+ps3-tools ppu-lifter game/EBOOT.ELF --functions out/EBOOT.functions.json \
+    --hle-stubs out/EBOOT.imports.json --output my_game/recompiled/
 
 # Build
 cd my_game

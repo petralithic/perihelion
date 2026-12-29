@@ -145,29 +145,15 @@ pub mod ffi {
     }
 
     /// `RD_SPU_INTERP`: persistent SPU workers run in the interpreter, one run per event sent to
-    /// or awaited from their queues (`spu_dispatch_frame_by_queue`, which does nothing without
-    /// it).
+    /// or awaited from their queues.
     pub(crate) fn interpreted_workers() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         env_on(&ON, "RD_SPU_INTERP")
     }
 
     /// Runs the interpreted worker that completes into queue `id`; false when there is none.
-    #[allow(clippy::missing_const_for_fn, reason = "const only in test builds")]
     pub(crate) fn run_worker(id: u32, work: u32) -> bool {
-        #[cfg(not(test))]
-        {
-            unsafe extern "C" {
-                fn spu_dispatch_frame_by_queue(comp_queue: u32, work_ea: u32) -> i32;
-            }
-            // SAFETY: a plain call into the SPU thread layer.
-            unsafe { spu_dispatch_frame_by_queue(id, work) != 0 }
-        }
-        #[cfg(test)]
-        {
-            let _ = (id, work);
-            false
-        }
+        super::super::spu_group::run_worker_of(id, work)
     }
 
     /// Offers an event to the interpreted worker behind queue `q`, whose completion queue is the

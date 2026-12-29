@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::cell::{EBUSY, EDEADLK, EPERM, ESRCH, ETIMEDOUT, OK};
-use super::{cond, mutex};
+use super::{cond, mutex, semaphore};
 
 const NAME: [u8; 8] = *b"MTXNAME\0";
 
@@ -805,4 +805,19 @@ fn concurrent_creates_get_slots_of_their_own() {
     for id in ids {
         assert_eq!(rw::destroy(id), super::cell::OK);
     }
+}
+
+#[test]
+fn the_ports_job_hook_runs_before_every_wait() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn hook() {
+        RUNS.fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: `hook` runs anywhere. It stays set for the other tests, which it doesn't touch.
+    unsafe { semaphore::ffi::ps3_set_spu_job_complete_hook(Some(hook)) };
+    let before = RUNS.load(Ordering::Relaxed);
+    assert_ne!(semaphore::wait(0, 1), 0);
+    assert_ne!(semaphore::trywait(0), 0);
+    assert!(RUNS.load(Ordering::Relaxed) >= before + 2);
 }

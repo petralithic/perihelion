@@ -4,8 +4,8 @@
  * PS3 syscalls use the `sc` instruction.  The syscall number is in r11,
  * arguments are in r3-r10 (up to 8 args), and the return value goes in r3.
  *
- * This file defines the syscall number constants, the dispatch table, and
- * the calling convention adapter.
+ * This file defines the syscall number constants and the dispatch table, which
+ * crates/runtime lv2/syscalls.rs fills and reads.
  */
 
 #ifndef LV2_SYSCALL_TABLE_H
@@ -42,16 +42,10 @@ extern "C" {
 #define SYS_PROCESS_GET_NUMBER_OF_OBJECT 12
 #define SYS_PROCESS_GET_ID              13
 #define SYS_PROCESS_IS_SPU_LOCK_LINE_RESERVATION_ADDRESS 14
-#define SYS_PROCESS_GET_SDK_VERSION     25
 
-/* The SDK version sys_process_get_sdk_version reports. It is a variable and
- * not a constant because the real number comes out of the title: the loader
- * reads sys_process_param_t.sdk_version from the ELF's PROC_PARAM segment and
- * assigns it here before running any guest code. The default is what a title
- * with no such segment gets. libsre picks feature sets off this, so leaving it
- * unset is not neutral. */
+/* The SDK version sys_process_get_sdk_version (25) reports (crates/runtime lv2/process.rs). A loader that reads
+ * sys_process_param_t.sdk_version from the title's PROC_PARAM segment assigns it before any guest code runs. */
 extern uint32_t g_ps3_sdk_version;
-
 
 #define SYS_PPU_THREAD_CREATE           41
 #define SYS_PPU_THREAD_EXIT             42
@@ -269,57 +263,12 @@ typedef struct lv2_syscall_table {
 
 extern lv2_syscall_table g_lv2_syscalls;
 
-/* Default handler for unimplemented syscalls — logs the call for debugging */
-static inline int64_t lv2_syscall_unimplemented(ppu_context* ctx)
-{
-    uint32_t num = (uint32_t)ctx->gpr[11];
-    fprintf(stderr, "[LV2] unimplemented syscall %u (0x%X)\n", num, num);
-    return (int64_t)(int32_t)CELL_ENOSYS;
-}
-
-static inline void lv2_syscall_table_init(lv2_syscall_table* tbl)
-{
-    for (int i = 0; i < LV2_SYSCALL_MAX; i++)
-        tbl->handlers[i] = lv2_syscall_unimplemented;
-}
-
+/* A null handler is a call nobody answers: lv2_syscall() logs it and gives 0. */
 static inline void lv2_syscall_register(lv2_syscall_table* tbl, uint32_t num, lv2_syscall_fn fn)
 {
     if (num < LV2_SYSCALL_MAX)
         tbl->handlers[num] = fn;
 }
-
-/* ---------------------------------------------------------------------------
- * Dispatch a syscall
- *
- * Called when the recompiled code encounters an `sc` instruction.
- * The syscall number is in gpr[11].
- * -----------------------------------------------------------------------*/
-static inline void lv2_syscall_dispatch(lv2_syscall_table* tbl, ppu_context* ctx)
-{
-    uint32_t num = (uint32_t)ctx->gpr[11];
-
-    if (num >= LV2_SYSCALL_MAX) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_ENOSYS;
-        return;
-    }
-
-    lv2_syscall_fn handler = tbl->handlers[num];
-    ctx->gpr[3] = (uint64_t)handler(ctx);
-}
-
-/* No lv2_syscall() wrapper here on purpose. The real one lives in the PPU
- * boot harness (ppu_loader.cpp) and does considerably more than dispatch:
- * it arms the page guard, tracks which lv2 call each guest thread is
- * inside, handles the boot-critical calls inline and stamps the profiler.
- * A convenience wrapper used to sit here, static inline, calling
- * lv2_syscall_dispatch directly -- nothing called it, but any translation
- * unit including both this header and the lifter-generated one bound the
- * name to the stripped-down version instead of the real one, and the two
- * declarations (extern there, static here) are contradictory besides.
- * GCC rejects the combination outright; Clang accepted it. Call
- * lv2_syscall_dispatch(&g_lv2_syscalls, ctx) if that is genuinely what
- * you want. */
 
 /* ---------------------------------------------------------------------------
  * Argument extraction macros for syscall handlers
@@ -336,13 +285,11 @@ static inline void lv2_syscall_dispatch(lv2_syscall_table* tbl, ppu_context* ctx
 #define LV2_REGISTER_SYSCALL(num, func) \
     lv2_syscall_register(&g_lv2_syscalls, (num), (lv2_syscall_fn)(func))
 
-/* ---------------------------------------------------------------------------
- * Register all HLE syscall modules
- *
- * Initializes and registers handlers for all implemented LV2 subsystems:
- * ppu_thread, mutex, cond, semaphore, rwlock, event, timer, memory, fs.
- * -----------------------------------------------------------------------*/
-void lv2_register_all_syscalls(lv2_syscall_table* tbl);
+/* Fills g_lv2_syscalls; the port calls it once at start. Calls of its own go in
+ * after it. lv2_try_syscall() runs the call r11 names and answers 0 when there
+ * is no handler for it. */
+void lv2_init_syscalls(void);
+int  lv2_try_syscall(ppu_context* ctx);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -16,11 +16,15 @@
 //!
 //! - [`Side`]: the JUMP back is read when the walker reaches E, before the get that lets the
 //!   title go on is published, and that copy is followed on resuming.
+//! - [`leads_to`]: at the end of the ring put never goes back to F. The title writes a JUMP to the
+//!   ring's start over the JUMP back, builds the next side block there and waits for get to reach
+//!   its end. That JUMP is good; the kept one would run the old frame at F again, resync, and
+//!   leave the title a few frames a second for the rest of the run.
 //! - [`Jumps`]: the targets of the last 64 JUMPs, kept apart from the loop's 128-entry
 //!   control-flow ring, which one frame's CALL/RETURN pairs fill many times over in a
 //!   draw-heavy level. A resync looks here for the JUMP into put's block.
 //!
-//! Ported from RACiT (HighDrexler/RACiT 7cb88e1 and 334785a, MIT, Copyright (c) 2026
+//! Ported from RACiT (HighDrexler/RACiT 7cb88e1, 334785a and 23039ae, MIT, Copyright (c) 2026
 //! HighDrexler).
 
 use std::sync::Mutex;
@@ -30,6 +34,25 @@ use super::walker::{Word, decode};
 /// How far below put a block may start (`GCM_RESYNC_BLOCK_BYTES`).
 pub const BLOCK_BYTES: u32 = 0x10000;
 const JUMPS: usize = 64;
+
+/// Whether the commands at `from` run straight on to `put`: the block a JUMP to `from` enters is
+/// the one put is in now. `word` reads the word at an IO offset, `None` when it is unmapped.
+pub fn leads_to(from: u32, put: u32, mut word: impl FnMut(u32) -> Option<u32>) -> bool {
+    if from > put || put - from > BLOCK_BYTES {
+        return false;
+    }
+    let mut at = from;
+    while at < put {
+        let len = match word(at).map(decode) {
+            Some(Word::Methods { count, .. }) => 4 + count * 4,
+            // Comes back here.
+            Some(Word::Call(_)) => 4,
+            _ => return false,
+        };
+        at = at.saturating_add(len);
+    }
+    at == put
+}
 
 /// The targets of the last JUMPs the walker took.
 pub struct Jumps {
@@ -168,6 +191,20 @@ mod tests {
         j.push(0x0200_0000);
         assert_eq!(j.block_start_for(0x0003_C7E8), None, "64 back, no further");
         assert_eq!(j.block_start_for(0x0200_0100), Some(0x0200_0000));
+    }
+
+    #[test]
+    fn a_block_leads_to_put_only_through_whole_commands() {
+        let two = (2 << 18) | 0x280;
+        let block = [two, 1, 2, 0x0004_0002, 0, 0x2000_0100, 0x1234_5678];
+        let word = |io: u32| block.get((io.checked_sub(0x40)? / 4) as usize).copied();
+        assert!(leads_to(0x40, 0x40, word), "an empty block");
+        assert!(leads_to(0x40, 0x54, word), "a packet, a CALL and a NOP");
+        assert!(!leads_to(0x40, 0x48, word), "put inside a packet");
+        assert!(!leads_to(0x40, 0x58, word), "a JUMP on the way");
+        assert!(!leads_to(0x44, 0x40, word), "put behind");
+        assert!(!leads_to(0x80, 0x90, word), "unmapped");
+        assert!(!leads_to(0x40, 0x44 + BLOCK_BYTES, word), "too far");
     }
 
     #[test]

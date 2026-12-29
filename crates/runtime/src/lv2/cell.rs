@@ -13,8 +13,10 @@ use crate::ppu::context::PpuContext;
 pub const OK: i32 = 0;
 pub const EAGAIN: i32 = err(0x8001_0001);
 pub const EINVAL: i32 = err(0x8001_0002);
+pub const ENOMEM: i32 = err(0x8001_0004);
 pub const ESRCH: i32 = err(0x8001_0005);
 pub const EDEADLK: i32 = err(0x8001_0008);
+pub const ESTAT: i32 = err(0x8001_000F);
 pub const EPERM: i32 = err(0x8001_0009);
 pub const EBUSY: i32 = err(0x8001_000A);
 pub const ETIMEDOUT: i32 = err(0x8001_000B);
@@ -32,17 +34,37 @@ pub const fn ret(code: i32) -> i64 {
 /// `lv2_syscall_fn`.
 pub type Syscall = unsafe extern "C" fn(*mut PpuContext) -> i64;
 
-/// `lv2_syscall_table`: a handler per syscall number.
+/// `lv2_syscall_table`: a handler per syscall number, null where there is none.
 #[repr(C)]
 pub struct Table {
-    handlers: [Syscall; 1024],
+    handlers: [Option<Syscall>; 1024],
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Table {
+    /// No calls.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            handlers: [None; 1024],
+        }
+    }
+
+    /// The handler of call `num`.
+    #[must_use]
+    pub fn get(&self, num: usize) -> Option<Syscall> {
+        self.handlers.get(num).copied().flatten()
+    }
+
     /// `lv2_syscall_register`.
     pub fn set(&mut self, num: usize, f: Syscall) {
         if let Some(h) = self.handlers.get_mut(num) {
-            *h = f;
+            *h = Some(f);
         }
     }
 }

@@ -1,5 +1,5 @@
 //! The output's stretch ratio: how much longer to play the sound in hand, from how much of it
-//! is buffered (ps3recomp `libs/audio/cellAudio.c`, `audio_output_stretched`).
+//! is buffered ([`super::engine`]).
 //!
 //! Two shapes. Gentle (macOS since its hitch fixes, Android since 2026-12-05): a burst after a
 //! hitch is just buffer, played fast only when the level stays high (a third of a second on
@@ -9,16 +9,12 @@
 //! which is the stretching that is heard. Either way the ratio is smoothed, and settles to
 //! exactly 1 at full supply.
 
-use std::ffi::c_int;
-
 /// The controller's state. `smooth` starts at 1.
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RatioCtl {
     pub smooth: f64,
     pub slow: f64,
-    pub filling: c_int,
-    pub pad: c_int,
+    filling: bool,
 }
 
 impl Default for RatioCtl {
@@ -26,8 +22,7 @@ impl Default for RatioCtl {
         Self {
             smooth: 1.0,
             slow: 0.0,
-            filling: 0,
-            pad: 0,
+            filling: false,
         }
     }
 }
@@ -41,11 +36,11 @@ impl RatioCtl {
         if gentle {
             self.slow += (have - self.slow) / 64.0;
             if have < 1.0 {
-                self.filling = 1;
+                self.filling = true;
             } else if have >= 4.0 {
-                self.filling = 0;
+                self.filling = false;
             }
-            if self.filling != 0 {
+            if self.filling {
                 r = 1.03 + (4.0 - have) * 0.05;
             } else if self.slow - keep > 20.0 {
                 r = 0.95;
@@ -56,11 +51,11 @@ impl RatioCtl {
         } else {
             let err = target - have;
             if have < 1.0 {
-                self.filling = 1;
+                self.filling = true;
             } else if err <= 0.0 {
-                self.filling = 0;
+                self.filling = false;
             }
-            if self.filling != 0 {
+            if self.filling {
                 r = 1.02 + err.max(0.0) * 0.1;
             } else if keep - have < -20.0 {
                 r = 0.92;
@@ -75,25 +70,6 @@ impl RatioCtl {
         }
         self.smooth
     }
-}
-
-/// `double ps3_audio_ratio(ps3_ratio_ctl* c, double have, double target, int gentle)`:
-/// [`RatioCtl::next`]; 1 for a null `c`.
-///
-/// # Safety
-///
-/// `c` is null or points at a `RatioCtl` only this thread uses.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ps3_audio_ratio(
-    c: *mut RatioCtl,
-    have: f64,
-    target: f64,
-    gentle: c_int,
-) -> f64 {
-    // SAFETY: the caller's contract.
-    // What the game's frame rate needs in hand, when more than cellAudio.c's own.
-    let keep = crate::audio::cadence::effective_target(target);
-    unsafe { c.as_mut() }.map_or(1.0, |c| c.next(have, target, keep, gentle != 0))
 }
 
 #[cfg(test)]

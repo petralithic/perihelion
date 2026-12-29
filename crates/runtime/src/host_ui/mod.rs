@@ -26,6 +26,7 @@ pub mod sdl;
 mod stand_in;
 pub mod swf_font;
 pub mod text;
+pub mod words;
 
 use std::ffi::{CString, c_char, c_int, c_uint};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};

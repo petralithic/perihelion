@@ -354,7 +354,7 @@ When implementing a function, search RPCS3 for the function name to see:
 |--------|-----------|-------------|------|
 | cellSysmodule | Simple | State tracking, module ID management | `libs/system/cellSysmodule.c` |
 | cellVideoOut | Medium | Struct output, resolution config | `libs/video/cellVideoOut.c` |
-| cellAudio | Complex | Background thread, WASAPI/SDL2 backend, port management | `libs/audio/cellAudio.c` |
+| cellAudio | Complex | Background thread, WASAPI/SDL2 backend, port management | `crates/runtime/src/libs/audio/cell.rs` |
 | cellSync | Advanced | C11 atomics, spinlocks, barriers | `libs/sync/cellSync.c` |
 | cellFs | Medium | Host filesystem, path translation | `libs/filesystem/cellFs.c` |
 | cellPad | Medium | XInput/SDL2 backend, button mapping | `libs/input/cellPad.c` |

@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_int, c_void};
 pub type Enum = c_int;
 type User = *mut c_void;
 
-/// `rsx_be_sampler_desc`: 20 bytes, no padding (`border_class` fills the byte that once was).
+/// `rsx_be_sampler_desc`: 20 bytes, `pad` always 0.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SamplerDesc {
@@ -18,7 +18,7 @@ pub struct SamplerDesc {
     pub wrap_s: u8,
     pub wrap_t: u8,
     pub wrap_r: u8,
-    pub border_class: u8,
+    pub pad: u8,
     pub min_lod: f32,
     pub max_lod: f32,
     pub border: u32,

@@ -180,10 +180,7 @@ mod tests {
             "vertex units are their own set"
         );
         let a2 = Unit {
-            s: SamplerDesc {
-                border_class: 2,
-                ..a.s
-            },
+            s: SamplerDesc { border: 2, ..a.s },
             ..a
         };
         assert!(

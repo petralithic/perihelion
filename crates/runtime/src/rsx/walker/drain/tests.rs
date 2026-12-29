@@ -26,7 +26,6 @@ enum Ev {
 struct T<'a> {
     r: &'a Regs,
     mem: Vec<u8>,
-    table: Vec<u16>,
     env: Env,
     ev: Vec<Ev>,
     now: u64,
@@ -37,25 +36,27 @@ struct T<'a> {
 
 impl<'a> T<'a> {
     fn new(r: &'a Regs) -> Self {
-        let mut table = vec![0xFFFF; 65536];
-        table[0] = (BASE >> 20) as u16;
         // IO page 1 is not next to page 0 in guest memory.
-        table[1] = ((BASE >> 20) + 2) as u16;
-        table[2] = ((BASE >> 20) + 1) as u16;
+        static TABLE: [AtomicU16; 65536] = {
+            let mut t = [const { AtomicU16::new(0xFFFF) }; 65536];
+            t[0] = AtomicU16::new((BASE >> 20) as u16);
+            t[1] = AtomicU16::new((BASE >> 20) as u16 + 2);
+            t[2] = AtomicU16::new((BASE >> 20) as u16 + 1);
+            t
+        };
         let env = Env {
-            ea_table: std::ptr::null(),
+            ea_table: &TABLE,
             control: CTL,
             labels: LABELS,
-            legacy_live: 0,
-            engine: 1,
-            run_ok: 0,
-            fast_ok: 1,
-            get_eq_put: 0,
+            legacy_live: false,
+            engine: true,
+            run_ok: false,
+            fast_ok: true,
+            get_eq_put: false,
         };
         Self {
             r,
             mem: vec![0; SIZE as usize],
-            table,
             env,
             ev: Vec::new(),
             now: 1000,
@@ -67,19 +68,14 @@ impl<'a> T<'a> {
 
     /// The legacy configuration: no draw engine, so no mirror, NOP runs and 3D runs.
     fn legacy(mut self) -> Self {
-        self.env.engine = 0;
-        self.env.fast_ok = 0;
-        self.env.legacy_live = 1;
+        self.env.engine = false;
+        self.env.fast_ok = false;
+        self.env.legacy_live = true;
         self
     }
 
     fn io2ea(&self, io: u32) -> u32 {
-        let p = self.table[(io >> 20) as usize];
-        if p == 0xFFFF {
-            0
-        } else {
-            (u32::from(p) << 20) | (io & 0xF_FFFF)
-        }
+        self.env.io2ea(io)
     }
 
     fn put_words(&mut self, io: u32, words: &[u32]) {
@@ -116,9 +112,7 @@ impl<'a> T<'a> {
 
 impl Host for T<'_> {
     fn begin(&mut self) -> Option<Env> {
-        let mut e = self.env;
-        e.ea_table = self.table.as_ptr();
-        Some(e)
+        Some(self.env)
     }
     fn read32(&mut self, ea: u32) -> u32 {
         if (BASE..BASE + SIZE - 3).contains(&ea) {
@@ -161,10 +155,10 @@ impl Host for T<'_> {
     fn flips_written_off(&mut self) {
         self.ev.push(Ev::WrittenOff);
     }
-    fn bad_branch(&mut self, _: &CStr, _: u32, _: u32) {}
+    fn bad_branch(&mut self, _: &str, _: u32, _: u32) {}
     fn dump_around(&mut self, _: u32) {}
-    fn resync(&mut self, why: &CStr, put: u32) {
-        self.ev.push(Ev::Resync(why.to_string_lossy().into_owned()));
+    fn resync(&mut self, why: &str, put: u32) {
+        self.ev.push(Ev::Resync(why.to_string()));
         self.r.getoff.set(put);
     }
     fn park_grace_ms(&mut self) -> u64 {
@@ -194,9 +188,7 @@ impl Host for T<'_> {
     }
     fn engine_method(&mut self, m: u32, v: u32) {
         // The mirror of a slow word carries its subchannel; the 3D object gets it too.
-        if m >> 13 == 0
-            && self.env.fast_ok != 0
-            && !matches!(m, 0x50 | 0x1800 | 0x1A8 | 0x1D6C..=0x1D74)
+        if m >> 13 == 0 && self.env.fast_ok && !matches!(m, 0x50 | 0x1800 | 0x1A8 | 0x1D6C..=0x1D74)
         {
             self.word_path.push("engine");
             self.ev.push(Ev::Word(m, v));
@@ -205,7 +197,6 @@ impl Host for T<'_> {
     fn method_2d(&mut self, subch: u32, m: u32, v: u32) {
         self.ev.push(Ev::Sub2d(subch, m, v));
     }
-    fn park_subch(&mut self, _: u32, _: u32, _: u32) {}
     fn subch1_object(&mut self, handle: u32) {
         self.ev.push(Ev::Object1(handle));
     }
@@ -224,7 +215,6 @@ impl Host for T<'_> {
     fn recycle(&mut self, put: u32, _: bool) -> u32 {
         put
     }
-    fn drained(&mut self, _: u32) {}
     fn publish_ref(&mut self) {}
 }
 
@@ -544,7 +534,7 @@ fn a_walker_circling_follows_put_after_four_whole_budgets() {
     let mut t = T::new(&r);
     let mut l = Local::new();
     // Published per JUMP, every lap would be a guest write here.
-    t.env.get_eq_put = 1;
+    t.env.get_eq_put = true;
     t.put_words(0, &[jump(4), jump(0)]);
     t.set_put(0x400);
     for pass in 1..=4 {
@@ -676,4 +666,94 @@ fn a_late_walker_still_follows_the_side_blocks_jump_back() {
             assert_eq!(t.words().last(), Some(&(0x284, 3)));
         }
     }
+}
+
+/// A side block that ends at the end of the ring: the title writes a JUMP to the ring's start over
+/// the JUMP back and waits for `get` at the end of the side block it builds there.
+#[test]
+fn a_side_block_at_the_rings_end_goes_on_at_its_start() {
+    let r = Regs::new();
+    let mut t = T::new(&r);
+    let mut l = Local::new();
+    let s = Settings::default();
+    t.put_words(0x100, &[hdr(0x280, 1), 1]);
+    r.getoff.set(0x100);
+    r.get_published.set(0x100);
+    t.poke(CTL + 4, 0x100);
+    t.set_put(0x108);
+    t.drain(&mut l, &s);
+    t.put_words(0x300, &[hdr(0x280, 1), 2, jump(0x108)]);
+    t.put_words(0x108, &[jump(0x300)]);
+    t.set_put(0x308);
+    t.drain(&mut l, &s);
+    // The old frame is still at F.
+    t.put_words(0x108, &[hdr(0x284, 1), 3, jump(0x40)]);
+    t.put_words(0x40, &[hdr(0x288, 1), 4, jump(0x308)]);
+    t.put_words(0x308, &[jump(0x40)]);
+    t.set_put(0x48);
+    t.drain(&mut l, &s);
+    assert_eq!(r.getoff.get(), 0x48);
+    let words = t.words();
+    assert_eq!(words.last(), Some(&(0x288, 4)));
+    assert!(!words.contains(&(0x284, 3)), "the old frame ran again");
+}
+
+/// `test_gcm_get_on_jump.c`: a title that polls `get` sees the RSX leave a segment as it does.
+#[test]
+fn get_follows_the_walker_across_a_jump() {
+    let r = Regs::new();
+    let mut t = T::new(&r);
+    t.put_words(0, &[jump(0x100)]);
+    t.put_words(0x100, &[hdr(0x300, 1), 7]);
+    t.set_put(0x108);
+    t.drain(&mut Local::new(), &Settings::default());
+    let get = |e: &Ev| matches!(e, Ev::PublishGet(0x100));
+    let word = |e: &Ev| *e == Ev::Word(0x300, 7);
+    assert!(t.ev.iter().position(get) < t.ev.iter().position(word));
+    assert_eq!(t.ev.last(), Some(&Ev::PublishGet(0x108)));
+}
+
+/// `test_gcm_nop_runs.c`: a run of NOPs ends at a command, at put, and goes on past an IO page.
+#[test]
+fn a_run_of_nops_ends_where_it_should() {
+    let r = Regs::new();
+    let mut t = T::new(&r).legacy();
+    t.put_words(0x400, &[hdr(0x300, 1), 1]);
+    t.put_words(0x10_0010, &[hdr(0x304, 1), 2]);
+    let mut l = Local::new();
+    t.set_put(0x800);
+    t.drain(&mut l, &Settings::default());
+    assert_eq!((r.getoff.get(), t.words()), (0x800, vec![(0x300, 1)]));
+    t.set_put(0x10_0018);
+    t.drain(&mut l, &Settings::default());
+    assert_eq!(t.words(), [(0x300, 1), (0x304, 2)]);
+}
+
+/// `test_gcm_park_reuse.c`: a park the walker has left is forgotten, so the next one at the same
+/// place has its whole grace. At offset 0, the start of a ring, it was never forgotten.
+#[test]
+fn a_park_left_and_met_again_waits_anew() {
+    let r = Regs::new();
+    let mut t = T::new(&r);
+    let (mut l, s) = (Local::new(), Settings::default());
+    t.put_words(0, &[jump(0), 0]);
+    t.set_put(8);
+    t.drain(&mut l, &s);
+    assert_ne!(r.park_since.get(), 0);
+    // The title writes over it, and parks there again a lap later.
+    t.put_words(0, &[0, jump(0)]);
+    t.set_put(0);
+    r.getoff.set(4);
+    t.drain(&mut l, &s);
+    t.put_words(0, &[jump(0), 0]);
+    t.set_put(8);
+    t.now += 1000;
+    t.drain(&mut l, &s);
+    assert!(!t.ev.iter().any(|e| matches!(e, Ev::Resync(_))));
+    t.now += 1000;
+    t.drain(&mut l, &s);
+    assert_eq!(
+        t.ev.iter().filter(|e| matches!(e, Ev::Resync(_))).count(),
+        1
+    );
 }

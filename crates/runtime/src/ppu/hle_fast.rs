@@ -97,28 +97,6 @@ fn enabled() -> bool {
     }
 }
 
-pub mod ffi {
-    //! The C side (`runtime/ppu/ppu_hle.cpp`, `runtime/ppu/ppu_sysprx.cpp`). Nothing here
-    //! panics.
-    use super::{FastFn, lookup, register};
-
-    /// `void ps3_hle_register_fast(uint32_t nid, int (*fn)(ppu_context*))`: registers a fast
-    /// form beside `nid`'s full handler, at init, before guest threads run. A null `fn` or a
-    /// full table registers nothing.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_hle_register_fast(nid: u32, f: Option<FastFn>) {
-        if let Some(f) = f {
-            let _ = register(nid, f);
-        }
-    }
-
-    /// `int (*ph_hle_fast(uint32_t nid))(ppu_context*)`: `nid`'s fast form, or null.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ph_hle_fast(nid: u32) -> Option<FastFn> {
-        lookup(nid)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{N, home, lookup, register};

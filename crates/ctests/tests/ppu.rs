@@ -1,13 +1,12 @@
-//! PPU runtime fixtures: the loader (`ppu_loader.cpp`) and the context-style HLE
-//! (`ppu_sysprx.cpp`), whole or as functions cut out of them, plus the scaffold check that
-//! both still compile against the lifter's own header preamble.
+//! PPU runtime fixtures: the loader (`ppu_loader.cpp`), whole or as functions cut out of it,
+//! plus the scaffold check that it still compiles against the lifter's own header preamble.
 
 use perihelion_compiler::ppu::lift::HEADER_PREAMBLE;
 #[cfg(unix)]
 use perihelion_ctests::between;
 #[cfg(unix)]
 use perihelion_ctests::ppu_elf;
-use perihelion_ctests::{Build, Run, Scratch, block, define, harness, ppu_recomp_stub, read};
+use perihelion_ctests::{Build, Run, Scratch, block, harness, ppu_recomp_stub, read};
 use std::path::PathBuf;
 
 const TMP: &str = env!("CARGO_TARGET_TMPDIR");
@@ -52,20 +51,12 @@ fn ppu_guest_call_stack() {
     Run::new(&exe).ok();
 }
 
-#[cfg(unix)]
-fn sys_memory_object(s: &Scratch) -> PathBuf {
-    Build::c()
-        .src(&["runtime/syscalls/sys_memory.c"])
-        .object(&s.join("memory.o"))
-}
-
 /// The ELF loader and entry path on an overlapping synthetic image: image and heap
 /// preserved, the argv/env ABI and frame lifetime, invalid storage refused.
 #[cfg(unix)]
 #[test]
 fn ppu_entry_arguments() {
     let s = with_stub("ppu_entry_arguments");
-    let memory = sys_memory_object(&s);
     let exe = Build::cxx()
         .inc_path(s.path())
         .inc(&["runtime/platform"])
@@ -74,7 +65,6 @@ fn ppu_entry_arguments() {
             "runtime/ppu/tests/test_ppu_entry_arguments.cpp",
         ])
         .fixture()
-        .path(memory)
         .rust()
         .build(&s.join("test"));
     let image = |overlap_stack: bool| {
@@ -137,7 +127,6 @@ fn loaded_image_memory() {
         ),
     );
     let empty = s.write("empty.elf", ppu_elf(&[], &[]));
-    let memory = sys_memory_object(&s);
     let exe = Build::cxx()
         .inc_path(s.path())
         .inc(&["runtime/platform"])
@@ -146,36 +135,9 @@ fn loaded_image_memory() {
             "tests/test_loaded_image_memory.cpp",
         ])
         .fixture()
-        .path(memory)
         .rust()
         .build(&s.join("fixture"));
     Run::new(&exe).arg(elf).arg(empty).timeout(20).ok();
-}
-
-/// The loader's own `sys_mmapper` cases (330 and 337) over the real allocator.
-#[cfg(unix)]
-#[test]
-fn loader_memory_domain() {
-    let src = read("runtime/ppu/ppu_loader.cpp");
-    let cases = between(&src, "    case 330:", "    case 403:");
-    let map = block(&src, r"static int64_t mmapper_search_and_map\(");
-    let s = Scratch::new(TMP, "loader_memory_domain");
-    let cpp = harness_with(
-        &s,
-        "loader_memory_domain.cpp",
-        &[
-            ("/* LOADER_FUNCTIONS */", &map),
-            ("/* LOADER_CASES */", &cases),
-        ],
-    );
-    let memory = sys_memory_object(&s);
-    let exe = Build::cxx()
-        .inc(&["runtime/syscalls", "tests"])
-        .path(cpp)
-        .path(memory)
-        .rust()
-        .build(&s.join("fixture"));
-    Run::new(&exe).timeout(10).ok();
 }
 
 /// The resolved guest-call body: a never-dispatched call told apart from one that returned
@@ -192,86 +154,6 @@ fn guest_call_completion() {
         .rust()
         .build(&s.join("fixture"));
     Run::new(&exe).timeout(5).ok();
-}
-
-fn sysprx_function(src: &str, name: &str) -> String {
-    block(
-        src,
-        &format!(r"static void {name}\(ppu_context\* ctx\)\s*\{{"),
-    )
-}
-
-/// The lwmutex attribute word, trylock nesting and contended trylock's `CELL_EBUSY`.
-#[test]
-fn lwmutex_semantics() {
-    let src = read("runtime/ppu/ppu_sysprx.cpp");
-    let defines = ["LWM_OWNER", "LWM_RECUR", "LWM_SELF", "LWM_ATTR"]
-        .iter()
-        .filter(|n| src.contains(&format!("#define {n}")))
-        .map(|n| define(&src, n))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let functions = [
-        sysprx_function(&src, "sys_lwmutex_create"),
-        sysprx_function(&src, "sys_lwmutex_trylock"),
-    ]
-    .join("\n");
-    let s = Scratch::new(TMP, "lwmutex_semantics");
-    let cpp = harness_with(
-        &s,
-        "lwmutex.cpp",
-        &[
-            ("/* LWM_DEFINES */", &defines),
-            ("/* LWM_FUNCTIONS */", &functions),
-        ],
-    );
-    let exe = Build::cxx().no_gc().path(cpp).build(&s.join("t"));
-    Run::new(&exe).ok();
-}
-
-/// `sys_lwcond_t` is +0x00 the lwmutex EA, +0x04 the queue id.
-#[test]
-fn lwcond_layout() {
-    let src = read("runtime/ppu/ppu_sysprx.cpp");
-    let functions = [
-        sysprx_function(&src, "sys_lwcond_create"),
-        sysprx_function(&src, "sys_lwcond_wait"),
-    ]
-    .join("\n");
-    let s = Scratch::new(TMP, "lwcond_layout");
-    let cpp = harness_with(
-        &s,
-        "lwcond_layout.cpp",
-        &[("/* LWCOND_FUNCTIONS */", &functions)],
-    );
-    let exe = Build::cxx().no_gc().path(cpp).build(&s.join("t"));
-    Run::new(&exe).ok();
-}
-
-/// The `sys_spinlock` helpers on four-byte guest words.
-#[cfg(unix)]
-#[test]
-fn spinlock_word_width() {
-    let src = read("runtime/ppu/ppu_sysprx.cpp");
-    let helpers = between(
-        &src,
-        "#define SPINLOCK_BE1",
-        "extern \"C\" void ppu_sysprx_register",
-    );
-    let s = Scratch::new(TMP, "spinlock_word_width");
-    let cpp = harness_with(
-        &s,
-        "spinlock_word_width.cpp",
-        &[("/* SPINLOCK_HELPERS */", &helpers)],
-    );
-    let exe = Build::cxx()
-        .opt("-O2")
-        .no_gc()
-        .inc(&["runtime/platform"])
-        .path(cpp)
-        .fixture()
-        .build(&s.join("spinlock"));
-    Run::new(&exe).timeout(10).ok();
 }
 
 /// lwarx/stwcx. from the Rust lifter against an ABA-prone Treiber stack. `old` builds the
@@ -405,45 +287,21 @@ fn ppu_resv_aba_old_lwarx_fails() {
 #[test]
 fn ppu_scaffold_compiles() {
     let s = with_stub("ppu_scaffold");
-    for src in ["runtime/ppu/ppu_loader.cpp", "runtime/ppu/ppu_sysprx.cpp"] {
-        let r = Build::cxx()
-            .std("c++20")
-            .inc_path(s.path())
-            .inc(&[
-                "runtime/ppu",
-                "runtime/spu",
-                "runtime/memory",
-                "runtime/syscalls",
-                "runtime/platform",
-                "libs/video",
-            ])
-            .src(&[src])
-            .syntax_only();
-        if let Err(e) = r {
-            panic!("{src} no longer compiles against the lifter's header:\n{e}");
-        }
+    let src = "runtime/ppu/ppu_loader.cpp";
+    let r = Build::cxx()
+        .std("c++20")
+        .inc_path(s.path())
+        .inc(&[
+            "runtime/ppu",
+            "runtime/spu",
+            "runtime/memory",
+            "runtime/syscalls",
+            "runtime/platform",
+            "libs/video",
+        ])
+        .src(&[src])
+        .syntax_only();
+    if let Err(e) = r {
+        panic!("{src} no longer compiles against the lifter's header:\n{e}");
     }
-}
-
-/// A `tests/syscalls/` driver over the C syscalls it includes or is linked with.
-#[cfg(unix)]
-fn syscall_fixture(name: &str, src: &[&str]) {
-    let s = Scratch::new(TMP, name);
-    let exe = Build::c()
-        .arg(&["-D_GNU_SOURCE", "-UNDEBUG"])
-        .inc(&["runtime", "runtime/syscalls"])
-        .src(&[&format!("tests/syscalls/test_{name}.c")])
-        .src(src)
-        .fixture()
-        .rust()
-        .build(&s.join("test"));
-    Run::new(&exe).cwd(s.path()).timeout(120).ok();
-}
-
-/// The raw file system calls on real files: open flags, seek, mkdir, unlink and rmdir codes,
-/// readdir, descriptor limits and concurrency.
-#[cfg(unix)]
-#[test]
-fn sys_fs() {
-    syscall_fixture("sys_fs", &["runtime/syscalls/sys_fs.c"]);
 }

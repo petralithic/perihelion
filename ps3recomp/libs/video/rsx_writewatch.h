@@ -27,14 +27,13 @@
  *                   must not mark the other targets on the same pages as
  *                   rewritten by the game (rsx_ww_guest_written_since).
  *
- * Off Windows the same watch is made from page protection (perihelion-runtime
- * rsx::writewatch): the caches' pages are read-only, a store faults once and is
- * recorded, and the poll closes the page again.
+ * All of it is Rust (perihelion-runtime rsx::writewatch), which says how each host does it:
+ * the OS's record on Windows; on macOS, Linux and Android the caches' pages are read-only, a
+ * store faults once and is recorded, and the page is closed again later.
  *
- * Off (rsx_ww_on() == 0) when the reservation has no write watch or with
- * APH_NO_WRITE_WATCH=1 (or RSX_WRITE_WATCH=0): callers then hash. Off
- * Windows and Apple hosts it is also off unless RSX_WRITE_WATCH=1 (see
- * rsx::writewatch for why).
+ * Off (rsx_ww_on() == 0) when the reservation has no write watch, with
+ * APH_NO_WRITE_WATCH=1 or RSX_WRITE_WATCH=0, and on Linux unless RSX_WRITE_WATCH=1:
+ * callers then hash.
  */
 #ifndef PS3RECOMP_RSX_WRITEWATCH_H
 #define PS3RECOMP_RSX_WRITEWATCH_H

@@ -217,11 +217,12 @@ fn unit(regs: &[(u32, String)]) -> String {
 /// `ps3-tools gen-hle-nids [--root DIR] [--all] [--out FILE] [MODULE...]`.
 ///
 /// # Errors
-/// No modules, a missing module, or an unwritable output.
+/// No modules and not `all`, a missing module, or an unwritable output. With `all`, a runtime
+/// whose handlers are all Rust has none left in C: the unit then registers nothing.
 pub fn run(root: &Path, all: bool, extra: &[String], out: &Path) -> Result<String, String> {
     let mut modules = if all { discover_all(root) } else { Vec::new() };
     modules.extend_from_slice(extra);
-    if modules.is_empty() {
+    if modules.is_empty() && !all {
         return Err("no modules given; pass module names or --all".into());
     }
     let (text, summary) = generate(root, &modules)?;
@@ -249,6 +250,18 @@ mod tests {
                    int cellDecl(void);\nvoid notExported(void) {}\nvoid* _sys_baz(void) {\n";
         let names: Vec<String> = scan(src).into_iter().map(|(_, n)| n).collect();
         assert_eq!(names, ["cellBar", "_sys_baz"]);
+    }
+
+    #[test]
+    fn a_runtime_without_c_handlers_makes_an_empty_unit() {
+        let d = std::env::temp_dir().join(format!("hle-nids-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("libs")).unwrap();
+        let out = d.join("unit.cpp");
+        run(&d, true, &[], &out).unwrap();
+        let u = std::fs::read_to_string(&out).unwrap();
+        assert!(u.contains("void ppu_hle_register_all(void) {\n}\n"));
+        assert!(run(&d, false, &[], &out).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

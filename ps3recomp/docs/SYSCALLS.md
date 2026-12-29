@@ -379,7 +379,7 @@ The periodic timers (70-76) are not supported: see "Removed libraries" in `docs/
 
 ## Memory Management (sys_memory)
 
-**File:** `runtime/syscalls/sys_memory.c`
+**File:** `crates/runtime/src/lv2/memory.rs`
 **Syscall numbers:** 348–355, 358
 
 ### Implementation
@@ -407,7 +407,7 @@ A container is a logical partition of memory with a fixed budget. Up to 128 cont
 
 ## Memory Mapper (sys_mmapper)
 
-**File:** `runtime/syscalls/sys_memory.c`
+**File:** `crates/runtime/src/lv2/memory.rs`
 **Syscall numbers:** 330–337
 
 ### Implementation
@@ -430,48 +430,52 @@ The mmapper provides shared memory regions that can be mapped at specific guest 
 
 ## Filesystem (sys_fs)
 
-**File:** `runtime/syscalls/sys_fs.c`
-**Syscall numbers:** 801–841
+**File:** `crates/runtime/src/ppu/fs/syscalls.rs`, over the same handlers as cellFs (`mod.rs`)
+**Syscall numbers:** 801–834
 
 ### Path Translation
 
-PS3 paths start with device prefixes that are mapped to host directories:
+One resolver, `crates/runtime/src/ppu/fs/path.rs`, for these calls and cellFs. The game folder is the one that holds `PS3_GAME` (`PS3_VFS_ROOT`).
 
-| PS3 Path | Default Host Path | Description |
-|---|---|---|
-| `/dev_hdd0/` | `./hdd0/` | Internal hard drive |
-| `/dev_flash/` | `./flash/` | System firmware files |
-| `/dev_bdvd/` | `./disc/` | Blu-ray disc content |
-| `/app_home/` | `./` | Application directory |
-| `/dev_usb000/` | `./usb0/` | USB storage |
-| `/host_root/` | `/` (or `C:\`) | Host filesystem root (debug only) |
+| PS3 Path | Host folder |
+|---|---|
+| `/dev_bdvd/`, `/app_home/`, `/host_root/`, `/dev_usb000/`, `/dev_usb/` | The game folder |
+| `/dev_hdd0/` | `PS3_HDD0_ROOT`, else the game folder |
+| `/dev_hdd0/home` | `PS3_HDD0_HOME_ROOT`, else as `/dev_hdd0/` |
+| `/dev_hdd1/` | `PS3_HDD1_ROOT`, else the game folder |
+| `/dev_flash/` | `PS3_DEV_FLASH` |
+
+`..` is resolved before the mount is looked up, so no path leaves these folders. Links in them are followed.
 
 ### Syscalls
 
 | # | Name | Description |
 |---|------|-------------|
-| 801 | `sys_fs_open` | Open file. Flags: `CELL_FS_O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`. |
-| 802 | `sys_fs_read` | Read bytes from file descriptor. Returns bytes read. |
-| 803 | `sys_fs_write` | Write bytes to file descriptor. Returns bytes written. |
+| 801 | `sys_fs_open` | Open file. Flags: `CELL_FS_O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`. |
+| 802 | `sys_fs_read` | Read from a file; the count goes to the pointer in r6. |
+| 803 | `sys_fs_write` | Write to a file; the count goes to the pointer in r6. `EBADF` for a descriptor that isn't open. |
 | 804 | `sys_fs_close` | Close file descriptor. |
 | 805 | `sys_fs_opendir` | Open directory for enumeration. |
-| 806 | `sys_fs_readdir` | Read next directory entry. Returns name, type, and attributes. |
+| 806 | `sys_fs_readdir` | Read next directory entry: type and name. |
 | 807 | `sys_fs_closedir` | Close directory handle. |
-| 808 | `sys_fs_stat` | Get file/directory status (size, timestamps, mode). Output in big-endian. |
+| 808 | `sys_fs_stat` | Get file/directory status (size, timestamps, mode). |
 | 809 | `sys_fs_fstat` | Get status by file descriptor. |
+| 810 | `sys_fs_link` | Give a file a second name. |
 | 811 | `sys_fs_mkdir` | Create directory. |
-| 812 | `sys_fs_rename` | Rename file or directory. |
+| 812 | `sys_fs_rename` | Rename file or directory, over a file that is there. The data is on the disk first. |
 | 813 | `sys_fs_rmdir` | Remove empty directory. |
 | 814 | `sys_fs_unlink` | Delete file. |
+| 815 | `sys_fs_utime` | Set access and modification times. |
+| 817 | `sys_fs_fcntl` | `ENOSYS` for every request. |
 | 818 | `sys_fs_lseek` | Seek to position. Supports `SEEK_SET`, `SEEK_CUR`, `SEEK_END`. |
-| 820 | `sys_fs_fsync` | Save what was written to the disk (`crates/runtime/src/lv2/fsync.rs`). |
-| 832 | `sys_fs_ftruncate` | Truncate file to specified size. |
-| 840 | `sys_fs_fget_block_size` | Get filesystem block size for a file (returns 4096). |
-| 841 | `sys_fs_get_block_size` | Get filesystem block size for a path. |
+| 820 | `sys_fs_fsync` | Save what was written to the disk. |
+| 831 | `sys_fs_truncate` | Cut or extend a file by path. |
+| 832 | `sys_fs_ftruncate` | Cut or extend an open file. |
+| 834 | `sys_fs_chmod` | Checks that the file is there. The host file keeps its mode. |
 
 ### File Descriptors
 
-ps3recomp maintains its own file descriptor table mapping PS3 FDs to host file handles. Up to 256 concurrent file descriptors are supported.
+One table of 253 descriptors, 3 to 255, for files and folders, shared with cellFs as on the console.
 
 ---
 

@@ -139,13 +139,6 @@ int rsx_vertex_remap_build(
 
 void rsx_vertex_remap_destroy(rsx_vertex_remap* remap);
 
-/* Select the live renderer's triangle topology path.  A remapped triangle
- * list must use an index buffer to reconstruct duplicate occurrences, just
- * like converted strips, fans, and quads.  Returns zero for unsupported
- * primitive classes. */
-int rsx_vertex_topology_plan(
-    u32 primitive, int refs_remapped, int* indexed);
-
 #ifdef __cplusplus
 }
 #endif

@@ -128,6 +128,12 @@ impl Ret for u32 {
     }
 }
 
+impl Ret for u64 {
+    fn r3(self) -> Option<u64> {
+        Some(self)
+    }
+}
+
 impl Ret for () {
     fn r3(self) -> Option<u64> {
         None

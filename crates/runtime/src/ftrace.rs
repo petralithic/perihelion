@@ -58,6 +58,10 @@ const _: () = {
 };
 
 /// Span kinds (`PS3_FT_*`).
+pub const SEMA: u32 = 5;
+pub const DRAIN: u32 = 7;
+pub const FLIP_FIFO: u32 = 8;
+pub const FLIP_REQ: u32 = 9;
 pub const HLE: u32 = 15;
 
 /// Recording.

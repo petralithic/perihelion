@@ -70,6 +70,15 @@ pub struct CapOps {
     pub backend_sync: Option<unsafe extern "C" fn()>,
 }
 
+// As `rsx_capture.h` asserts.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<CapVar>() == 24 && offset_of!(CapVar, bytes) == 16);
+    assert!(size_of::<CapOps>() == 88 && offset_of!(CapOps, vars) == 8);
+    assert!(offset_of!(CapOps, now_ms) == 40 && offset_of!(CapOps, engine_reset) == 56);
+    assert!(offset_of!(CapOps, backend_sync) == 80);
+};
+
 /// `RSX_CAP_OPS_VERSION`.
 pub const OPS_VERSION: u32 = 1;
 /// The format of the files, in `meta.txt`. 3 added [`EV_FX_PARAMS`] (with its count of float4s,
@@ -228,6 +237,39 @@ pub fn vars(ops: &CapOps) -> Vec<(String, *mut u8, usize)> {
                     .into_owned()
             };
             (name, c.ptr.cast::<u8>(), c.bytes as usize)
+        })
+        .collect()
+}
+
+/// Names older captures record that nothing keeps any more. Nothing read them on a replay: the
+/// reports are in guest memory now, the others were only ever cleared.
+const RETIRED: [&str; 4] = [
+    "s_report_data",
+    "s_control",
+    "s_labels",
+    "s_default_fifo_size",
+];
+
+/// Where each variable a capture recorded, `(name, bytes)`, is in this build (`here`, from
+/// [`vars`]). One of [`RETIRED`] gets no bytes to write to.
+///
+/// # Errors
+/// A variable this build lacks, or has at another size.
+pub fn bind(
+    recorded: &[(String, usize)],
+    here: &[(String, *mut u8, usize)],
+) -> Result<Vec<(*mut u8, usize)>, String> {
+    recorded
+        .iter()
+        .map(|(name, bytes)| match here.iter().find(|(h, ..)| h == name) {
+            Some(&(_, p, n)) if n == *bytes => Ok((p, n)),
+            Some((_, _, n)) => Err(format!(
+                "{name} is {n} bytes here and {bytes} in the capture: replay with the build that captured"
+            )),
+            None if RETIRED.contains(&name.as_str()) => {
+                Ok((std::ptr::NonNull::dangling().as_ptr(), 0))
+            }
+            None => Err(format!("the capture's variable {name} is not in this build")),
         })
         .collect()
 }
@@ -851,6 +893,18 @@ pub extern "C" fn rsx_capture_present() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_capture_finds_its_variables_or_none_to_write() {
+        let mut word = 0u32;
+        let p = (&raw mut word).cast::<u8>();
+        let here = [("s_flip_mode".to_owned(), p, 4)];
+        let ask = |n: &str, bytes| bind(&[(n.to_owned(), bytes)], &here);
+        assert_eq!(ask("s_flip_mode", 4), Ok(vec![(p, 4)]));
+        assert_eq!(ask("s_report_data", 1 << 20).unwrap()[0].1, 0);
+        assert!(ask("s_flip_mode", 8).is_err());
+        assert!(ask("s_unheard_of", 4).is_err());
+    }
 
     #[test]
     fn a_marker_file_holds_the_start_until_it_exists() {

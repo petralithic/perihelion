@@ -18,11 +18,11 @@ target (we have its decrypted `EBOOT.elf` + an RSX shader corpus).
 ```
 EBOOT.elf (PPC64 ELF, decrypted)
    │
-   ├─ ppu_loader.py ──► image manifest + OPD function table + TOC + imports
+   ├─ ppu-loader ──► image manifest + OPD function table + TOC + imports
    │                      (.functions.json / .image.json / .loader.json / .imports.json)
    │
-   ├─ ppu_disasm.py ──► PPC64 disassembly
-   ├─ ppu_lifter.py ──► ppu_recomp.{c,h}   (one C function per game function)
+   ├─ ppu-disasm ──► PPC64 disassembly
+   ├─ ppu-lifter ──► ppu_recomp.{c,h}   (one C function per game function)
    │     --functions  <OPD table>          (authoritative function boundaries)
    │     --imports     <imports.json>       (firmware stubs → ps3_hle_call)
    │     --names       <ghidra names>       (optional, for readable comments)
@@ -39,7 +39,7 @@ PS3 retail EBOOTs are `ET_EXEC` (fixed load address → **no relocations**;
 relocations only matter for `ET_DYN` PRX/.sprx, a later stage). The loader has
 two parts:
 
-**Offline (`tools/ppu_loader.py`)** — parses the ELF and emits:
+**Offline (`ps3-tools ppu-loader`)** — parses the ELF and emits:
 - **Image manifest**: the `PT_LOAD` segments (vaddr / filesz / memsz / flags).
   BSS is `memsz > filesz`.
 - **OPD function table**: PS3 function descriptors are 8-byte `{u32 func, u32 toc}`
@@ -93,7 +93,7 @@ doesn't decode (`op31_x983`, `vmx_x1098`), not the lifter.
 PS3 links firmware imports by **NID** (a 32-bit hash of the function name), not
 by symbol. The bridge connects a game's import call to our HLE C libraries.
 
-**NID algorithm** (`tools/nid_database.py`, `include/ps3emu/nid.h`): NID =
+**NID algorithm** (`compute_nid` in `crates/compiler/src/tools/hle_nids.rs`, `include/ps3emu/nid.h`): NID =
 first 4 bytes of `SHA-1(name + suffix)` read **little-endian**, where the suffix
 is the 16-byte secret
 `67 59 65 99 04 25 04 90 56 64 27 49 94 89 74 1A`
@@ -108,7 +108,7 @@ Python suffix/byte-order was wrong; `nid.h` was already correct.*
   host↔guest address translation (per-function wrappers); the generic path
   passes the raw value through.
 
-**Table generation (`tools/gen_hle_nids.py`)**: scans an HLE lib's non-static
+**Table generation (`ps3-tools gen-hle-nids`)**: scans an HLE lib's non-static
 function definitions, **computes** each NID, and emits the `ps3_hle_register`
 calls (no manual `/* NID */` annotations needed — and some hand-annotations were
 found to be wrong).
@@ -132,12 +132,10 @@ invocation. That output-splitting is the main scaling task.
 
 | File | Role |
 |---|---|
-| `tools/ppu_disasm.py` | PPC64 disassembler |
-| `tools/ppu_lifter.py` | PPC → C lifter (`--functions/--imports/--names`) |
-| `tools/ppu_loader.py` | offline loader: image + OPD + TOC + imports |
-| `tools/elf_parser.py` | ELF/SELF/PRX parsing primitives |
-| `tools/nid_database.py` | NID computation (fixed) + DB tooling |
-| `tools/gen_hle_nids.py` | generate NID→handler table from HLE sources |
+| `ps3-tools ppu-disasm` | PPC64 disassembler |
+| `ps3-tools ppu-lifter` | PPC → C lifter (`--functions/--imports/--names`) |
+| `ps3-tools ppu-loader` | offline loader: image + OPD + TOC + imports |
+| `ps3-tools gen-hle-nids` | generate NID→handler table from HLE sources |
 | `crates/runtime/src/ppu/{image,start,dispatch}.rs`, `runtime/ppu/ppu_loader.cpp` | runtime loader: image load, start, dispatch; guest memory |
 | `runtime/ppu/ppu_hle.cpp` | NID→HLE dispatch + PPC ABI adapter |
 | `runtime/ppu/ppu_context.h` | `ppu_context` (also emitted into `ppu_recomp.h`) |

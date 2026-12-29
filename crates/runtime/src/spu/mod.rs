@@ -14,6 +14,7 @@ pub mod lockstep;
 pub mod ls;
 pub mod mfc;
 pub mod pagemap;
+pub mod ppu_fallback;
 pub mod private;
 pub mod quad;
 pub mod spurs_admit;

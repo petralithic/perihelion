@@ -9,12 +9,11 @@
 //! Ported from ps3recomp's `libs/spurs/cellSpurs.c`, MIT, see CREDITS.md.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use flate2::{Decompress, FlushDecompress, Status};
 
-use super::{TASK_ALIGN, TASK_INVAL, TASK_NULL, env_on, event_flag, first, guest, lock};
+use super::{TASK_ALIGN, TASK_INVAL, TASK_NULL, env_on, event_flag, first, guest};
 
 /// Writes the 128-byte big-endian line both queue kinds share, and clears the buffer.
 ///
@@ -315,66 +314,8 @@ pub fn _cellSpursLFQueuePushBody(q: u32, b: u32, _blocking: u32) -> i32 {
             e.bits
         );
     }
-    if env_on("APH_LFQ_VERIFY") && out != 0 && (0xC000_0000..0xD000_0000).contains(&e.dst) {
-        note(e.dst, out, n);
-    }
     complete(&e);
     0
-}
-
-// ---- APH_LFQ_VERIFY: did an inflated VRAM output change before the RSX copied it out? ----
-
-struct Note {
-    dst: u32,
-    len: u32,
-    crc: u32,
-    n: i32,
-}
-
-const NOTES: usize = 16384;
-static RING: Mutex<(Vec<Note>, usize)> = Mutex::new((Vec::new(), 0));
-
-fn crc(ea: u32, len: u32) -> u32 {
-    let mut c = flate2::Crc::new();
-    c.update(&guest::bytes(ea, len));
-    c.sum()
-}
-
-fn note(dst: u32, len: u32, n: i32) {
-    let crc = crc(dst, len);
-    let mut r = lock(&RING);
-    let (ring, head) = &mut *r;
-    let e = Note { dst, len, crc, n };
-    if ring.len() < NOTES {
-        ring.push(e);
-    } else {
-        ring[*head % NOTES] = e;
-    }
-    *head += 1;
-}
-
-/// Before an RSX copy reads `[ea, ea + len)`: logs every recorded output wholly inside whose
-/// bytes changed since its inflate, and forgets them.
-#[unsafe(no_mangle)]
-pub extern "C" fn edgezlib_check_range(ea: u32, len: u32) {
-    static LOGS: AtomicU32 = AtomicU32::new(0);
-    if LOGS.load(Ordering::Relaxed) >= 300 {
-        return;
-    }
-    let mut r = lock(&RING);
-    let end = u64::from(ea) + u64::from(len);
-    for e in &mut r.0 {
-        if e.len == 0 || e.dst < ea || u64::from(e.dst) + u64::from(e.len) > end {
-            continue;
-        }
-        if crc(e.dst, e.len) != e.crc && first(&LOGS, 300) {
-            eprintln!(
-                "[edgezlib] MOVE-CHECK: #{} dst=0x{:08X} len {} changed between its inflate and an RSX copy out of 0x{ea:08X}+0x{len:X}",
-                e.n, e.dst, e.len
-            );
-        }
-        e.len = 0;
-    }
 }
 
 #[cfg(test)]

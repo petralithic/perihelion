@@ -707,29 +707,36 @@ fn spu_overlay_allsize_rejects_bug_controls() {
     }
 }
 
-/// `SPU_RunCntl = 0` stops a raw SPU parked in a channel wait; the next start runs the new
-/// program.
+/// Which lifted code runs at an address, with streamed, relocated and overlaid code, and the
+/// driver around it.
 #[test]
-fn spu_raw_runcntl_stop() {
+fn spu_code_lookup() {
     spu_case(
-        "spu_raw_runcntl_stop",
-        "runtime/spu/tests/test_spu_raw_runcntl_stop.c",
+        "spu_code_lookup",
+        "runtime/spu/tests/test_spu_code_lookup.c",
         &[],
         &[],
-        30,
+        60,
     );
 }
 
-/// `SPU_RunCntl` runs a raw SPU's program on a host thread of its own (`spu_raw.c`).
+/// lv2's SPU thread groups by system call, on the real channels: random calls, every event, reply
+/// and exit status checked.
+#[cfg(unix)]
 #[test]
-fn spu_raw_start() {
-    let b = Build::c()
-        .inc(&["runtime/spu", "runtime/platform"])
-        .src(&["runtime/spu/tests/test_spu_raw_start.c"])
-        .fixture()
-        .rust();
-    let (s, exe) = build("spu_raw_start", &b);
-    Run::new(&exe).cwd(s.path()).timeout(30).ok();
+fn spu_groups() {
+    let b = spu("libs/video/sys_rsx.c", &[])
+        .without("libs/video/sys_rsx.c")
+        .path(perihelion_ctests::harness("spu_groups.c"));
+    let (s, exe) = build("spu_groups", &b);
+    for seed in ["1", "2"] {
+        Run::new(&exe)
+            .arg("30000")
+            .arg(seed)
+            .cwd(s.path())
+            .timeout(120)
+            .ok();
+    }
 }
 
 /// The SMC micro-interpreter's `lqa`/`stqa` address the local store at I16 << 2.
@@ -780,19 +787,6 @@ fn spu_taskset_elf_flags() {
         .path(c)
         .build(&s.join("test"));
     Run::new(&exe).cwd(s.path()).timeout(10).ok();
-}
-
-/// A raw-SPU image registered with its parameter area masked out is found whatever that area
-/// holds.
-#[test]
-fn spu_workload_masked() {
-    let b = Build::c()
-        .inc(&["runtime", "runtime/spu"])
-        .src(&["runtime/spu/tests/test_spu_workload_masked.c"])
-        .fixture()
-        .rust();
-    let (s, exe) = build("spu_workload_masked", &b);
-    Run::new(&exe).cwd(s.path()).timeout(30).ok();
 }
 
 /// `WAIT_SIGNAL` sees guest writes promptly and invents no bits.

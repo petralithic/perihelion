@@ -14,8 +14,6 @@ fn main() {
         "runtime/spu/spu_tsp_weak.c",
         "runtime/spu/spurs_policy_blob_weak.c",
         "runtime/spu/spu_interp.c",
-        "runtime/syscalls/spu_fallback.c",
-        "runtime/syscalls/sdk_version_weak.c",
     ];
     println!(
         "cargo:rerun-if-changed={}",

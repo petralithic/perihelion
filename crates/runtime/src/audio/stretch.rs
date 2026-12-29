@@ -34,7 +34,6 @@ const FADE_STEPS: u32 = 8;
 const COARSE: u64 = 2;
 
 /// Counters for the output's 30 s report.
-#[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Stats {
     pub dry_steps: u64,
@@ -327,83 +326,6 @@ impl Stretch {
             got += k;
         }
         true
-    }
-}
-
-pub mod ffi {
-    //! The C side, for `libs/audio/audio_stretch.h`.
-    use super::{Stats, Stretch};
-    use std::ffi::c_int;
-
-    /// `void* ps3_ast_new(void)`: a stretcher, never null (allocation failure aborts).
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_ast_new() -> *mut Stretch {
-        Box::into_raw(Box::new(Stretch::new()))
-    }
-
-    /// # Safety
-    /// `s` is null or from [`ps3_ast_new`].
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_ast_reset(s: *mut Stretch) {
-        // SAFETY: the caller's contract.
-        if let Some(s) = unsafe { s.as_mut() } {
-            s.reset();
-        }
-    }
-
-    /// # Safety
-    /// `s` is null or from [`ps3_ast_new`]; `stereo` holds `2 * n` floats.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_ast_push(s: *mut Stretch, stereo: *const f32, n: u32) {
-        // SAFETY: the caller's contract.
-        if let (Some(s), false) = (unsafe { s.as_mut() }, stereo.is_null()) {
-            s.push(unsafe { std::slice::from_raw_parts(stereo, n as usize * 2) });
-        }
-    }
-
-    /// # Safety
-    /// `s` is null or from [`ps3_ast_new`].
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_ast_set_ratio(s: *mut Stretch, r: f64) {
-        // SAFETY: the caller's contract.
-        if let Some(s) = unsafe { s.as_mut() } {
-            s.set_ratio(r);
-        }
-    }
-
-    /// # Safety
-    /// `s` is null or from [`ps3_ast_new`].
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_ast_level(s: *const Stretch) -> f64 {
-        // SAFETY: the caller's contract.
-        unsafe { s.as_ref() }.map_or(0.0, Stretch::level)
-    }
-
-    /// 1 with `2 * n` floats of output in `stereo`, 0 (nothing written) before the first frame.
-    ///
-    /// # Safety
-    /// `s` is null or from [`ps3_ast_new`]; `stereo` holds `2 * n` floats.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_ast_pull(s: *mut Stretch, stereo: *mut f32, n: u32) -> c_int {
-        // SAFETY: the caller's contract.
-        match (unsafe { s.as_mut() }, stereo.is_null()) {
-            (Some(s), false) => {
-                s.pull(unsafe { std::slice::from_raw_parts_mut(stereo, n as usize * 2) }) as c_int
-            }
-            _ => 0,
-        }
-    }
-
-    /// Copies the report counters to `out`.
-    ///
-    /// # Safety
-    /// `s` is null or from [`ps3_ast_new`]; `out` is null or points at a `Stats`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_ast_stats(s: *const Stretch, out: *mut Stats) {
-        // SAFETY: the caller's contract.
-        if let (Some(s), Some(out)) = (unsafe { s.as_ref() }, unsafe { out.as_mut() }) {
-            *out = s.stats;
-        }
     }
 }
 

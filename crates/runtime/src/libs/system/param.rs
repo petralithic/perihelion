@@ -132,7 +132,7 @@ mod apple {
 
 /// `PS3_LANG`, else the host's language, else English. A title only switches when its data has
 /// the language.
-fn language() -> i32 {
+pub fn language() -> i32 {
     static LANG: OnceLock<i32> = OnceLock::new();
     *LANG.get_or_init(|| {
         let set = std::env::var("PS3_LANG").ok().filter(|v| !v.is_empty());

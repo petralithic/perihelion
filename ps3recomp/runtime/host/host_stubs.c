@@ -94,5 +94,4 @@ PPU_THREAD_LOCAL ppu_context* g_active_ctx = 0;
 uint32_t g_spu_image_src_ea = 0;
 uint32_t g_spu_image_ls_start = 0;
 uint32_t g_spu_image_span = 0;
-uint32_t ps3_spu_image_source_ea(uint32_t img_ea) { return img_ea; }
 

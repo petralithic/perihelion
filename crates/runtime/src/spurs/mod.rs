@@ -9,14 +9,14 @@
 
 pub mod daisy;
 pub mod event_flag;
-mod guest;
+pub(crate) mod guest;
 pub mod instance;
 pub mod job;
 pub mod job_chain;
 pub mod job_queue;
 pub mod jobs;
 pub mod queue;
-mod sys;
+pub(crate) mod sys;
 pub mod task;
 pub mod taskset;
 

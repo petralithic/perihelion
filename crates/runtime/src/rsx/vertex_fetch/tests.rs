@@ -12,6 +12,7 @@ use std::ffi::c_void;
 
 use super::remap::Remap;
 use super::*;
+use crate::rsx::dispatch::Rsx;
 use crate::rsx::dispatch::tests::file;
 
 const GUEST: usize = 1 << 16;
@@ -351,18 +352,12 @@ fn random_plans_match_the_walk_and_one_vertex_fetch() {
     assert!(stable >= PLANS && divided >= 100 && fetched >= PLANS / 2);
 }
 
-fn set4f(f: &mut crate::rsx::dispatch::tests::File, attr: u32, v: [f32; 4], seen: bool) {
+fn set4f(f: &mut Rsx, attr: u32, v: [f32; 4], seen: bool) {
     for (i, x) in v.iter().enumerate() {
         let idx = ((M_VTX_ATTR_4F + attr * 0x10) >> 2) as usize + i;
-        f.head.regs[idx] = x.to_bits();
+        f.regs[idx] = x.to_bits();
         if seen {
-            // SAFETY: `seen` lies inside File.
-            unsafe {
-                (&raw mut *f)
-                    .byte_add(OFFSET_SEEN + idx * 4)
-                    .cast::<u32>()
-                    .write(1);
-            }
+            f.seen[idx] = 1;
         }
     }
 }
@@ -371,8 +366,8 @@ fn set4f(f: &mut crate::rsx::dispatch::tests::File, attr: u32, v: [f32; 4], seen
 /// written) stays, through the default, `fetch_one` and `fetch_many`.
 #[test]
 fn current_color() {
-    let check = |f: &crate::rsx::dispatch::tests::File, attr: u32, want: [f32; 4]| {
-        let r = unsafe { Regs::of((&raw const *f).cast()) };
+    let check = |f: &Rsx, attr: u32, want: [f32; 4]| {
+        let r = Regs::new(f);
         assert_eq!(r.default_value(attr), want);
         let p = Plan::new(&r, &Layout::new(1 << attr), None, std::ptr::null_mut());
         let refs = [
@@ -401,12 +396,7 @@ fn current_color() {
     for lane in 0..4 {
         let mut f = file();
         let idx = ((M_VTX_ATTR_4F + 3 * 0x10) >> 2) as usize + lane;
-        unsafe {
-            (&raw mut *f)
-                .byte_add(OFFSET_SEEN + idx * 4)
-                .cast::<u32>()
-                .write(1);
-        }
+        f.seen[idx] = 1;
         check(&f, 3, black);
     }
     let mut f = file();
@@ -420,16 +410,16 @@ fn current_color() {
 fn inline_layout() {
     let mut f = file();
     // attr 0: FLOAT x3 (12 bytes), attr 2: UNORM8 x4 (4 bytes), stride 0.
-    f.head.regs[(M_VTXFMT >> 2) as usize] = FLOAT | (3 << 4);
-    f.head.regs[(M_VTXFMT >> 2) as usize + 2] = UNORM8 | (4 << 4);
-    let r = unsafe { Regs::of((&raw const *f).cast()) };
+    f.regs[(M_VTXFMT >> 2) as usize] = FLOAT | (3 << 4);
+    f.regs[(M_VTXFMT >> 2) as usize + 2] = UNORM8 | (4 << 4);
+    let r = Regs::new(&f);
     let (off, stride) = r.inline_layout();
     assert_eq!(
         (off[0], off[1], off[2], off[3], stride),
         (0, 12, 12, 16, 16)
     );
-    f.head.regs[(M_VTXFMT >> 2) as usize + 2] |= 20 << 8;
-    let r = unsafe { Regs::of((&raw const *f).cast()) };
+    f.regs[(M_VTXFMT >> 2) as usize + 2] |= 20 << 8;
+    let r = Regs::new(&f);
     assert_eq!(r.inline_layout().1, 20);
 }
 
@@ -467,14 +457,6 @@ fn remap_matches_first_use_order() {
     }
     assert_eq!(remap.index(1 << 20), 1 << 20);
     assert_eq!(remap.build(&mut []), Some(0));
-}
-
-#[test]
-fn topology() {
-    assert_eq!(topology_indexed(5, false), Some(false));
-    assert_eq!(topology_indexed(5, true), Some(true));
-    assert_eq!(topology_indexed(8, false), Some(true));
-    assert_eq!(topology_indexed(1, true), None);
 }
 
 #[test]

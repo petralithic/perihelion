@@ -216,6 +216,18 @@ pub fn cellHddGameCheck(_version: u32, directory: u32, _dialog: u32, callback: u
     CELL_OK
 }
 
+/// The title's id when it runs from the hard disk. The file layer asks once guest code runs, when
+/// it no longer changes.
+#[cfg(not(test))]
+pub fn hdd_title() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let t = title();
+        (t.on_hdd && !t.id.is_empty()).then(|| String::from_utf8_lossy(&t.id).into_owned())
+    })
+    .as_deref()
+}
+
 #[cfg(not(test))]
 mod host {
     use std::path::PathBuf;
@@ -236,10 +248,9 @@ mod host {
 }
 
 pub mod ffi {
-    //! For the game's `main` and `sys_fs.c`. Nothing here panics.
-    use std::ffi::{CStr, CString, c_char};
+    //! For the game's `main`. Nothing here panics.
+    use std::ffi::{CStr, c_char};
     use std::path::Path;
-    use std::sync::OnceLock;
 
     /// `void cellGame_init_from_paramsfo(const char* sfo_path)`: [`super::read_param_sfo`].
     ///
@@ -252,19 +263,6 @@ pub mod ffi {
             let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
             super::read_param_sfo(Path::new(&*path));
         }
-    }
-
-    /// `const char* cellGame_get_hdd_title_id(void)`: the title's id when it runs from the hard
-    /// disk, else null. `sys_fs.c` asks once guest code runs, when it no longer changes.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn cellGame_get_hdd_title_id() -> *const c_char {
-        static ID: OnceLock<Option<CString>> = OnceLock::new();
-        ID.get_or_init(|| {
-            let t = super::title();
-            (t.on_hdd && !t.id.is_empty()).then(|| CString::new(t.id).ok())?
-        })
-        .as_ref()
-        .map_or(std::ptr::null(), |id| id.as_ptr())
     }
 }
 

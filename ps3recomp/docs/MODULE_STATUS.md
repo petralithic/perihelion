@@ -52,7 +52,7 @@ Status of HLE (High-Level Emulation) implementations for PS3 system modules in p
 
 | Module | Category | Status | Notes |
 |---|---|---|---|
-| cellAudio | Audio Output | **Complete** | WASAPI (Win) / SDL2 backends, mixing thread @ 5.33ms, multi-port mixing, 7.1 downmix |
+| cellAudio | Audio Output | **Complete** | Rust (`crates/runtime/src/audio`). SDL3, or WASAPI on Windows without SDL, mixing thread @ 5.33ms, multi-port mixing, 7.1 downmix |
 | cellVoice | Voice Chat | **Complete** | Rust (`libs/audio/voice.rs`). Port management, connect/disconnect, start/stop, read/write (no actual voice data) |
 | cellMic | Microphone | **Complete** | Rust (`libs/audio/mic.rs`). Init/end, all queries report no microphone attached |
 

@@ -63,7 +63,7 @@ FIX unsigned cellGcm_flip_request_count(void) { return 0; }
 /* ---- libs/spurs/cellSpurs.c: SPURS signal-notification values, edge zlib ---- */
 FIX int spurs_hle_get_snr(uint32_t spurs_ea, uint32_t spu, uint32_t num, uint32_t* out)
 { (void)spurs_ea; (void)spu; (void)num; (void)out; return 0; }
-FIX void edgezlib_check_range(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
+
 
 /* ---- runtime/spu/spu_channels.c: SPU_MISS_DIAG, off ---- */
 FIX void spu_lookup_explain(const void* ctx, uint32_t addr) { (void)ctx; (void)addr; }
@@ -77,7 +77,6 @@ FIX void (*g_spu_xfer_hook)(const void* spu, uint32_t cmd, uint32_t lsa, uint32_
 /* ---- runtime/spu/spu_coherency.c, spu_context.h ---- */
 FIX unsigned long g_ppu_coh_stores;
 /* 1 only when lifted SPU code was built with SPU_LS_IN_CONTEXT. */
-FIX int g_spu_ls_in_context = 0;
 
 /* ---- libs/filesystem/cellFs.c: no file system, so no disc or hard drive files ---- */
 FIX int cellfs_translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
@@ -95,22 +94,9 @@ FIX void ps3_yield(void) { sched_yield(); }
 FIX uint8_t* vm_plain_span(uint32_t ea, uint32_t n, int write) { (void)ea; (void)n; (void)write; return NULL; }
 FIX int vm_plain_copy(uint32_t dst, uint32_t src, uint32_t n) { (void)dst; (void)src; return n == 0; }
 
-/* ---- runtime/syscalls/sys_fs.c, game/menu_archive.cpp: no path rewrites ---- */
-FIX int ps3_vfs_override_path(const char* guest, char* host, size_t capacity)
-{ (void)guest; (void)host; (void)capacity; return 0; }
+/* ---- game/menu_archive.cpp: no path rewrites ---- */
 FIX void aph_menu_archive_path(char* path, size_t capacity, int read_only)
 { (void)path; (void)capacity; (void)read_only; }
-
-/* ---- libs/audio: the DualSense speaker player (off) ---- */
-FIX volatile unsigned long long g_aph_wav8_blocks;
-FIX int ds_player_enabled(void) { return 0; }
-FIX void ds_player_adpcm(const uint8_t* data, uint32_t bytes, uint32_t rate, float spk, float felt,
-                         uint32_t owner, uint32_t delay_ms, const char* name)
-{ (void)data; (void)bytes; (void)rate; (void)spk; (void)felt; (void)owner; (void)delay_ms; (void)name; }
-FIX uint32_t ds_player_line(const uint8_t* data, uint32_t bytes, uint32_t rate, float spk,
-                            uint32_t delay_ms, const char* name)
-{ (void)data; (void)bytes; (void)rate; (void)spk; (void)delay_ms; (void)name; return 0; }
-FIX void ds_player_line_read(uint32_t token, uint32_t bytes) { (void)token; (void)bytes; }
 
 /* ---- libs/video/rsx_commands.c and rsx_draw_engine.c: no engine ---- */
 FIX volatile unsigned long g_eng_tex_uploads, g_eng_tex_upload_bytes;
@@ -119,9 +105,6 @@ FIX void rsx_stats_count(uint32_t method) { (void)method; }
 FIX void rsx_draw_engine_methods(uint32_t method, const uint8_t* be, uint32_t count, int incrementing)
 { (void)method; (void)be; (void)count; (void)incrementing; }
 FIX int rsx_draw_engine_sync_range(uint32_t loc, uint32_t off, uint32_t bytes) { (void)loc; (void)off; (void)bytes; return 0; }
-FIX void rsx_draw_engine_park_note(uint32_t src_loc, uint32_t src_off, uint32_t dst_loc, uint32_t dst_off, uint32_t bytes)
-{ (void)src_loc; (void)src_off; (void)dst_loc; (void)dst_off; (void)bytes; }
-FIX uint32_t rsx_draw_engine_park_id(void) { return 0; }
 FIX void rsx_draw_engine_frame_mark(unsigned long long frame_us) { (void)frame_us; }
 FIX int rsx_draw_engine_blit_pitched(uint32_t src_loc, uint32_t src_off, uint32_t src_pitch, uint32_t sx, uint32_t sy,
                                      uint32_t sw, uint32_t sh, uint32_t dst_loc, uint32_t dst_off, uint32_t dst_pitch,

@@ -5,6 +5,7 @@
 //! The letters go in when the menu first opens and again when their size changes
 //! ([`install`]); a game whose menu never opens never pays for them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ab_glyph::{Font as _, FontRef, ScaleFont as _};
@@ -155,6 +156,12 @@ impl Face {
         s.chars().map(|c| self.adv[slot(c)]).sum()
     }
 
+    /// `c`'s cell in the atlas, and how far it goes.
+    #[must_use]
+    pub fn letter(&self, c: char) -> (Glyph, f32) {
+        (self.glyphs[slot(c)], self.adv[slot(c)])
+    }
+
     /// `s` in lines at most `w` wide, broken at spaces (a longer word stays whole).
     #[must_use]
     pub fn wrap(&self, s: &str, w: f32) -> Vec<String> {
@@ -227,6 +234,25 @@ impl Faces {
 }
 
 static FACES: Mutex<Option<Arc<Faces>>> = Mutex::new(None);
+/// Whether something outside the menu has had letters to draw that only these have.
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the atlas needs the letters with the menu closed.
+#[must_use]
+pub fn wanted() -> bool {
+    WANTED.load(Ordering::Relaxed)
+}
+
+/// The letters for a line the host UI's own font can't write, which has ASCII alone: an accented
+/// one. None for the others, and for the frame that first asks: they are in the next one's atlas.
+#[must_use]
+pub fn faces_for(s: &str, f: &Font) -> Option<Arc<Faces>> {
+    if s.is_ascii() {
+        return None;
+    }
+    WANTED.store(true, Ordering::Relaxed);
+    faces().filter(|n| n.are_in(f))
+}
 
 /// The letters in the atlas now.
 #[must_use]
@@ -520,6 +546,26 @@ mod tests {
         let lines = row.wrap("one two three four", row.width("one two ") + 1.0);
         assert!(lines.len() > 1 && lines.join(" ") == "one two three four");
         assert!(row.fit("a long name", row.width("a long")).ends_with('…'));
+
+        // A line outside the menu: accented, it is all there, in these letters.
+        let mut v = vec![crate::host_draw::Vtx::default(); 600];
+        let mut d = Draw {
+            v: &mut v,
+            n: 0,
+            font: &f,
+            aw: 1024.0,
+            ah: 4096.0,
+        };
+        let help = faces.get(Style::Help);
+        d.text(0.0, 0.0, "irrégulières ?", 7);
+        assert_eq!(d.n, 13 * 6, "every letter but the space");
+        assert_eq!(d.text_w("irrégulières"), help.width("irrégulières"));
+        assert!(wanted(), "kept with the menu closed");
+        let e = help.letter('é').0;
+        assert_eq!(d.v[3 * 6].u, f32::from(e.x) / 1024.0);
+        d.n = 0;
+        d.text(0.0, 0.0, "plain", 7);
+        assert_eq!(d.v[0].u, f32::from(f.g['p' as usize - 32].x) / 1024.0);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! [`plain_run`] walks those packets back to back inside one contiguous span of the ring and
 //! stops at the first word that needs the full decode, which then goes on as before.
 
-use super::dispatch::Dispatch;
+use super::dispatch::Rsx;
 
 /// The FIFO's last-headers ring (`s_tr_off`, `s_tr_w`, `s_tr_i`, in `walker::drain::Regs`, read when
 /// a bad branch is reported), kept as the drain pass keeps it.
@@ -80,7 +80,7 @@ pub unsafe fn plain_run(
     span: &[u8],
     io: u32,
     max_headers: u32,
-    dispatch: &mut Dispatch,
+    dispatch: &mut Rsx,
     trace: &Trace,
 ) -> Run {
     let mut r = Run::default();
@@ -133,7 +133,7 @@ pub unsafe fn plain_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rsx::dispatch::tests::{dispatch, file};
+    use crate::rsx::dispatch::tests::file;
 
     #[test]
     fn what_a_run_takes() {
@@ -158,8 +158,7 @@ mod tests {
 
     #[test]
     fn a_run_stops_where_the_c_loop_must_take_over() {
-        let mut f = file();
-        let mut d = dispatch(&mut f);
+        let mut d = file();
         // Two texture words, a NOP, two draw batches (non-incrementing), then a JUMP: stop.
         let (tex2, draw2, jump) = (0x0008_1A00, 0x4008_1814, 0x0000_1001);
         let words: [u32; 9] = [tex2, 0x11, 0x22, 0, draw2, 1, 2, jump, 0x33];
@@ -176,7 +175,7 @@ mod tests {
         assert_eq!(got, (28, 3, 16, 4, 2, 0));
         assert_eq!((ti, tw[2]), (3, words[4]));
         assert_eq!(off[..3], [0x1000, 0x100C, 0x1010]);
-        assert_eq!(f.head.regs[0x1A00 >> 2..][..2], [0x11, 0x22]);
+        assert_eq!(d.regs[0x1A00 >> 2..][..2], [0x11, 0x22]);
         // The header budget, and a packet that runs past the span.
         let r = unsafe { plain_run(&span, 0, 1, &mut d, &trace) };
         assert_eq!((r.bytes, r.headers), (12, 1));

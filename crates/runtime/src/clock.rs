@@ -236,6 +236,30 @@ pub fn host_ns() -> u64 {
     rescale(host::ticks(), host::hz(), 1_000_000_000)
 }
 
+/// Not 0 while a GPU replay runs a pass: the time that pass had in the recorded run, so that the
+/// walker's time-outs come out as they did.
+pub static REPLAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds for the runtime's own time-outs. Not [`host_ns`]'s clock on a Mac, which stands
+/// still while the machine sleeps.
+#[must_use]
+pub fn ms() -> u64 {
+    match REPLAY_MS.load(Ordering::Relaxed) {
+        0 => us() / 1000,
+        replay => replay,
+    }
+}
+
+/// Microseconds for profiling: one origin for C and Rust, that of `ps3_ftrace.h`.
+#[must_use]
+pub fn us() -> u64 {
+    #[cfg(windows)]
+    let us = rescale(host::ticks(), host::hz(), 1_000_000);
+    #[cfg(not(windows))]
+    let us = crate::ftrace::now() / 1000;
+    us
+}
+
 /// Guest clock microseconds: `sys_time_get_system_time`.
 #[must_use]
 pub fn guest_us() -> u64 {
@@ -250,7 +274,7 @@ pub(crate) fn stopped() -> bool {
 }
 
 /// Nanoseconds on the guest's clock.
-fn guest_ns() -> u64 {
+pub fn guest_ns() -> u64 {
     rescale(guest_ticks(), host::hz(), 1_000_000_000)
 }
 
@@ -487,6 +511,8 @@ mod tsc {
         now
     }
 }
+
+pub mod named;
 
 pub mod ffi {
     //! The clocks under the names lifted code and the C libraries call.

@@ -849,20 +849,7 @@ fn real_main(o: &Opts) -> Result<i32, String> {
         ));
     }
     let here = capture::vars(ops);
-    let mut vars = Vec::with_capacity(meta.vars.len());
-    for (name, bytes) in &meta.vars {
-        let Some((_, p, n)) = here.iter().find(|(h, _, _)| h == name) else {
-            return Err(format!(
-                "the capture's variable {name} is not in this build"
-            ));
-        };
-        if n != bytes {
-            return Err(format!(
-                "{name} is {n} bytes here and {bytes} in the capture: replay with the build that captured"
-            ));
-        }
-        vars.push((*p, *n));
-    }
+    let vars = capture::bind(&meta.vars, &here)?;
     let index = |n: &str| meta.vars.iter().position(|(v, _)| v == n);
     let display_vars: Vec<u16> = ["s_display_buffers", "s_display_buffer_set"]
         .iter()

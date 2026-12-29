@@ -76,19 +76,12 @@ We don't shy away from hard problems. We just break them into smaller ones.
 
 ```
 ps3recomp/
-├── tools/                    # Binary analysis & recompilation pipeline
-│   ├── elf_parser.py         # Parse PS3 ELF/SELF/PRX binaries
-│   ├── ppu_disasm.py         # PowerPC disassembler with PS3 extensions
-│   ├── ppu_lifter.py         # PPU assembly -> C code lifter
-│   ├── spu_disasm.py         # SPU instruction set disassembler
-│   ├── spu_lifter.py         # SPU assembly -> C code lifter
-│   ├── extract_spu_images.py # Extract embedded SPU images from PRX/ELF
-│   ├── find_spu_functions.py # SPU function boundary detection
-│   ├── wrap_spu_elf.py       # Wrap a raw SPU blob as a loadable ELF
-│   ├── prx_analyzer.py       # Analyze PRX imports/exports and NIDs
-│   ├── nid_database.py       # Function Name ID (NID) resolver
-│   ├── find_functions.py     # Function boundary detection
-│   └── generate_stubs.py     # Generate HLE stub skeletons from a NID list
+├── tools/                    # Ghidra export script and NID test data. The recompilation
+│                             # pipeline is Rust: `ps3-tools`, in ../crates/compiler
+│   ppu-loader, find-functions, ppu-disasm, ppu-lifter          # PPU code to C++
+│   extract-spu-images, find-spu-functions, spu-disasm,
+│   spu-lifter, build-spu-workloads, wrap-spu-elf               # SPU programs to C
+│   lift-prx, gen-hle-nids, ghidra-names                        # firmware, NID table, names
 │
 ├── runtime/                  # Core runtime for recompiled executables
 │   ├── ppu/                  # PPU execution context
@@ -105,8 +98,6 @@ ps3recomp/
 │   └── syscalls/             # LV2 kernel system call implementations
 │       ├── sys_ppu_thread.h  # Thread creation/management
 │       ├── sys_mutex.h       # Mutex/cond synchronization
-│       ├── sys_memory.h      # Memory allocation/mapping
-│       ├── sys_fs.h          # Filesystem operations
 │       └── lv2_syscall_table.h # Full syscall dispatch table
 │
 ├── libs/                     # HLE library implementations
@@ -188,8 +179,8 @@ The pipeline follows the same proven approach as our [burnout3](https://github.c
 
 The SPU is the elephant in the room. Each SPU has its own instruction set, its own 256KB memory, and communicates with the PPU via DMA and mailbox channels. Our approach:
 
-1. **SPU programs are self-contained** — they live in ELF segments loaded to local store (`extract_spu_images.py` pulls them out of PRX/ELF)
-2. **Recompile each SPU program separately** — dedicated `spu_disasm.py` + `spu_lifter.py` handle the SPU ISA
+1. **SPU programs are self-contained** — they live in ELF segments loaded to local store (`ps3-tools extract-spu-images` pulls them out of PRX/ELF)
+2. **Recompile each SPU program separately** — dedicated `ps3-tools spu-disasm` + `ps3-tools spu-lifter` handle the SPU ISA
 3. **SPU local store becomes an array** — 256KB per "virtual SPU"
 4. **DMA operations become memcpy** — via the MFC engine (`spu_dma.h`)
 5. **Channels become cross-thread message queues** — preserving ordering guarantees
@@ -197,7 +188,7 @@ The SPU is the elephant in the room. Each SPU has its own instruction set, its o
 
 This mirrors how RPCS3 handles SPU but at compile time rather than runtime. The
 disassembler, lifter, and runtime are functional and covered by self-contained
-tests (`runtime/spu/tests/`: sum, shufb, DMA, brsl-return).
+tests (`cargo test -p perihelion-ctests`).
 
 ## Module Status
 
@@ -260,41 +251,35 @@ We've written extensive docs covering every aspect of the project. Whether you'r
 
 ## Getting Started
 
-**Downloads:** each [release](https://github.com/sp00nznet/ps3recomp/releases/latest)
-includes a prebuilt SDK bundle per platform (`ps3recomp-<version>-win-x64.zip`,
-`-mac-arm64.zip`, `-linux-x64.zip`) plus `SHA256SUMS.txt`. A bundle contains the
-runtime library, its headers and the Python pipeline. `VERSION.txt` inside it
-says what that platform can and cannot do yet.
+The recompilation tools are the Rust program `ps3-tools`, in this repository's
+`crates/compiler`.
 
-> **Prerequisites (building from source)**: Python 3.10+ (CI uses 3.12), CMake
+> **Prerequisites (building from source)**: the latest stable Rust, CMake
 > 3.20+, Ninja, and a C17/C++20 compiler: clang-cl with Visual Studio 2022 on
 > Windows (plain MSVC builds the runtime library, but lifted game code needs
 > clang-cl), GCC or Clang on Linux, Apple Clang (Xcode) on macOS. SDL2 is
 > required on Linux and macOS. On macOS, install the command-line dependencies
-> with `brew install cmake ninja python@3.12 sdl2`. CI builds with the compilers on
+> with `brew install cmake ninja sdl2`. CI builds with the compilers on
 > GitHub's `windows-latest`, `ubuntu-latest` and `macos-14` runner images; no
 > older compiler version is tested.
 
 ```bash
-git clone https://github.com/sp00nznet/ps3recomp.git
-cd ps3recomp
-# macOS (on Linux, use: python3 -m venv .venv)
-"$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+# From the root of this repository: build ps3-tools, then put target/release on PATH
+cargo build --release -p perihelion-compiler --bin ps3-tools
+export PATH="$PWD/target/release:$PATH"
 
 # Stage 1: image, OPD function table, TOC and firmware imports
-python tools/ppu_loader.py /path/to/EBOOT.ELF -o out/
+ps3-tools ppu-loader /path/to/EBOOT.ELF -o out/
 
 # Stage 2: lift to C++. --hle-stubs turns each firmware import stub into
 # ps3_hle_call(nid); leave it out and the first import call crashes the port.
-python tools/ppu_lifter.py /path/to/EBOOT.ELF \
+ps3-tools ppu-lifter /path/to/EBOOT.ELF \
     --functions out/EBOOT.functions.json \
     --hle-stubs out/EBOOT.imports.json \
     --output templates/project/recompiled/
 
 # Stage 3: the NID -> HLE handler table, next to the lifted code
-python tools/gen_hle_nids.py --all --out templates/project/recompiled/ppu_hle_nids.cpp
+ps3-tools gen-hle-nids --all --out templates/project/recompiled/ppu_hle_nids.cpp
 
 # Build the port from the template (RECOMP_DIR defaults to ./recompiled)
 cd templates/project
@@ -469,7 +454,7 @@ pass brings the sync, event, file and SPU-group syscalls closer to the SDK.*
   `maxContention` is clamped and `cellSpursRequestIdleSpu` implemented (#649),
   and `SPURS_IDLE_MAX` caps the kernel's idle back-off, default unchanged
   (*[@MaChInEgUn3](https://github.com/MaChInEgUn3)*, #659).
-- **Relocatable lifts** (*@MaChInEgUn3*, #636): `spu_lifter.py --reloc` lifts
+- **Relocatable lifts** (*@MaChInEgUn3*, #636): `ps3-tools spu-lifter --reloc` lifts
   position-independent SPU code once and runs it wherever a title copies it in
   local store.
 - **Faster paths**: quadword LS access as one load or store plus a word-swap

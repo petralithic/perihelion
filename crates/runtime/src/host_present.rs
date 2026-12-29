@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::fps_hud::{Stats, Window, compact_text, full_text};
 use crate::host_options::{DISPLAY_BORDERLESS, DISPLAY_EXCLUSIVE};
+use crate::host_ui::words::{fill, tr};
 
 /// A notice for the window to show: a heading and up to two lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,13 +103,17 @@ pub fn display_seen(
             "; 60 fps does not divide this rate: motion judders unless G-Sync/FreeSync is on"
         }
     );
+    let hz = m.hz.to_string();
     let notice = (!even && hint_hz >= 0 && hint_hz != m.hz).then(|| Notice {
-        head: format!("Display at {} Hz", m.hz),
-        l1: format!(
+        head: fill("Display at {} Hz", &[&hz]),
+        l1: fill(
             "60 fps can't be shown evenly at {} Hz: without G-Sync/FreeSync, motion judders.",
-            m.hz
+            &[&hz],
         ),
-        l2: format!("Turn on G-Sync/FreeSync, or set the display to 60, 120 or 240 Hz {WHERE}."),
+        l2: fill(
+            "Turn on G-Sync/FreeSync, or set the display to 60, 120 or 240 Hz {}.",
+            &[tr(WHERE)],
+        ),
     });
     Some((line, notice))
 }
@@ -242,10 +247,10 @@ impl Frames {
                         "[settings] frame rate uneven with pacing off ({fps:.0} fps, worst {worst:.0} ms): showing the frame pacing hint"
                     ),
                     Notice {
-                        head: "Frame rate uneven?".into(),
-                        l1: "Even frame pacing, in Settings under Advanced, can even it out."
+                        head: tr("Frame rate uneven?").into(),
+                        l1: tr("Even frame pacing, in Settings under Advanced, can even it out.")
                             .into(),
-                        l2: "It can lower the frame rate when the GPU is busy.".into(),
+                        l2: tr("It can lower the frame rate when the GPU is busy.").into(),
                     },
                 ));
             }

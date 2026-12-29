@@ -23,7 +23,7 @@
 //!
 //! Presents are throttled to two queued frames, and paced on the worker ([`pace`]).
 
-mod backend;
+pub mod backend;
 mod blocks;
 mod fallback;
 mod handles;

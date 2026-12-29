@@ -6,8 +6,9 @@
 use std::ffi::c_int;
 
 use crate::fps_hud;
-use crate::host_font::Font;
+use crate::host_font::{Font, Glyph};
 use crate::host_present::{self, FpsSnap};
+use crate::host_ui::text::{self, Style};
 use crate::msg_dialog::{self, Op};
 
 /// `rsx_ui_vtx`: a position in target pixels, an atlas UV and a colour (`rgba`, R lowest).
@@ -132,39 +133,62 @@ impl Draw<'_> {
         self.quad(x0, y0, x1, y1, [u, v, u, v], c);
     }
 
-    /// `s`'s width in this font (printable ASCII only).
+    /// `s`'s width: in this font, which has printable ASCII only, or a line with other letters
+    /// in the menu's.
     #[must_use]
     pub fn text_w(&self, s: &str) -> f32 {
+        if let Some(f) = text::faces_for(s, self.font) {
+            return f.get(Style::Help).width(s);
+        }
         s.bytes()
             .filter(|c| (32..127).contains(c))
             .map(|c| f32::from(self.font.g[usize::from(c - 32)].adv))
             .sum()
     }
 
-    /// A line of text, `y` its top.
+    /// A line of text, `y` its top, in the letters [`Self::text_w`] measures.
     pub fn text(&mut self, mut x: f32, y: f32, s: &str, c: u32) {
-        let (iw, ih) = (1.0 / self.aw, 1.0 / self.ah);
+        if let Some(f) = text::faces_for(s, self.font) {
+            let f = f.get(Style::Help);
+            // On the line this font's letters would stand on.
+            #[allow(clippy::cast_precision_loss, reason = "a text size")]
+            let y = y + self.font.ascent as f32 - f.ascent;
+            for ch in s.chars().filter(|c| !c.is_control()) {
+                let (g, adv) = f.letter(ch);
+                if ch != ' ' {
+                    self.glyph(x, y, g, c);
+                }
+                x += adv;
+            }
+            return;
+        }
         for ch in s.bytes().filter(|c| (32..127).contains(c)) {
             let g = self.font.g[usize::from(ch - 32)];
             if ch != b' ' {
-                let (gx, gy, gw, gh) = (
-                    f32::from(g.x),
-                    f32::from(g.y),
-                    f32::from(g.w),
-                    f32::from(g.h),
-                );
-                let x0 = x + f32::from(g.xoff);
-                self.quad(
-                    x0,
-                    y,
-                    x0 + gw,
-                    y + gh,
-                    [gx * iw, gy * ih, (gx + gw) * iw, (gy + gh) * ih],
-                    c,
-                );
+                self.glyph(x, y, g, c);
             }
             x += f32::from(g.adv);
         }
+    }
+
+    /// One letter's cell, the pen at `x`.
+    fn glyph(&mut self, x: f32, y: f32, g: Glyph, c: u32) {
+        let (iw, ih) = (1.0 / self.aw, 1.0 / self.ah);
+        let (gx, gy, gw, gh) = (
+            f32::from(g.x),
+            f32::from(g.y),
+            f32::from(g.w),
+            f32::from(g.h),
+        );
+        let x0 = x + f32::from(g.xoff);
+        self.quad(
+            x0,
+            y,
+            x0 + gw,
+            y + gh,
+            [gx * iw, gy * ih, (gx + gw) * iw, (gy + gh) * ih],
+            c,
+        );
     }
 
     /// The glyph advances, for the layouts that measure text without the atlas.
@@ -231,7 +255,7 @@ impl Draw<'_> {
         let normal = |a: usize, b: usize| {
             let (dx, dy) = (pts[b].0 - pts[a].0, pts[b].1 - pts[a].1);
             let len = dx.hypot(dy);
-            (len > 1e-4).then(|| (-dy / len, dx / len))
+            (len > 1e-4).then_some((-dy / len, dx / len))
         };
         let miter: Vec<(f32, f32)> = (0..n)
             .map(|i| {
@@ -477,7 +501,6 @@ pub unsafe extern "C" fn ph_draw_fps_hud(o: *mut COut, mode: c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_font::Glyph;
 
     fn font() -> Font {
         let mut g = [Glyph::default(); 96];

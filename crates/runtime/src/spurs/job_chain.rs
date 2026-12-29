@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::parking::Turn;
+
 /// Chains the registry holds (the C table's size).
 pub const MAX_CHAINS: usize = 32;
 /// Commands a walk may read without running a job before it gives the chain up as malformed.
@@ -44,7 +46,7 @@ struct Chain {
     size_grab: AtomicU32,
     run_count: AtomicI32,
     /// True while a host thread walks the chain.
-    running: AtomicBool,
+    running: Turn,
     /// Where the chain stands between walks. Written only by the walker that holds `running`
     /// (and by register, before any walker), read by the next walker after it takes
     /// `running` with Acquire.
@@ -68,7 +70,7 @@ impl Chain {
             entry_ea: AtomicU32::new(0),
             size_grab: AtomicU32::new(0),
             run_count: AtomicI32::new(0),
-            running: AtomicBool::new(false),
+            running: Turn::new(),
             pc: AtomicU32::new(0),
             ret_pc: AtomicU32::new(0),
             halt_cmd: AtomicU64::new(0),
@@ -89,8 +91,9 @@ impl Chain {
     }
 
     fn end_walk(&self) {
-        // Release: the next walker (Acquire on `running`) sees where this one stopped.
-        self.running.store(false, Ordering::Release);
+        // The next walker sees where this one stopped, and a Run that this thread does not see
+        // after it (`kicked`) finds the chain not walked.
+        self.running.give();
         let _g = IDLE.0.lock().unwrap_or_else(PoisonError::into_inner);
         IDLE.1.notify_all();
     }
@@ -176,9 +179,7 @@ pub fn run(slot: usize) -> bool {
     c.kicked.store(true, Ordering::SeqCst);
     // SeqCst with the walker's re-check after it clears `running`: either it sees this kick,
     // or this sees `running` clear and starts a walker.
-    c.running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-        .is_ok()
+    c.running.take()
 }
 
 /// The walker thread could not be started: the chain is not being walked.
@@ -202,7 +203,7 @@ pub fn shutdown(slot: usize) {
 pub fn join(slot: usize) {
     let Some(c) = chain(slot) else { return };
     let mut g = IDLE.0.lock().unwrap_or_else(PoisonError::into_inner);
-    while c.running.load(Ordering::Acquire) {
+    while c.running.taken() {
         // Timed: a walker that ends without notifying (none does) can't hang a Join.
         g = IDLE
             .1
@@ -239,11 +240,7 @@ pub fn walk(slot: usize, host: &mut impl Host) {
         c.end_walk();
         // A Run that landed after this pass read its commands: walk again, unless that Run
         // already started a walker of its own.
-        if !c.kicked.load(Ordering::SeqCst)
-            || c.running
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-                .is_err()
-        {
+        if !c.kicked.load(Ordering::SeqCst) || !c.running.take() {
             break;
         }
     }
@@ -555,7 +552,7 @@ mod tests {
         assert!(run(slot));
         walk(slot, &mut h);
         assert_eq!(h.m.jobs, [0x9000, 0x9100]);
-        assert!(!CHAINS[slot].running.load(Ordering::Relaxed));
+        assert!(!CHAINS[slot].running.taken());
     }
 
     #[test]

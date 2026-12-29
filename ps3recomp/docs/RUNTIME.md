@@ -598,10 +598,10 @@ Syscall handlers extract arguments from the PPU context:
 LV2_REGISTER_SYSCALL(SYS_PPU_THREAD_CREATE, sys_ppu_thread_create);
 
 // Or use the bulk registration function
-lv2_register_all_syscalls(&g_lv2_syscalls);
+lv2_init_syscalls();   /* then LV2_REGISTER_SYSCALL(num, f) for calls of your own */
 ```
 
-Unimplemented syscalls return `CELL_ENOSYS` (0x80010003).
+A syscall with no handler is logged (the first 30) and answers 0.
 
 ---
 

@@ -15,6 +15,7 @@
 
 #[cfg(all(unix, not(target_family = "wasm")))]
 use super::arena;
+#[cfg(target_vendor = "apple")]
 use std::ffi::c_void;
 
 /// Clears `size` bytes at `p`, leaving the pages that were never touched untouched.
@@ -133,16 +134,6 @@ fn ask(x: usize, pg: usize, touched: &mut [bool]) -> bool {
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 fn ask(_: usize, _: usize, _: &mut [bool]) -> bool {
     false
-}
-
-/// `void vm_zero_block(void* p, size_t size)` (`runtime/syscalls/sys_memory.c`): [`zero_block`].
-///
-/// # Safety
-/// As [`zero_block`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_zero_block(p: *mut c_void, size: usize) {
-    // SAFETY: the caller's.
-    unsafe { zero_block(p.cast(), size) };
 }
 
 #[cfg(all(test, unix))]

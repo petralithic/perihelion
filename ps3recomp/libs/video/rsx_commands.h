@@ -21,6 +21,7 @@
 #ifndef PS3RECOMP_RSX_COMMANDS_H
 #define PS3RECOMP_RSX_COMMANDS_H
 
+#include <stddef.h>
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
 
@@ -397,8 +398,35 @@ typedef struct rsx_state {
     int vertex_dirty;
 } rsx_state;
 
+/* crates/runtime/src/rsx/state.rs is this struct, field for field, and asserts the same. */
+#if defined(__cplusplus)
+#define RSX_STATE_AT(f, n) static_assert(offsetof(rsx_state, f) == (n), "update rsx/state.rs")
+static_assert(sizeof(rsx_state) == 26472 && sizeof(rsx_texture_state) == 40 &&
+              sizeof(rsx_vertex_attrib) == 28, "update rsx/state.rs");
+#else
+#define RSX_STATE_AT(f, n) _Static_assert(offsetof(rsx_state, f) == (n), "update rsx/state.rs")
+_Static_assert(sizeof(rsx_state) == 26472 && sizeof(rsx_texture_state) == 40 &&
+               sizeof(rsx_vertex_attrib) == 28, "update rsx/state.rs");
+#endif
+RSX_STATE_AT(viewport_x, 64);
+RSX_STATE_AT(color_clear_value, 104);
+RSX_STATE_AT(stencil_test_enable, 144);
+RSX_STATE_AT(color_mask, 220);
+RSX_STATE_AT(textures, 244);
+RSX_STATE_AT(vertex_textures, 884);
+RSX_STATE_AT(vertex_attribs, 1044);
+RSX_STATE_AT(vertex_data4f, 1492);
+RSX_STATE_AT(frequency_divider_op, 1748);
+RSX_STATE_AT(viewport_offset, 1772);
+RSX_STATE_AT(shader_program, 1804);
+RSX_STATE_AT(vertex_constants, 1844);
+RSX_STATE_AT(vp_ucode, 10048);
+RSX_STATE_AT(vp_ucode_write, 26432);
+RSX_STATE_AT(vertex_dirty, 26468);
+#undef RSX_STATE_AT
+
 /* ---------------------------------------------------------------------------
- * RSX Command Processor API
+ * RSX Command Processor API (crates/runtime/src/rsx/commands)
  * -----------------------------------------------------------------------*/
 
 /* Initialize RSX state to defaults */
@@ -415,12 +443,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data);
  * runs in one call and returns 1; returns 0, doing nothing, for anything else
  * (the caller then hands the words to rsx_process_method one by one). */
 int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count);
-
-/* Process a command buffer segment.
- * buf:  pointer to command buffer data (host memory)
- * size: size in bytes
- * Returns number of methods processed. */
-int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size);
 
 /* ---------------------------------------------------------------------------
  * Backend callbacks — implemented per-platform (D3D12, Vulkan, null)
@@ -458,6 +480,17 @@ typedef struct rsx_backend {
     /* Texture */
     void (*bind_texture)(void* userdata, u32 unit, const rsx_texture_state* tex);
 } rsx_backend;
+
+/* crates/runtime/src/rsx/commands/ffi.rs has the same table and asserts the same. */
+#if defined(__cplusplus)
+#define RSX_BACKEND_AT(f, n) static_assert(offsetof(rsx_backend, f) == (n) * sizeof(void*), "update rsx/commands/ffi.rs")
+#else
+#define RSX_BACKEND_AT(f, n) _Static_assert(offsetof(rsx_backend, f) == (n) * sizeof(void*), "update rsx/commands/ffi.rs")
+#endif
+RSX_BACKEND_AT(set_render_target, 6);
+RSX_BACKEND_AT(clear, 14);
+RSX_BACKEND_AT(bind_texture, 17);
+#undef RSX_BACKEND_AT
 
 /* Register a backend. Call before any RSX processing. */
 void rsx_set_backend(rsx_backend* backend);

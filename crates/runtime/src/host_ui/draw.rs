@@ -14,6 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use super::items::{self, Page, Sub};
 use super::menu::{self, Kind, Row, View};
 use super::text::{Face, Faces, Style, faces};
+use super::words::{fill, tr, tr_text};
 use crate::host_draw::{Draw, rgba};
 use crate::pad::{self, Names};
 
@@ -280,7 +281,7 @@ fn plan(p: &Pen<'_, '_>, (sw, sh): (f32, f32), v: &View, touch: bool) -> Plan {
     let s = (h / 1080.0).clamp(0.85, 1.0);
     let widest = Page::ALL
         .iter()
-        .map(|q| p.width(Style::Page, &capitals(q.name())))
+        .map(|q| p.width(Style::Page, &capitals(tr(q.name()))))
         .fold(0.0, f32::max);
     let edge = side.max(48.0);
     // Where the game has them on a 16:9 screen, and closer to the side when there is less room.
@@ -343,7 +344,7 @@ fn plan(p: &Pen<'_, '_>, (sw, sh): (f32, f32), v: &View, touch: bool) -> Plan {
         hints - if narrow { 24.0 } else { 38.0 }
     };
     // The note goes beside the button, or under it on a narrow page.
-    let beside = help_w - p.width(Style::Row, APPLY) - 84.0;
+    let beside = help_w - p.width(Style::Row, tr(APPLY)) - 84.0;
     let note_under = beside < 260.0 && !tight;
     #[allow(clippy::cast_precision_loss, reason = "a few lines")]
     let note_h = if note_under && v.waiting > 0 {
@@ -439,7 +440,7 @@ fn plan(p: &Pen<'_, '_>, (sw, sh): (f32, f32), v: &View, touch: bool) -> Plan {
 fn block(p: &Pen<'_, '_>, w: f32, touch: bool) -> (usize, f32, f32) {
     let widest = Page::ALL
         .iter()
-        .map(|q| p.width(Style::Row, &capitals(q.name())))
+        .map(|q| p.width(Style::Row, &capitals(tr(q.name()))))
         .fold(0.0, f32::max);
     let across = ((w / (widest + 24.0)) as usize).clamp(2, 5);
     let cell = if touch && across > 2 { 68.0 } else { 54.0 };
@@ -593,7 +594,7 @@ fn names_list(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
     for (i, page) in Page::ALL.into_iter().enumerate() {
         let y = step.mul_add(i as f32 + 0.5, mid - half);
         let c = if page == v.page { WHITE } else { DUSK };
-        let name = capitals(page.name());
+        let name = capitals(tr(page.name()));
         p.text_to(Style::Page, right, y + 12.0, &name, c);
         let w = p.width(Style::Page, &name);
         p.area(
@@ -636,7 +637,7 @@ fn hands() -> Option<Names> {
 pub static HANDS: Mutex<Option<Names>> = Mutex::new(None);
 
 fn keycap_w(p: &Pen<'_, '_>, k: &str) -> f32 {
-    (p.width(Style::Small, k) + 16.0).max(36.0)
+    (p.width(Style::Small, &tr_text(k)) + 16.0).max(36.0)
 }
 
 /// A key's picture with its left at `x`; its width.
@@ -645,7 +646,7 @@ fn keycap(p: &mut Pen<'_, '_>, x: f32, y: f32, k: &str) -> f32 {
     let b = [x, y - 19.0, x + w, y + 19.0];
     p.round(b, 4.0, WHITE);
     p.round([b[0] + 2.5, b[1] + 2.5, b[2] - 2.5, b[3] - 2.5], 2.0, NIGHT);
-    p.text_mid(Style::Small, w.mul_add(0.5, x), y + 9.0, k, WHITE);
+    p.text_mid(Style::Small, w.mul_add(0.5, x), y + 9.0, &tr_text(k), WHITE);
     w
 }
 
@@ -673,7 +674,7 @@ fn names_block(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
             Style::Row,
             w.mul_add(0.5, x),
             cell.mul_add(0.5, y) + 11.0,
-            &capitals(page.name()),
+            &capitals(tr(page.name())),
             c,
         );
         p.area(b, Target::Page(page));
@@ -687,7 +688,7 @@ fn heading(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
         // The page is picked out in the list.
         None => "Settings",
     };
-    let name = &capitals(name);
+    let name = &capitals(tr(name));
     let mut x = if q.narrow { q.x0 } else { q.foot.0 };
     if v.sub.is_some() {
         p.chevron(x, q.title - 21.0, false, GREY);
@@ -739,7 +740,7 @@ fn heading(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
         }
         p.area([x - 44.0, y - 44.0, x + 44.0, y + 44.0], Target::Close);
         // Resetting has no line of its own on a wide touch screen.
-        let t = "RESET PAGE";
+        let t = &capitals(tr("Reset page"));
         let w = p.width(Style::Small, t);
         let left = x - 60.0 - w;
         let plain = !matches!(
@@ -965,7 +966,7 @@ fn foot(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
     if v.waiting == 0 {
         return;
     }
-    let t = APPLY;
+    let t = tr(APPLY);
     if q.tight {
         // The whole width, with how old the save is in it.
         let b = [q.x0 - 24.0, q.button - 24.0, q.x1 + 24.0, q.button + 24.0];
@@ -983,7 +984,7 @@ fn foot(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
             p.text(Style::Row, b[0] + 24.0, q.button + 11.0, t, NIGHT);
             p.text_to(st, b[2] - 24.0, q.button + 9.0, &v.saved, NIGHT);
         } else {
-            let t = format!("Restart. {}", v.saved);
+            let t = fill("Restart. {}", &[&v.saved]);
             let mid = (b[0] + b[2]) * 0.5;
             p.text_mid(st, mid, q.button + 9.0, &t, NIGHT);
         }
@@ -1192,30 +1193,31 @@ fn hints(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
     if rows && !q.touch {
         if binds {
             let ok = hands().map_or(Mark::Key("Enter"), |_| button_mark("a"));
-            all.push((ok, "Change", None));
-            all.push((marks[0], "Remove, add", None));
+            all.push((ok, tr("Change"), None));
+            all.push((marks[0], tr("Remove, add"), None));
         } else {
-            all.push((marks[0], "Change", None));
+            all.push((marks[0], tr("Change"), None));
         }
     }
     if rows && !matches!(v.sub, Some(Sub::Cheats)) {
-        all.push((marks[1], "Reset this row", Some(Target::ResetRow)));
-        all.push((marks[2], "Reset this page", Some(Target::ResetPage)));
+        all.push((marks[1], tr("Reset this row"), Some(Target::ResetRow)));
+        all.push((marks[2], tr("Reset this page"), Some(Target::ResetPage)));
     }
     if !q.touch {
-        all.push((marks[3], "Back", Some(Target::Back)));
+        all.push((marks[3], tr("Back"), Some(Target::Back)));
     }
+    let back = &capitals(tr("Back"));
     if !q.narrow {
         // Back under the menu's name, its key before it; the rest at the right.
         all.pop();
         let x = q.foot.0;
         let w = mark_w(p, marks[3]);
         mark(p, x - 14.0 - w, q.hints, marks[3]);
-        p.text(Style::Small, x, q.hints + 9.0, "BACK", GREY);
+        p.text(Style::Small, x, q.hints + 9.0, back, GREY);
         let b = [
             x - 24.0 - w,
             q.hints - 28.0,
-            x + p.width(Style::Small, "BACK") + 10.0,
+            x + p.width(Style::Small, back) + 10.0,
             q.hints + 28.0,
         ];
         p.area(b, Target::Back);
@@ -1223,7 +1225,7 @@ fn hints(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
     let left = if q.narrow {
         q.x0
     } else {
-        q.foot.0 + p.width(Style::Small, "BACK") + 60.0
+        q.foot.0 + p.width(Style::Small, back) + 60.0
     };
     let right = if q.narrow { q.w - 24.0 } else { q.foot.1 };
     let room = right - left;

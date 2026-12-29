@@ -2517,6 +2517,66 @@ static void test_immediate_compositor(void)
     engine_down();
 }
 
+/* Groups of immediate vertices that end with the same register values: the geometry cache
+ * knew a draw by its registers, so the fourth was drawn as the first three. */
+static void test_immediate_not_cached(void)
+{
+    engine_up();
+    draw_triangle();                 /* vertex arrays the cache can tell a draw by */
+    for (u32 i = 0; i < 5; i++) {
+        const float x = i < 3 ? -1.0f : -5.0f;
+        m(M_BEGIN_END, 5u);
+        if (i == 4) { immediate_vertex(7,7,0,0); immediate_vertex(8,8,0,0); immediate_vertex(9,9,0,0); }
+        immediate_vertex(x,-1,0,1); immediate_vertex(3,-1,2,1); immediate_vertex(-1,3,0,-1);
+        m(M_BEGIN_END, 0);
+        CHECK(stub.captured_vertices[0][0] == (i == 4 ? 7.0f : x) &&
+              stub.draw_vertices == (i == 4 ? 6u : 3u),
+              "immediate group %u draws its own vertices (%u, first x %g)", i,
+              stub.draw_vertices, (double)stub.captured_vertices[0][0]);
+    }
+    engine_down();
+}
+
+/* What the caches keep on the GPU goes back before the backend's shutdown: a whole draw, kept
+ * when it comes the third time, and a vertex block. */
+static struct { u32 uploads, released, drawn, late; int down; } heap;
+static u32 heap_upload(void* u, const void* v, u32 vbytes, const u32* i, u32 ibytes)
+{
+    (void)u; (void)v; (void)vbytes; (void)i; (void)ibytes;
+    return ++heap.uploads;
+}
+static void heap_release(void* u, u32 geom) { (void)u; (void)geom; heap.released++; heap.late += (u32)heap.down; }
+static void heap_draw(void* u, rsx_topology t, u32 geom, u32 n, u32 stride, u32 count)
+{
+    (void)u; (void)t; (void)geom; (void)n; (void)stride; (void)count; heap.drawn++;
+}
+static void heap_draw_vi(void* u, rsx_topology t, u32 geom, u32 n, u32 stride, const u32* i, u32 count, int base)
+{
+    (void)u; (void)t; (void)geom; (void)n; (void)stride; (void)i; (void)count; (void)base; heap.drawn++;
+}
+static void heap_shutdown(void* u) { (void)u; heap.down = 1; }
+
+static void test_geometry_released_before_shutdown(void)
+{
+    rsx_draw_backend be = g_stub_backend;
+    be.geom_upload = heap_upload; be.geom_release = heap_release;
+    be.draw_cached = heap_draw; be.draw_cached_vi = heap_draw_vi; be.shutdown = heap_shutdown;
+    memset(&heap, 0, sizeof heap);
+    engine_up_with(&be);
+    for (u32 i = 0; i < 4; i++) draw_triangle();
+    CHECK(heap.uploads == 1 && heap.drawn == 1, "a draw that comes back is kept (%u uploads, %u draws of them)",
+          heap.uploads, heap.drawn);
+    for (u32 i = 0; i < 3; i++) { vm_base[0x30000u + i * 2u] = 0; vm_base[0x30000u + i * 2u + 1u] = (u8)i; }
+    m(0x181C, 0x30000u); m(0x1820, 0x11u);      /* 16-bit indices in main memory */
+    m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+    m(0x1824, (3u - 1u) << 24);
+    m(M_BEGIN_END, 0u);
+    CHECK(heap.uploads == 2 && heap.drawn == 2, "an indexed draw makes a block (%u uploads)", heap.uploads);
+    engine_down();
+    CHECK(heap.released == 2 && heap.late == 0, "geometry: %u of 2 given back, %u after the backend's shutdown",
+          heap.released, heap.late);
+}
+
 static void test_immediate_packed_zero_and_inline(void)
 {
     const u32 packed[] = {0x194Cu, 0x1998u, 0x0A98u};
@@ -2764,6 +2824,8 @@ int main(void)
     test_engine_rewrite_reuploads();
     test_immediate_compositor();
     test_immediate_packed_zero_and_inline();
+    test_immediate_not_cached();
+    test_geometry_released_before_shutdown();
     test_clear_rect();
 
     free(vm_base);

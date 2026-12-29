@@ -10,9 +10,14 @@
 
 use std::fs::File;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 /// stdio's buffer size on the hosts we run on.
 const AHEAD: usize = 4096;
+
+/// Counts the title's writes, to any file: a read-ahead from before one may be out of date, since
+/// two descriptors can have the same file open.
+static WRITES: AtomicU64 = AtomicU64::new(0);
 
 pub struct Stream {
     file: File,
@@ -21,6 +26,8 @@ pub struct Stream {
     /// Read-ahead: `buf` holds the file's bytes from `buf_at`.
     buf: Vec<u8>,
     buf_at: u64,
+    /// [`WRITES`] when `buf` was read.
+    buf_when: u64,
 }
 
 /// What `cellFsStat`/`cellFsFstat` report: size and the three times in seconds since 1970.
@@ -97,13 +104,16 @@ fn write_at(f: &File, buf: &[u8], at: u64) -> io::Result<usize> {
 
 impl Stream {
     #[must_use]
-    pub const fn new(file: File, append: bool) -> Self {
+    pub fn new(file: File, append: bool) -> Self {
+        // Opening may have emptied it.
+        WRITES.fetch_add(1, SeqCst);
         Self {
             file,
             pos: 0,
             append,
             buf: Vec::new(),
             buf_at: 0,
+            buf_when: 0,
         }
     }
 
@@ -149,10 +159,13 @@ impl Stream {
             self.read_at(out, self.pos)?
         } else {
             let in_buf = |s: &Self| {
-                s.pos >= s.buf_at && s.pos + out.len() as u64 <= s.buf_at + s.buf.len() as u64
+                s.buf_when == WRITES.load(SeqCst)
+                    && s.pos >= s.buf_at
+                    && s.pos + out.len() as u64 <= s.buf_at + s.buf.len() as u64
             };
             if !in_buf(self) {
                 let mut b = std::mem::take(&mut self.buf);
+                self.buf_when = WRITES.load(SeqCst);
                 b.resize(AHEAD, 0);
                 let got = self.read_at(&mut b, self.pos);
                 b.truncate(*got.as_ref().unwrap_or(&0));
@@ -174,7 +187,6 @@ impl Stream {
     /// Writes all of `data` at `at` (at the end in append mode), or what fits before an error,
     /// which the next write reports. Returns the bytes written and where they ended.
     pub fn write_at(&mut self, data: &[u8], at: u64) -> io::Result<(usize, u64)> {
-        self.buf.clear();
         let at = if self.append {
             self.len().unwrap_or(at)
         } else {
@@ -190,19 +202,34 @@ impl Stream {
                 Err(_) => break,
             }
         }
+        WRITES.fetch_add(1, SeqCst);
         Ok((n, at + n as u64))
     }
 
     /// Writes at the position and moves it past what was written.
     pub fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // Nothing to write moves nothing, in append mode too.
+        if data.is_empty() {
+            return Ok(0);
+        }
         let (n, end) = self.write_at(data, self.pos)?;
         self.pos = end;
         Ok(n)
     }
 
+    /// Has the disk keep what was written (`fsync`).
+    pub fn flush(&self) -> io::Result<()> {
+        crate::durable::flush(&self.file).or_else(|e| match e.kind() {
+            // Windows saves only files open for writing. One open for reading has nothing to save.
+            io::ErrorKind::PermissionDenied => Ok(()),
+            _ => Err(e),
+        })
+    }
+
     /// Cuts or extends the file to `size` (`ftruncate`).
     pub fn set_len(&mut self, size: u64) -> io::Result<()> {
-        self.buf.clear();
-        self.file.set_len(size)
+        let done = self.file.set_len(size);
+        WRITES.fetch_add(1, SeqCst);
+        done
     }
 }

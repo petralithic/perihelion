@@ -17,7 +17,7 @@ use crate::spu::ls::LS_SIZE;
 /// `SPU_CHANNEL_CAP`.
 const CHANNEL_CAP: usize = 64;
 
-/// `spu_channel`: never touched here, only sized.
+/// `spu_channel`: a mailbox or a signal register, between the SPU's own thread and the others.
 #[repr(C)]
 pub(crate) struct Channel {
     pub(crate) value: u32,
@@ -25,6 +25,129 @@ pub(crate) struct Channel {
     q: [u32; CHANNEL_CAP],
     head: u32,
     lock: c_long,
+}
+
+/// A channel's words, oldest first.
+struct Queued {
+    words: [u32; CHANNEL_CAP],
+    len: usize,
+}
+
+/// C's `volatile long`.
+#[cfg(any(windows, target_pointer_width = "32"))]
+type Lock = std::sync::atomic::AtomicI32;
+#[cfg(not(any(windows, target_pointer_width = "32")))]
+type Lock = std::sync::atomic::AtomicI64;
+
+impl Channel {
+    /// Runs `f` on the queue under the channel's lock, as `SPU_CH_LOCK` takes it: the writer is a
+    /// PPU thread or lv2, the reader the SPU's own thread, and both change `count`.
+    ///
+    /// # Safety
+    /// `ch` is a channel of a live context.
+    unsafe fn locked<R>(ch: *mut Self, f: impl FnOnce(&mut Queued) -> R) -> R {
+        // SAFETY: the caller's contract. The lock and the count, which C reads without the lock,
+        // are only ever reached as atomics; the rest is ours while the lock is held.
+        unsafe {
+            let lock = Lock::from_ptr(&raw mut (*ch).lock);
+            while lock.swap(1, Ordering::Acquire) != 0 {
+                while lock.load(Ordering::Relaxed) != 0 {
+                    std::thread::yield_now();
+                }
+            }
+            let count = AtomicU32::from_ptr(&raw mut (*ch).count);
+            let (value, words, head) = ((*ch).value, (*ch).q, (*ch).head as usize);
+            let mut q = Queued {
+                words: std::array::from_fn(|i| {
+                    if i == 0 {
+                        value
+                    } else {
+                        words[(head + i) % CHANNEL_CAP]
+                    }
+                }),
+                len: (count.load(Ordering::Relaxed) as usize).min(CHANNEL_CAP),
+            };
+            let r = f(&mut q);
+            (*ch).head = 0;
+            (*ch).value = q.words[0];
+            (*ch).q = q.words;
+            count.store(q.len as u32, Ordering::Release);
+            lock.store(0, Ordering::Release);
+            r
+        }
+    }
+
+    /// How many words wait.
+    ///
+    /// # Safety
+    /// As [`Self::locked`].
+    pub(crate) unsafe fn len(ch: *mut Self) -> usize {
+        // SAFETY: the caller's contract.
+        unsafe { AtomicU32::from_ptr(&raw mut (*ch).count).load(Ordering::Acquire) as usize }
+    }
+
+    /// Queues `v` if fewer than `depth` words wait.
+    ///
+    /// # Safety
+    /// As [`Self::locked`].
+    pub(crate) unsafe fn push(ch: *mut Self, v: u32, depth: usize) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe {
+            Self::locked(ch, |q| {
+                let room = q.len < depth.min(CHANNEL_CAP);
+                if room {
+                    q.words[q.len] = v;
+                    q.len += 1;
+                }
+                room
+            })
+        }
+    }
+
+    /// Takes every word that waits.
+    ///
+    /// # Safety
+    /// As [`Self::locked`].
+    pub(crate) unsafe fn take_all(ch: *mut Self) -> Vec<u32> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            Self::locked(ch, |q| {
+                let words = q.words[..q.len].to_vec();
+                q.len = 0;
+                words
+            })
+        }
+    }
+
+    /// Takes the oldest word.
+    ///
+    /// # Safety
+    /// As [`Self::locked`].
+    pub(crate) unsafe fn pop(ch: *mut Self) -> Option<u32> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            Self::locked(ch, |q| {
+                let v = (q.len > 0).then_some(q.words[0])?;
+                q.words.copy_within(1..q.len, 0);
+                q.len -= 1;
+                Some(v)
+            })
+        }
+    }
+
+    /// Makes `merge(what waits)` the one word that waits: a signal notification register.
+    ///
+    /// # Safety
+    /// As [`Self::locked`].
+    pub(crate) unsafe fn set(ch: *mut Self, merge: impl FnOnce(Option<u32>) -> u32) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            Self::locked(ch, |q| {
+                q.words[0] = merge((q.len > 0).then_some(q.words[0]));
+                q.len = 1;
+            });
+        }
+    }
 }
 
 /// `resv_line`, 16-byte aligned as C declares it.
@@ -71,12 +194,12 @@ pub struct SpuCtx {
     pub event_status: AtomicU32,
     event_mask: u32,
     pub(crate) ch_out_mbox: Channel,
-    ch_in_mbox: Channel,
+    pub(crate) ch_in_mbox: Channel,
     rcv_evt: [u32; 4],
     rcv_evt_n: c_int,
     rcv_evt_i: c_int,
     pub(crate) ch_out_intr_mbox: Channel,
-    ch_sig_notify: [Channel; 2],
+    pub(crate) ch_sig_notify: [Channel; 2],
     pub mfc_lsa: u32,
     pub mfc_eah: u32,
     pub mfc_eal: u32,
@@ -114,7 +237,7 @@ pub struct SpuCtx {
     drain_ret_sp: u32,
     ls_delta: u32,
     /// Set by another host thread to stop this SPU (C `volatile int`).
-    stop_request: c_int,
+    pub(crate) stop_request: c_int,
     coh_listed: c_int,
     ll_wake_refs: u32,
     tramp_owner: usize,

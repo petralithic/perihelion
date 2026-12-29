@@ -1,6 +1,5 @@
 //! The audio output on SDL3: an audio stream on the default playback device that `cellAudio`
-//! queues finished blocks into (`ps3recomp/libs/audio/cellAudio.c`, the SDL backend's
-//! `audio_backend_*`).
+//! queues finished blocks into ([`super::engine`]).
 //!
 //! Opens the playback device at its native sample rate on a bounded-timeout helper thread,
 //! resamples from the guest mixer rate (48 kHz) when the device runs at another rate (such as
@@ -273,7 +272,7 @@ fn error(_: &Sdl) -> String {
     crate::sdl3::error()
 }
 
-fn null_on() -> bool {
+pub(super) fn null_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("APH_AUDIO_NULL").is_ok_and(|v| v == "1"))
 }
@@ -658,7 +657,9 @@ fn park() {
     let parked = {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         state.background = true;
-        // An open still in flight must not attach while the device is paused.
+        // An open still in flight must not attach while the device is paused, nor once the
+        // app is back: it would take the place of the one made then.
+        state.generation = state.generation.wrapping_add(1);
         state.accept_late_open = false;
         let seed = match &state.backend {
             Backend::Live(live) => {
@@ -1096,137 +1097,6 @@ pub fn ds_queued() -> u32 {
     b / (4 * DS_CHANNELS.load(Ordering::Relaxed).max(1))
 }
 
-pub mod ffi {
-    use std::ffi::c_int;
-
-    /// `int ps3_audio_dev_open(unsigned rate, unsigned frames)`: [`super::open`]; 0 or -1.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_audio_dev_open(rate: u32, frames: u32) -> c_int {
-        match super::open(rate, frames) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("[cellAudio] {e}");
-                -1
-            }
-        }
-    }
-
-    /// `void ps3_audio_dev_close(void)`.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_audio_dev_close() {
-        super::close();
-    }
-
-    /// `void ps3_audio_dev_write(const float* stereo, unsigned frames)`.
-    ///
-    /// # Safety
-    ///
-    /// `stereo` is null or points at `2 * frames` floats.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_audio_dev_write(stereo: *const f32, frames: u32) {
-        if stereo.is_null() {
-            return;
-        }
-        // SAFETY: the caller's contract.
-        super::write(unsafe { std::slice::from_raw_parts(stereo, frames as usize * 2) });
-    }
-
-    /// `unsigned ps3_audio_dev_queued(void)`: frames queued, 0 with no output.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_audio_dev_queued() -> u32 {
-        super::queued().unwrap_or(0)
-    }
-
-    /// `int ps3_audio_dev_room(unsigned dev_min, unsigned block)`: [`super::room`].
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_audio_dev_room(dev_min: u32, block: u32) -> c_int {
-        super::room(dev_min, block)
-    }
-
-    /// `int ps3_audio_ds_open(const char* part, unsigned rate, unsigned frames, int* channels,
-    /// int* freq, char* name, int name_len)`: [`super::ds_open`]. 0 open, 1 no such device,
-    /// -1 failed (said why).
-    ///
-    /// # Safety
-    ///
-    /// `part` is NUL-terminated; the out pointers are null or writable, `name` for `name_len` bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_audio_ds_open(
-        part: *const std::ffi::c_char,
-        rate: u32,
-        frames: u32,
-        channels: *mut c_int,
-        freq: *mut c_int,
-        name: *mut std::ffi::c_char,
-        name_len: c_int,
-    ) -> c_int {
-        if part.is_null() {
-            return -1;
-        }
-        // SAFETY: the caller's contract.
-        let part = unsafe { std::ffi::CStr::from_ptr(part) }.to_string_lossy();
-        match super::ds_open(&part, rate, frames) {
-            Ok(None) => 1,
-            Ok(Some((n, ch, hz))) => {
-                // SAFETY: the caller's contract.
-                unsafe {
-                    if !channels.is_null() {
-                        *channels = c_int::try_from(ch).unwrap_or(2);
-                    }
-                    if !freq.is_null() {
-                        *freq = hz;
-                    }
-                    if !name.is_null() && name_len > 0 {
-                        let cap = usize::try_from(name_len).unwrap_or(1) - 1;
-                        let b = &n.as_bytes()[..n.len().min(cap)];
-                        std::ptr::copy_nonoverlapping(b.as_ptr(), name.cast::<u8>(), b.len());
-                        *name.add(b.len()) = 0;
-                    }
-                }
-                0
-            }
-            Err(e) => {
-                eprintln!("[cellAudio] DualSense speaker: {e}");
-                -1
-            }
-        }
-    }
-
-    /// `void ps3_audio_ds_close(void)`.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_audio_ds_close() {
-        super::ds_close();
-    }
-
-    /// `void ps3_audio_ds_write(const float* data, unsigned samples)`: `samples` floats,
-    /// interleaved at the opened channel count.
-    ///
-    /// # Safety
-    ///
-    /// `data` is null or points at `samples` floats.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ps3_audio_ds_write(data: *const f32, samples: u32) {
-        if data.is_null() {
-            return;
-        }
-        // SAFETY: the caller's contract.
-        super::ds_write(unsafe { std::slice::from_raw_parts(data, samples as usize) });
-    }
-
-    /// `unsigned ps3_audio_ds_queued(void)`: frames queued on the DualSense output.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_audio_ds_queued() -> u32 {
-        super::ds_queued()
-    }
-
-    /// `void ps3_audio_dev_wait(void)`: a millisecond, while the device plays.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_audio_dev_wait() {
-        crate::world::audio_wait();
-        std::thread::sleep(super::Duration::from_millis(1));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1241,7 +1111,7 @@ mod tests {
     fn no_output_means_no_room_and_nothing_queued() {
         close();
         assert_eq!(room(8, 256), -1);
-        assert_eq!(ffi::ps3_audio_dev_queued(), 0);
+        assert_eq!(queued(), None);
         write(&[0.0; 512]); // a no-op with no stream
         ds_close();
         assert_eq!(ds_queued(), 0);

@@ -1,8 +1,36 @@
-//! Process syscalls. So far one, asked by the lifted libsre while it sets SPURS up:
-//! `sys_process_is_spu_lock_line_reservation_address` (14), whether an SPU may hold a lock-line
-//! reservation (`GETLLAR`) on an address.
+//! Process syscalls, asked by the lifted libsre while it sets SPURS up:
+//!
+//! - `sys_process_is_spu_lock_line_reservation_address` (14): whether an SPU may hold a lock-line
+//!   reservation (`GETLLAR`) on an address.
+//! - `sys_process_get_sdk_version` (25): libsre and libgcm pick feature sets by it, and libgcm
+//!   the size of video memory. Unanswered it read as SDK 0, which cellGcmInit refuses.
 
 use super::cell::{EINVAL, EPERM, OK};
+use ffi::g_ps3_sdk_version;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// `PS3_SDK_VERSION` when set (decimal, 0x hex or 0 octal; not a number reads as 0), else the
+/// title's.
+fn sdk_version(over: Option<&str>) -> u32 {
+    match over {
+        None | Some("") => g_ps3_sdk_version.load(Relaxed),
+        Some(v) => parse(v.trim()),
+    }
+}
+
+fn parse(v: &str) -> u32 {
+    let (radix, digits) = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        (16, hex)
+    } else if v.starts_with('0') {
+        (8, v)
+    } else {
+        (10, v)
+    };
+    let end = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    u32::from_str_radix(&digits[..end], radix).unwrap_or(0)
+}
 
 /// The kinds of SPU a caller asks about, as the flag bits name them.
 const RAW_SPU: u64 = 1;
@@ -43,8 +71,36 @@ pub const fn lock_line_reservable(addr: u32, flags: u64) -> i32 {
 
 pub mod ffi {
     //! The syscall handlers as `lv2_syscall_register` takes them.
-    use super::super::cell::{Table, ret};
+    use super::super::cell::{EFAULT, OK, Table, ret};
+    use crate::hle::guest;
     use crate::ppu::context::PpuContext;
+    use std::ffi::CStr;
+    use std::sync::atomic::AtomicU32;
+
+    /// `uint32_t g_ps3_sdk_version`: the title's SDK version, for a loader that reads it from the
+    /// ELF's `PROC_PARAM` segment to assign before guest code runs. Until then a real version
+    /// (3.50), not 0. A port that used to define this variable assigns it instead: a second
+    /// definition doesn't link.
+    #[unsafe(no_mangle)]
+    #[allow(non_upper_case_globals, reason = "its C name")]
+    pub static g_ps3_sdk_version: AtomicU32 = AtomicU32::new(0x0035_0001);
+
+    /// Syscall 25: r3 = process (there is one), r4 = where the version goes.
+    ///
+    /// # Safety
+    /// `ctx` is the calling thread's context.
+    unsafe extern "C" fn get_sdk_version(ctx: *mut PpuContext) -> i64 {
+        // SAFETY: the caller's contract.
+        let out = unsafe { &*ctx }.arg32(1);
+        if out == 0 {
+            return ret(EFAULT);
+        }
+        let over = crate::env::get(b"PS3_SDK_VERSION");
+        // SAFETY: the environment table's values are C strings and never freed.
+        let over = (!over.is_null()).then(|| unsafe { CStr::from_ptr(over) }.to_string_lossy());
+        guest::w32(out, super::sdk_version(over.as_deref()));
+        ret(OK)
+    }
 
     /// Syscall 14: r3 = address, r4 = flags.
     ///
@@ -56,8 +112,7 @@ pub mod ffi {
         ret(super::lock_line_reservable(c.arg32(0), c.arg64(1)))
     }
 
-    /// `void sys_process_init(lv2_syscall_table*)`: registers 14, and 820 ([`super::super::fsync`])
-    /// until the other file calls join it.
+    /// `void sys_process_init(lv2_syscall_table*)`: registers 14 and 25.
     ///
     /// # Safety
     /// `tbl` is the dispatch table.
@@ -66,8 +121,7 @@ pub mod ffi {
         // SAFETY: the caller's contract.
         let tbl = unsafe { &mut *tbl };
         tbl.set(14, lock_line_reservable);
-        #[cfg(not(test))]
-        tbl.set(820, super::super::fsync::ffi::sys_fs_fsync);
+        tbl.set(25, get_sdk_version);
     }
 }
 
@@ -82,6 +136,22 @@ mod tests {
         "...", "...", "...", "III", "III", "III", "III", "III", // 0-7
         "III", "III", "III", "III", "...", "PPP", "...", "P.P", // 8-F
     ];
+
+    #[test]
+    fn the_sdk_version_is_the_titles_unless_the_environment_says() {
+        assert_eq!(sdk_version(None), 0x0035_0001);
+        assert_eq!(sdk_version(Some("")), 0x0035_0001);
+        for (over, want) in [
+            ("0x00420001", 0x0042_0001),
+            ("3473409", 3_473_409),
+            ("017", 15),
+            ("0", 0),
+            ("0x12zz", 0x12),
+            ("none", 0),
+        ] {
+            assert_eq!(sdk_version(Some(over)), want, "{over}");
+        }
+    }
 
     #[test]
     fn answers_match_the_recorded_table() {

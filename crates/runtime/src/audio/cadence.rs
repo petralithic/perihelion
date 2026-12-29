@@ -2,7 +2,7 @@
 //!
 //! The game mixes its audio on the SPUs once a frame, so its blocks arrive in bursts: about 3
 //! blocks every 16.7 ms at 60 FPS, 6.25 every 33 ms at 30, 9.4 every 50 ms at 20. The output
-//! has to hold enough to play on until the next burst. cellAudio.c's target is 6 blocks
+//! has to hold enough to play on until the next burst. the engine's target is 6 blocks
 //! (32 ms), right for 60 FPS. It raises it to 12 when `APH_FPS_CAP` is under 60 at start, and
 //! otherwise only by 2 after each dropout, once the sound has already stopped. A game running
 //! slow on its own, or Automatic (cooler) stepping down to 30, starts from 6.
@@ -13,9 +13,9 @@
 //! 20, so a hitch or two leaves it alone. It goes to twice the gap in blocks, at most
 //! [`MAX_DEPTH`]. It stays there [`HOLD_MS`] past the last gap
 //! that long, then comes down [`RELEASE`] blocks a second. While gaps stay under [`LONG_MS`]
-//! (60 FPS and a little below) nothing is raised and cellAudio.c's own numbers pass through
-//! unchanged. The read index's lean fills to it ([`effective_want`]) at a faster rate
-//! than its usual 1%, and the ratio doesn't play it fast ([`effective_target`]).
+//! (60 FPS and a little below) nothing is raised and the engine's own numbers pass through
+//! unchanged. The read index's lean fills to it ([`Cadence::effective_want`]) at a faster rate
+//! than its usual 1%, and the ratio doesn't play it fast ([`Cadence::effective_target`]).
 //! Once the target is back the lean drains what is left over ([`reserve`]).
 //!
 //! What this can't do: when the game is so short of CPU that it finishes fewer than 187.5
@@ -25,13 +25,11 @@
 //! calls), so the state is that thread's own.
 
 use super::lean::Reserve;
-use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::time::Instant;
 
 /// One block: 256 samples at 48 kHz.
 pub const BLOCK_MS: f64 = 256.0 * 1000.0 / 48_000.0;
-/// The most blocks the measured cadence asks for (128 ms, cellAudio.c's own ceiling).
+/// The most blocks the measured cadence asks for (128 ms, the engine's own ceiling).
 pub const MAX_DEPTH: f64 = 24.0;
 /// Hand-offs further apart than this need more than the 60 FPS reserve.
 pub const LONG_MS: f64 = 25.0;
@@ -110,9 +108,9 @@ impl Port {
 #[derive(Clone, Debug)]
 pub struct Cadence {
     ports: [Port; PORTS],
-    /// cellAudio.c's own stretcher target, as the ratio last passed it.
+    /// the engine's own stretcher target, as the ratio last passed it.
     c_target: f64,
-    /// Blocks the hand-offs need (0: no more than cellAudio.c keeps), when a gap last needed
+    /// Blocks the hand-offs need (0: no more than the engine keeps), when a gap last needed
     /// that many, and when it was last brought down.
     depth: f64,
     needed_at: f64,
@@ -174,25 +172,25 @@ impl Cadence {
         }
     }
 
-    /// Blocks beyond cellAudio.c's own target that the hand-offs need now.
+    /// Blocks beyond the engine's own target that the hand-offs need now.
     fn extra(&self) -> f64 {
         (self.depth - self.c_target).max(0.0)
     }
 
-    /// What the stretcher may hold without playing fast: cellAudio.c's `target`, or what the
+    /// What the stretcher may hold without playing fast: the engine's `target`, or what the
     /// hand-offs need when more.
     pub fn effective_target(&mut self, target: f64) -> f64 {
         self.c_target = target;
         target + self.extra()
     }
 
-    /// The read index lean's `want` (cellAudio.c's target plus the device's minimum), raised
+    /// The read index lean's `want` (the engine's target plus the device's minimum), raised
     /// by as much as the hand-offs need beyond that target.
     pub fn effective_want(&self, want: f64) -> f64 {
         want + self.extra()
     }
 
-    /// Where the reserve stands against cellAudio.c's own.
+    /// Where the reserve stands against the engine's own.
     pub fn reserve(&self) -> Reserve {
         if self.extra() > 0.0 {
             Reserve::Raised
@@ -218,55 +216,9 @@ impl Cadence {
     }
 }
 
-thread_local! {
-    static CADENCE: RefCell<Cadence> = RefCell::new(Cadence::default());
-    static EPOCH: Instant = Instant::now();
-}
-
-/// Off with `PS3_AUDIO_CADENCE=0`.
-fn enabled() -> bool {
+pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PS3_AUDIO_CADENCE").is_none_or(|v| v != "0"))
-}
-
-/// [`Cadence::saw`] on this thread's state, at the current time.
-pub fn saw(key: usize, done: u32) {
-    if !enabled() {
-        return;
-    }
-    let now = EPOCH.with(|e| e.elapsed().as_secs_f64() * 1000.0);
-    CADENCE.with(|c| c.borrow_mut().saw(key, now, done));
-}
-
-/// [`Cadence::saw`] on this thread's state at `now_ms`.
-#[cfg(test)]
-pub(crate) fn saw_at(key: usize, now_ms: f64, done: u32) {
-    CADENCE.with(|c| c.borrow_mut().saw(key, now_ms, done));
-}
-
-/// [`Cadence::effective_target`] on this thread's state.
-pub fn effective_target(target: f64) -> f64 {
-    CADENCE.with(|c| c.borrow_mut().effective_target(target))
-}
-
-/// [`Cadence::effective_want`] on this thread's state.
-pub fn effective_want(want: f64) -> f64 {
-    CADENCE.with(|c| c.borrow().effective_want(want))
-}
-
-/// [`Cadence::reserve`] on this thread's state.
-pub fn reserve() -> Reserve {
-    CADENCE.with(|c| c.borrow().reserve())
-}
-
-/// [`Cadence::level`] on this thread's state.
-pub fn level(level: f64, want: f64) {
-    CADENCE.with(|c| c.borrow_mut().level(level, want));
-}
-
-/// [`Cadence::report`] on this thread's state, for the 30 s report.
-pub fn report() -> (f64, f64) {
-    CADENCE.with(|c| c.borrow_mut().report())
 }
 
 #[cfg(test)]

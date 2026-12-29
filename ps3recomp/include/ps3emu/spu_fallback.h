@@ -60,7 +60,7 @@ typedef int32_t (*spu_ppu_fallback_fn)(uint32_t tid, uint32_t args_ea,
 /*
  * Register a PPU fallback for an SPU job identified by its image entry point.
  * Multiple registrations for the same entry replace the previous handler.
- * Returns 0 on success, -1 if the registry is full (default cap: 64 entries).
+ * Returns 0. A NULL handler unregisters.
  */
 int  spu_register_ppu_fallback(uint32_t entry_point,
                                spu_ppu_fallback_fn handler, void* user);

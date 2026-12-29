@@ -591,7 +591,7 @@ extern "C" int vm_plain_copy(uint32_t dst, uint32_t src, uint32_t n)
 }
 
 /* Not the context a thread runs any more (ppu_active_ctx, crates/runtime ppu/dispatch.rs):
- * always null. cellGcmSys.c, spu_raw.c and cellFiber.c still name it; it goes with them. */
+ * always null. cellGcmSys.c and cellFiber.c still name it; it goes with them. */
 #undef g_active_ctx
 extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx = nullptr;
 
@@ -605,10 +605,8 @@ extern "C" void ppu_recomp_register(void)
 }
 
 
-/* The real lv2 syscall table (runtime/syscalls/lv2_register.c). */
+/* The real lv2 syscall table (crates/runtime lv2/syscalls.rs). */
 extern "C" int lv2_try_syscall(ppu_context* ctx);
-extern "C" int64_t sys_mmapper_allocate_address(ppu_context* ctx);
-extern "C" int64_t sys_mmapper_search_map_address(uint32_t start, uint32_t size, uint32_t* out);
 /* cellGcmSys.c, when linked. ppu_hle.cpp already holds a weak reference, and
  * under COFF a second weak declaration emits a second fallback definition, so
  * every port failed to link. On Windows use the linker's own default instead. */
@@ -656,17 +654,6 @@ static int64_t tty_write(uint32_t buf, uint32_t len, uint32_t pwl)
     return CELL_OK;
 }
 
-/* sys_mmapper_search_and_map(u32 start_addr, u32 mem_id, u64 flags, u32* alloc_addr):
- * a free range of the block's size (sys_mmapper_allocate_memory's bookkeeping). */
-extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id);
-static int64_t mmapper_search_and_map(uint32_t start, uint32_t mem_id, uint32_t outp)
-{
-    uint32_t size = ps3_mmapper_block_size(mem_id), va = 0;
-    const int64_t rc = sys_mmapper_search_map_address(start, size ? size : 0x100000u, &va);
-    if (rc == CELL_OK && outp) vm_write32(outp, va);
-    return rc;
-}
-
 /* PS3_FTRACE: how long this thread sat in the syscall, and the guest call site. */
 struct ppu_sc_span {
     ppu_context* c; uint32_t num; uint64_t t0; uint32_t lr;
@@ -680,8 +667,8 @@ struct ppu_sc_span {
     }
 };
 
-/* lv2 syscall dispatch: r11 = the number, arguments in r3.., the answer in r3. A
- * few the loader answers itself; the rest go to the table. */
+/* lv2 syscall dispatch: r11 = the number, arguments in r3.., the answer in r3. The
+ * guest's log is written here; the rest go to the table. */
 extern "C" void lv2_syscall(ppu_context* ctx)
 {
     const uint32_t num = (uint32_t)ctx->gpr[11];
@@ -691,19 +678,6 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     if ((num == 141 || num == 142) && PPU_GCM_PUMP_LINKED) ppu_gcm_pump();
     ppu_sc_span span{ ctx, num, PS3_FT_ON() ? ps3_ft_now() : 0, (uint32_t)ctx->lr };
     switch (num) {
-    case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* {u32 total, available}) */
-        const uint32_t info = (uint32_t)ctx->gpr[3];
-        if (info) { vm_write32(info + 0, 0x10000000u);   /* 256 MB total */
-                    vm_write32(info + 4, 0x0C000000u); } /* 192 MB available */
-        ctx->gpr[3] = 0;
-        return;
-    }
-    case 330:     /* sys_mmapper_allocate_address(u64 size, u64 flags, u64 alignment, u32* alloc_addr) */
-        ctx->gpr[3] = (uint64_t)sys_mmapper_allocate_address(ctx);
-        return;
-    case 337:
-        ctx->gpr[3] = (uint64_t)mmapper_search_and_map((uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[6]);
-        return;
     case 403:
         ctx->gpr[3] = (uint64_t)tty_write((uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5], (uint32_t)ctx->gpr[6]);
         return;

@@ -41,6 +41,10 @@ gif = "0.14.2"
 zune-core = "0.5.5"
 zune-jpeg = "0.5.17"
 
+[dev-dependencies]
+# The interleavings and stale loads of parking/words.rs (parking/loom_tests.rs).
+loom = "0.7.3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Force Touch trackpad pressure and haptics (trackpad.rs).
 block2 = "0.6.2"
@@ -57,6 +61,8 @@ libc = "0.2.191"
 
 
 [target.'cfg(windows)'.dependencies]
+# The sound output of a build without SDL (audio/wasapi.rs): COM, which windows-sys has none of.
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
 # memcpy, memset, memcmp and sqrt of the whole program (lib.rs).
 perihelion-fast-libc = { path = "../fast-libc" }
 # The host UI's font through GDI (host_font.rs); PS3_FSLOG's null-buffer trace (ppu/fs); the

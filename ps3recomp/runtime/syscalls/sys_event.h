@@ -2,7 +2,7 @@
  * ps3recomp - Event queue, port and flag syscalls (82-87, 118, 128-139).
  *
  * Implemented in Rust: crates/runtime src/lv2/event_queue.rs, event_port.rs and
- * event_flag.rs. These are what the C libraries and lv2_register.c call.
+ * event_flag.rs. These are what the C libraries call.
  */
 #ifndef SYS_EVENT_H
 #define SYS_EVENT_H

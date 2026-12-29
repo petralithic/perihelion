@@ -45,7 +45,7 @@ fn valid_id(s: &str) -> Option<Vec<u8>> {
 }
 
 /// `PS3_NP_ONLINE_ID`, when it is a valid online id.
-pub(super) fn chosen_id() -> Option<Vec<u8>> {
+pub fn chosen_id() -> Option<Vec<u8>> {
     valid_id(&std::env::var("PS3_NP_ONLINE_ID").ok()?)
 }
 
@@ -329,29 +329,6 @@ pub fn sceNpDrmIsAvailable(_klicensee: u32, path: u32) -> i32 {
 /// As [`sceNpDrmIsAvailable`]: the differences are licence checks that do not apply here.
 pub fn sceNpDrmIsAvailable2(klicensee: u32, path: u32) -> i32 {
     sceNpDrmIsAvailable(klicensee, path)
-}
-
-pub mod ffi {
-    //! For C not ported yet. Each goes with its caller.
-    use std::ffi::{CString, c_char, c_void};
-    use std::sync::OnceLock;
-
-    /// The chosen online id, null without one: `lv2_register.c` derives the console id from it.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn np_psnr_identity() -> *const c_char {
-        static ID: OnceLock<Option<CString>> = OnceLock::new();
-        ID.get_or_init(|| CString::new(super::chosen_id()?).ok())
-            .as_ref()
-            .map_or(std::ptr::null(), |s| s.as_ptr())
-    }
-
-    /// No host sockets behind `sys_net` (`ppu_sysprx.cpp`, with `PS3_NET_ONLINE`).
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ps3_net_host_register(_guest_alloc: *const c_void) {}
-
-    /// No sceNpScore rankings (`ppu_sysprx.cpp`).
-    #[unsafe(no_mangle)]
-    pub extern "C" fn np_score_register_ctx() {}
 }
 
 /// sceNpBasic's check, without going through the C symbol.

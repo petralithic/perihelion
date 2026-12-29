@@ -5,6 +5,7 @@
 
 use super::Lifter;
 use super::analysis::merge_chunk_groups;
+use super::cli::lift_regions;
 use super::passes::{reg_cache, st_fuse};
 use crate::tools::spu_disasm::{Mnemonic as M, decode, disassemble};
 use std::fmt::Write as _;
@@ -148,5 +149,39 @@ fn st_fuse_rewrites_read_shuffle_store() {
     assert_eq!(
         out[2],
         "    spu_ls_write128_shufb(ctx, ctx->gpr[2]._u32[0] + 16, ctx->gpr[6], ctx->gpr[7]);"
+    );
+}
+
+/// `brz $7,past; halt: nop; br halt; past: ai $3,$3,1; bi $0`: a failed check of the guest's own.
+/// Merged with its neighbours the halt was `goto` itself, and the host thread never came back.
+#[test]
+fn a_halt_stays_out_of_regions() {
+    let program = [
+        ri16(0x040, 3, 7),
+        0x4020_0000,
+        ri16(0x064, -1, 0),
+        ri10(0x1C, 1, 3, 3),
+        rr(0x1A8, 0, 0, 0),
+    ];
+    let bytes: Vec<u8> = program.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let insns = disassemble(&bytes, 0);
+    let bounds = [(0x00, 0x04), (0x04, 0x0C), (0x0C, 0x10), (0x10, 0x14)];
+    let mut l = Lifter::new(false, "", false);
+    l.func_starts = bounds.iter().map(|&(s, _)| s).collect();
+    let mut log = String::new();
+    lift_regions(&mut l, &insns, &bounds, &[], &mut log);
+    let halt = l
+        .functions
+        .iter()
+        .find(|f| f.start == 0x04)
+        .expect("the halt has a function");
+    assert!(halt.body.join("\n").contains("spu_halt(ctx); return;"));
+    let regions: Vec<_> = l.functions.iter().filter(|f| f.is_region).collect();
+    assert_eq!(regions.len(), 1, "{log}");
+    assert_eq!((regions[0].start, regions[0].end), (0x0C, 0x14));
+    assert!(
+        l.functions
+            .iter()
+            .all(|f| !f.body.join("\n").contains("goto loc_00000004;"))
     );
 }

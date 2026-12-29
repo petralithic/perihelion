@@ -89,7 +89,7 @@ pub unsafe extern "C" fn rsx_host_ui_font_for(f: *mut Font, sw: c_int, sh: c_int
     // SAFETY: as the caller promises.
     let new = unsafe { crate::host_font::ph_font_build(f, ui_px(sh)) };
     // SAFETY: as the caller promises.
-    let Some(f) = (unsafe { f.as_mut() }).filter(|_| is_open()) else {
+    let Some(f) = (unsafe { f.as_mut() }).filter(|_| is_open() || text::wanted()) else {
         return new;
     };
     #[allow(clippy::cast_precision_loss, reason = "a screen's size")]

@@ -80,11 +80,6 @@ extern "C" {
 #define RSX_LOCATION_LOCAL      0
 #define RSX_LOCATION_MAIN       1
 
-/* Coverage classification for the report */
-#define RSX_DSP_CLASS_TODO      0   /* stored in the register file only     */
-#define RSX_DSP_CLASS_STATE     1   /* decoded by a getter the pipeline uses */
-#define RSX_DSP_CLASS_EXEC      2   /* triggers an execution callback        */
-
 /* Cap on one INLINE_ARRAY stream (one BEGIN_END pair). The buffer grows to
  * fit; this only bounds a runaway stream. It was a fixed 64 KB, sized for UI
  * quads and debug geometry -- but A Crack in Time sends its time bomb's
@@ -110,7 +105,7 @@ typedef struct rsx_dispatch_sink {
      * rather than fetched from memory, so they arrive here instead of as a
      * (first, count) range. `data` is the raw stream in guest byte order and
      * `bytes` its length; the layout is the ordinary VTXFMT declaration --
-     * see the note on M_INLINE_ARRAY in rsx_dispatch.c. Delivered at END. */
+     * see M_INLINE_ARRAY in crates/runtime/src/rsx/dispatch. Delivered at END. */
     void (*inline_array)(void* user, const rsx_dispatch* rsx,
                          const u8* data, u32 bytes);
     void (*flip)(void* user, const rsx_dispatch* rsx, u32 arg);
@@ -155,7 +150,6 @@ struct rsx_dispatch {
 
     /* coverage accounting */
     u32 seen[RSX_DSP_NUM_REGS];       /* per-register write count           */
-    u8  klass[RSX_DSP_NUM_REGS];      /* RSX_DSP_CLASS_*                    */
 
     /* INLINE_ARRAY accumulation, reset at every BEGIN_END(prim): grown on
      * the heap as a stream needs it (rsx_dispatch_init zeroes the struct,
@@ -176,6 +170,9 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
 
 /* Dispatch one register write. */
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
+/* A packet's `count` big-endian words, from `method` on (each 4 further, or all to `method`
+ * itself when not incrementing). */
+void rsx_dispatch_methods(rsx_dispatch* rsx, u32 method, const u8* be, u32 count, int incrementing);
 
 /* ---- decoded state getters -------------------------------------------- */
 
@@ -204,13 +201,10 @@ typedef struct rsx_dsp_surface {
     u32 zeta_offset;
     u32 zeta_pitch;
     u32 zeta_location;
-    /* SURFACE_FORMAT antialias field (bits 12-15) and the sample grid it
-     * implies. An antialiased surface is held at its sample resolution, as
-     * in guest memory: DIAGONAL_CENTERED_2 (3) is 2x1 samples per pixel,
-     * SQUARE_CENTERED_4 (4) and SQUARE_ROTATED_4 (5) are 2x2. clip_x/y/w/h
-     * above are already multiplied by it; the viewport and scissor registers
-     * stay in pixels, so consumers scale them by aa_sx/aa_sy. */
-    u32 antialias, aa_sx, aa_sy;
+    /* SURFACE_FORMAT antialias field (bits 12-15). clip_x/y/w/h above are in
+     * pixels whatever it says, as the registers are: the draw engine holds an
+     * antialiased surface at the grid rsx_msaa_grid gives. */
+    u32 antialias;
 } rsx_dsp_surface;
 void rsx_dsp_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* out);
 

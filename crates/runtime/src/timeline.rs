@@ -159,11 +159,7 @@ pub fn at(us: u64, kind: u8, a: u32, b: u32) {
 pub fn now_us() -> u64 {
     #[cfg(not(test))]
     {
-        unsafe extern "C" {
-            fn ps3_qpc_us() -> u64;
-        }
-        // SAFETY: a plain read of the clock (`cellGcmSys.c`).
-        unsafe { ps3_qpc_us() }
+        crate::clock::us()
     }
     #[cfg(test)]
     crate::clock::guest_us()
