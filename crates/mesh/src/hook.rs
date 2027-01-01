@@ -70,29 +70,28 @@ use crate::{
     classify, glb,
 };
 
-/// Android's backend has one more slot, `set_half_rate`, right after `set_depth_bounds`
-/// (slot 27), so every later slot is one further on (a game's Android patch asserts it).
-const AFTER_27: usize = cfg!(target_os = "android") as usize;
-
 /// `sizeof(rsx_draw_backend)` in pointer slots, and the slots wrapped (checked against the
-/// C header by `_Static_assert`s in `rsx_draw_engine.c`).
-const SLOTS: usize = 55 + AFTER_27;
+/// C header by `_Static_assert`s in `crates/ctests/tests/rsx_layouts.rs`).
+const SLOTS: usize = 58;
 const SHUTDOWN: usize = 2;
 const PIPELINE_CREATE: usize = 16;
 const BIND_PIPELINE: usize = 19;
-const DRAW: usize = 28 + AFTER_27;
-const GEOM_UPLOAD: usize = 35 + AFTER_27;
-const GEOM_RELEASE: usize = 36 + AFTER_27;
-const DRAW_CACHED: usize = 37 + AFTER_27;
-const DRAW_CACHED_VI: usize = 39 + AFTER_27;
-const DRAW_CACHED_VI16: usize = 50 + AFTER_27;
+const DRAW: usize = 29;
+const GEOM_UPLOAD: usize = 36;
+const GEOM_RELEASE: usize = 37;
+const DRAW_CACHED: usize = 38;
+const DRAW_CACHED_VI: usize = 40;
+const DRAW_CACHED_VI16: usize = 51;
+/// Empty in the hook's table: a list sent by name alone has no indices to look at, so each comes with its
+/// bytes, by `draw_cached_vi16`.
+const DRAW_CACHED_KEPT16: usize = 57;
 const BIND_VS_CONSTANTS: usize = 20;
 const SET_VIEWPORT: usize = 24;
-const PRESENT: usize = 31 + AFTER_27;
-const BIND_VS_CONSTANTS_DELTA: usize = 38 + AFTER_27;
-const DRAW_CACHED_RANGES: usize = 52 + AFTER_27;
-const GEOM_FAILED: usize = 53 + AFTER_27;
-const GEOM_RESET: usize = 54 + AFTER_27;
+const PRESENT: usize = 32;
+const BIND_VS_CONSTANTS_DELTA: usize = 39;
+const DRAW_CACHED_RANGES: usize = 53;
+const GEOM_FAILED: usize = 54;
+const GEOM_RESET: usize = 55;
 
 /// `rsx_be_render_state` word indices.
 const RS_DEPTH_TEST: usize = 11;
@@ -896,6 +895,7 @@ pub unsafe extern "C" fn wrap(be: *const c_void) -> *const c_void {
     let realt: &'static Table = unsafe { &*be.cast::<Table>() };
     let _ = REAL.set(realt);
     let mut t = Box::new(Table(realt.0));
+    t.0[DRAW_CACHED_KEPT16] = 0;
     let virt_ok = cfg.virt.is_some()
         && realt.0[DRAW_CACHED_RANGES] != 0
         && realt.0[GEOM_UPLOAD] != 0
@@ -2261,7 +2261,7 @@ thread_local! {
 }
 
 /// Byte offset of `vp_posscale.w` in a block of `bytes`: the viewport transform's 8 floats
-/// end it (`rsx_draw_engine.c`), the scale's `w` the fourth.
+/// end it (the draw engine), the scale's `w` the fourth.
 const fn word_at(bytes: u32) -> Option<usize> {
     if bytes < 32 {
         None
@@ -2331,7 +2331,7 @@ unsafe extern "C" fn bind_vs_constants_delta(
     lo: u32,
     hi: u32,
 ) {
-    // `data` is the whole block from register 0 (rsx_draw_engine.c passes `g.vp_cb` and
+    // `data` is the whole block from register 0 (the draw engine passes `g.vp_cb` and
     // its full size); `lo..hi` only says which bytes changed.
     BLOCK.set((data as usize, bytes));
     note_constants(data, bytes, Some((lo, hi)));
@@ -2916,12 +2916,14 @@ mod tests {
         t.0[DRAW_CACHED] = f_cached as *const () as usize;
         t.0[DRAW_CACHED_VI] = f_vi as *const () as usize;
         t.0[DRAW_CACHED_VI16] = f_vi16 as *const () as usize;
+        t.0[DRAW_CACHED_KEPT16] = 1;
         t.0[BIND_VS_CONSTANTS] = f_consts as *const () as usize;
         t.0[BIND_VS_CONSTANTS_DELTA] = f_delta as *const () as usize;
         let t: &'static Table = Box::leak(Box::new(t));
         // SAFETY: a table that lives for the process.
         let w = unsafe { &*wrap(std::ptr::from_ref::<Table>(t).cast()).cast::<Table>() };
         assert!(!std::ptr::eq(w, t));
+        assert_eq!(w.0[DRAW_CACHED_KEPT16], 0);
         let call = |slot: usize| w.0[slot];
         let mut rs = [0u32; 32];
         rs[RS_DEPTH_TEST] = 1;

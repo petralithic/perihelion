@@ -14,7 +14,14 @@ pub mod fs;
 pub mod hle;
 pub mod hle_fast;
 pub mod image;
+pub mod memory;
 pub mod prx;
+pub(crate) mod reserve;
 pub mod start;
 pub mod sysprx;
 pub mod touched;
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
+pub mod view;

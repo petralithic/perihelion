@@ -23,9 +23,10 @@
  */
 
 /* The unit under test, compiled straight in: it is one small file whose only
- * dependency on the rest of the runtime is spu_ch_wake, stubbed below. */
-#include "../spu_coherency.c"
-#include "../../../tests/spu_ls_watch_fixture.h"
+ * dependency on the rest of the runtime is the Rust library. */
+#include "spu_coherency.h"
+extern void (*g_coh_write_hook)(uint32_t);
+extern unsigned long g_spu_coh_writes, g_spu_lr_raise, g_spu_coh_lines;
 
 /* The real PPU store and store-conditional path the hook lives in. */
 #include "../../ppu/ppu_memory.h"
@@ -49,11 +50,12 @@ void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width)
     (void)addr; (void)val; (void)width;
 }
 
-/* spu_channels.c's channel-stall wake. Counted, because "the event bit is set"
+/* the runtime's channel-stall wake. Counted, because "the event bit is set"
  * and "the parked host thread was told" are separate failures: the bit alone
  * wakes the SPU only on its next 10 ms re-poll. */
-static int g_wakes;
-void spu_ch_wake(spu_context* ctx) { (void)ctx; g_wakes++; }
+/* The runtime wakes each context whose reservation it ends, and counts them. */
+static unsigned long g_raised;
+#define g_wakes (g_spu_lr_raise - g_raised)
 
 /* ---------------------------------------------------------------------------
  * Harness
@@ -93,7 +95,7 @@ static spu_context g_spu_a;   /* 256 KB of local store each: not on the stack */
 static spu_context g_spu_b;
 
 /* What the SPU's GETLLAR does, minus the local-store copy: take the lock-line
- * lock, mark the line, record the reservation. Mirrors spu_channels.c's
+ * lock, mark the line, record the reservation. Mirrors the runtime's
  * MFC_GETLLAR_CMD case. */
 static void spu_getllar(spu_context* ctx, uint32_t ea)
 {
@@ -141,7 +143,7 @@ static void test_bitmap(void)
 static void test_ppu_store_raises_lr(void)
 {
     spu_reset(&g_spu_a, 0);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     unsigned long raised_before = g_spu_lr_raise;
 
     spu_getllar(&g_spu_a, LINE_A);
@@ -185,7 +187,7 @@ static void test_ppu_store_raises_lr(void)
 static void test_no_false_raise(void)
 {
     spu_reset(&g_spu_a, 0);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
 
     spu_getllar(&g_spu_a, LINE_A);
 
@@ -205,7 +207,7 @@ static void test_no_false_raise(void)
 
     TEST("an SPU that holds NO reservation is never notified");
     spu_reset(&g_spu_b, 1);            /* registered, but resv_valid = 0 */
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_write32(LINE_B + 8, 0x55555555u);
     CHECK_EQ_U32(g_spu_b.event_status, 0);
     CHECK(g_wakes == 0);
@@ -244,7 +246,7 @@ static void test_store_conditional(void)
     spu_getllar(&g_spu_a, LINE_A);
     vm_write32(LINE_A + 32, 0x1000u);          /* seed, drops the reservation */
     spu_getllar(&g_spu_a, LINE_A);             /* reserve again */
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
 
     TEST("a successful stwcx into a reserved line raises SPU_EVENT_LR");
     CHECK_EQ_U32(ppu_lwarx(&ppu, LINE_A + 32), 0x1000u);
@@ -258,14 +260,14 @@ static void test_store_conditional(void)
      * report: the SPU's line is untouched and its reservation still good. */
     spu_reset(&g_spu_a, 0);
     spu_getllar(&g_spu_a, LINE_A);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
 
     TEST("a failed stwcx raises nothing");
     ppu_lwarx(&ppu, LINE_A + 32);
     vm_write32(LINE_A + 64, 0x9999u);          /* elsewhere in the line */
     g_spu_a.event_status = 0;                  /* ignore that one */
     g_spu_a.resv_valid = 1;
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     ppu.reserve_value = 0xFFFFFFFFu;           /* now the compare cannot match */
     CHECK(ppu_stwcx(&ppu, LINE_A + 32, 0x2002u) == 0);
     CHECK_EQ_U32(g_spu_a.event_status, 0);
@@ -277,7 +279,7 @@ static void test_store_conditional(void)
     spu_getllar(&g_spu_a, LINE_A);
     vm_write64(LINE_A + 40, 0x0102030405060708ull);
     spu_getllar(&g_spu_a, LINE_A);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
 
     TEST("a successful stdcx into a reserved line raises SPU_EVENT_LR");
     CHECK(ppu_ldarx(&ppu, LINE_A + 40) == 0x0102030405060708ull);
@@ -302,7 +304,7 @@ static void test_block_stores(void)
     spu_reset(&g_spu_b, 1);
     spu_getllar(&g_spu_a, LINE_A);
     spu_getllar(&g_spu_b, LINE_B);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
 
     TEST("a memset spanning two reserved lines breaks both reservations");
     vm_memset(LINE_A + 100, 0x77, (LINE_B + 10) - (LINE_A + 100));
@@ -317,7 +319,7 @@ static void test_block_stores(void)
     TEST("a memcpy into a reserved line breaks it");
     spu_reset(&g_spu_a, 0);
     spu_getllar(&g_spu_a, LINE_C);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_memcpy_to(LINE_C + 120, buf, 16);       /* straddles into the next line */
     CHECK(vm_read8(LINE_C + 120) == 0x5Au);
     CHECK(vm_read8(LINE_C + 135) == 0x5Au);
@@ -328,7 +330,7 @@ static void test_block_stores(void)
     TEST("a block that touches no reserved line raises nothing");
     spu_reset(&g_spu_a, 0);
     spu_getllar(&g_spu_a, LINE_C);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_memcpy_to(LINE_D, buf, sizeof(buf));
     vm_memset(LINE_D, 0, 300);
     CHECK_EQ_U32(g_spu_a.event_status, 0);
@@ -356,7 +358,7 @@ static void test_many_contexts(void)
         spu_getllar(c[i], LINE_A);
     }
     TEST("same-value writes invalidate every registered context, beyond eight");
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_write32(LINE_A, vm_read32(LINE_A));
     for (unsigned i = 0; i < N; ++i) {
         CHECK(c[i]->resv_valid == 0);
@@ -369,7 +371,7 @@ static void test_many_contexts(void)
         spu_getllar(c[i], LINE_B);
     }
     uint32_t old = vm_read32(LINE_B);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_write32(LINE_B, old ^ 1u);
     vm_write32(LINE_B, old);
     for (unsigned i = 0; i < N; ++i) {
@@ -383,7 +385,7 @@ static void test_many_contexts(void)
         spu_getllar(c[i], LINE_C);
         if (i & 1) spu_coh_unregister(c[i]);
     }
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_write32(LINE_C, vm_read32(LINE_C));
     for (unsigned i = 0; i < N; ++i)
         CHECK(!!(c[i]->event_status & SPU_EVENT_LR) == !(i & 1));
@@ -392,7 +394,7 @@ static void test_many_contexts(void)
         c[i]->event_status = 0;
         spu_getllar(c[i], LINE_B);
     }
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_write32(LINE_B, vm_read32(LINE_B));
     CHECK(g_wakes == N);
     for (unsigned i = 0; i < N; ++i) {
@@ -400,7 +402,7 @@ static void test_many_contexts(void)
         spu_coh_unregister(c[i]);
         free(c[i]);
     }
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_write32(LINE_B, vm_read32(LINE_B));
     CHECK(g_wakes == 0);
     TEST("range cleanup removes adjacent entries without dropping other holders");
@@ -414,7 +416,7 @@ static void test_many_contexts(void)
     spu_getllar(&g_spu_a, LINE_A);
     spu_coh_forget_range((uintptr_t)range, (uintptr_t)(range + 3));
     free(range);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     vm_write32(LINE_A, vm_read32(LINE_A));
     CHECK(g_wakes == 1 && !g_spu_a.resv_valid);
     spu_coh_unregister(&g_spu_a);

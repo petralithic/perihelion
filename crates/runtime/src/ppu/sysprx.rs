@@ -260,33 +260,6 @@ fn get_thread_id(c: &mut PpuContext) {
     answer(c, OK);
 }
 
-/// Sizes of the memory blocks handed out, by id from [`FIRST_BLOCK`]: `sys_mmapper_search_and_map`
-/// (lv2 337) lays them out by size.
-static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-const FIRST_BLOCK: u32 = 0x1000;
-
-/// `sys_mmapper_allocate_memory(size, flags, id out)`: only an id, since the guest's memory is
-/// all there.
-fn allocate_memory(c: &mut PpuContext) {
-    let (size, out) = (c.arg32(0), c.arg32(2));
-    let mut blocks = lock(&BLOCKS);
-    #[allow(clippy::cast_possible_truncation, reason = "nowhere near 2^32 blocks")]
-    let id = FIRST_BLOCK + blocks.len() as u32;
-    blocks.push(size);
-    drop(blocks);
-    if out != 0 {
-        guest::w32(out, id);
-    }
-    answer(c, OK);
-}
-
-/// The size of memory block `id`, 0 for an unknown one.
-pub fn block_size(id: u32) -> u32 {
-    id.checked_sub(FIRST_BLOCK)
-        .and_then(|i| lock(&BLOCKS).get(i as usize).copied())
-        .unwrap_or(0)
-}
-
 /// `_sys_spu_image_import`: libsre loads the SPURS kernel with it.
 fn image_import(c: &mut PpuContext) {
     // It has always answered success; the image it leaves is empty when there was none.
@@ -360,7 +333,6 @@ handlers! {
     h_lwcond_signal_all = cond::signal_all;
     h_lwcond_wait = cond::wait;
     h_thread_id = get_thread_id;
-    h_allocate_memory = allocate_memory;
     h_image_import = image_import;
 }
 
@@ -374,7 +346,7 @@ unsafe extern "C" fn fast_unlock(c: *mut c_void) -> c_int {
     c_int::from(mutex::unlock_fast(unsafe { &mut *c.cast() }))
 }
 
-const HANDLERS: [(&CStr, hle::CtxFn); 22] = [
+const HANDLERS: [(&CStr, hle::CtxFn); 18] = [
     (c"sys_initialize_tls", h_tls),
     (c"sys_time_get_system_time", h_time),
     (c"sys_process_is_stack", h_is_stack),
@@ -391,10 +363,6 @@ const HANDLERS: [(&CStr, hle::CtxFn); 22] = [
     (c"sys_lwcond_signal_all", h_lwcond_signal_all),
     (c"sys_lwcond_wait", h_lwcond_wait),
     (c"sys_ppu_thread_get_id", h_thread_id),
-    (c"sys_mmapper_allocate_memory", h_allocate_memory),
-    (c"sys_mmapper_map_memory", h_ok),
-    (c"sys_mmapper_unmap_memory", h_ok),
-    (c"sys_mmapper_free_memory", h_ok),
     (c"_sys_spu_image_import", h_image_import),
     // Its number is known, not its name's hash.
     (c"_cellGcmInitBody", h_gcm_init),
@@ -459,6 +427,9 @@ pub mod ffi {
         }
         #[cfg(not(test))]
         {
+            for (name, f) in crate::lv2::memory::ffi::imports() {
+                hle::register_c_ctx(number(name), name, f);
+            }
             super::gcm::register();
             crate::libs::misc::avconf::avconf_register_ctx();
         }

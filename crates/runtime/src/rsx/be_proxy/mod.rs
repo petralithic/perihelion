@@ -16,10 +16,8 @@
 //!
 //! Readbacks, whose result the engine reads, run on the render thread itself after a sync
 //! (the ring drained and the worker asleep, so nothing else is in the backend). Pipeline
-//! creates are queued like other creates: the engine's program record, which it passes in C
-//! thread-locals, is copied into the record and set on the worker around the real call
-//! ([`prog_tls`]). Where that access is not implemented (x86-64, Windows) a create still runs
-//! here after a sync.
+//! creates are queued like other creates, with a copy of the engine's program record, which is set on
+//! the worker around the real call ([`prog_tls`]).
 //!
 //! Presents are throttled to two queued frames, and paced on the worker ([`pace`]).
 
@@ -27,12 +25,14 @@ pub mod backend;
 mod blocks;
 mod fallback;
 mod handles;
+pub(in crate::rsx) use handles::Fx;
 mod pace;
-mod prog_tls;
-mod ring;
+pub(crate) mod prog_tls;
+pub mod ring;
 mod shadow;
 mod worker;
 
+use crate::rsx::draw::geometry::ahead::wanted as geometry_thread_wanted;
 use backend::{Backend, Enum, MAX_COLOR_TARGETS, SamplerDesc};
 use handles::{KeyCache, Kind, Table, VirtualHandles};
 use pace::PaceCfg;
@@ -40,6 +40,7 @@ use ring::{Consumer, Producer, Shared};
 use shadow::{ShadowState, Targets, Unit};
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicI32, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -52,6 +53,9 @@ use worker::{Env, Replayer, WorkerStats, op, rec};
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static g_aph_present_pace: AtomicI32 = AtomicI32::new(-1);
+
+/// Where the geometry thread's handles begin.
+const GEOM_HANDLES: u32 = handles::MAX_V / 2;
 
 /// Presents queued behind the worker at most.
 const MAX_QUEUED_PRESENTS: i32 = 2;
@@ -112,6 +116,30 @@ struct Front {
     geom_seq: Box<[u16]>,
 }
 
+/// The geometry thread's half: what [`Front`] is to the render thread, for the geometry calls alone.
+struct Geom {
+    front: UnsafeCell<GeomFront>,
+    table: Backend,
+}
+
+struct GeomFront {
+    tx: Producer<'static>,
+    handles: VirtualHandles,
+    /// As [`Front::geom_seq`].
+    seq: Box<[u16]>,
+}
+
+/// What a geometry call works on, on either thread.
+struct Lane {
+    p: &'static Proxy,
+    tx: &'static mut Producer<'static>,
+    handles: &'static mut VirtualHandles,
+    seq: &'static mut [u16],
+}
+
+/// The consumers of the render thread's ring and of the geometry thread's.
+type Rings = (Consumer<'static>, Option<Consumer<'static>>);
+
 struct Proxy {
     real: Backend,
     /// Where the C table `real` was copied from: a second wrap of it gets the same proxy.
@@ -125,12 +153,14 @@ struct Proxy {
     /// Touched only on the render thread, which makes every call of the table but
     /// `texture_failed` (atomics) and `depth_reads_whole` (fixed).
     front: UnsafeCell<Front>,
-    /// The consumer while no worker runs, and the worker while one does.
-    rx: Mutex<Option<Consumer<'static>>>,
-    worker: Mutex<Option<JoinHandle<Consumer<'static>>>>,
+    /// None without a geometry thread. Its `front` is touched only on that thread.
+    geom: Option<Geom>,
+    /// The consumers while no worker runs, and the worker while one does.
+    rx: Mutex<Option<Rings>>,
+    worker: Mutex<Option<JoinHandle<Rings>>>,
 }
 
-// SAFETY: `front` is used only on the render thread (see the field); the rest is atomics,
+// SAFETY: each `front` is used only on its own thread (see the fields); the rest is atomics,
 // mutexes, immutable after construction, or the C backend table, which the worker and the
 // render thread never call at once (the render thread calls it only after a sync).
 unsafe impl Sync for Proxy {}
@@ -188,7 +218,7 @@ impl Proxy {
             .name("rsx backend".into())
             .stack_size(1 << 20)
             .spawn(move || {
-                worker_started();
+                started("rsx backend worker", c"rsx backend");
                 let now = || self.now_us();
                 let pace = || self.pace_cfg();
                 let env = Env {
@@ -200,7 +230,7 @@ impl Proxy {
                     pace_cfg: &pace,
                     spin: spin_count(),
                 };
-                Replayer::new().run(&mut rx, &env);
+                Replayer::new().run(&mut rx.0, rx.1.as_mut(), &env);
                 rx
             });
         eprintln!(
@@ -221,9 +251,9 @@ impl Proxy {
     }
 }
 
-/// Pause iterations before the idle worker sleeps: 3.6 us or 24 us of them, briefer under 16
-/// CPU threads, where the spin was 40% of the worker's time on a CPU the others need.
-fn spin_count() -> u32 {
+/// Pause iterations before the idle worker sleeps, where it doesn't nap instead: 3.6 us or 24 us of them,
+/// briefer under 16 CPU threads, where the spin was 40% of the worker's time on a CPU the others need.
+pub fn spin_count() -> u32 {
     unsafe extern "C" {
         fn aph_few_cpus() -> c_int;
         fn aph_spin_count(legacy: u32, ns: u32) -> u32;
@@ -238,10 +268,10 @@ fn spin_count() -> u32 {
     }
 }
 
-/// The worker names itself (and on Apple platforms takes its scheduling class) and says which
+/// The calling thread names itself (and on Apple platforms takes its scheduling class) and says which
 /// host thread it is.
 #[cold]
-fn worker_started() {
+pub fn started(what: &str, name: &CStr) {
     #[cfg(windows)]
     let tid = {
         unsafe extern "system" {
@@ -267,8 +297,8 @@ fn worker_started() {
         target_os = "android"
     )))]
     let tid = 0u64;
-    eprintln!("[hosttid] {tid} rsx backend worker");
-    crate::thread::thread_started(c"rsx backend");
+    eprintln!("[hosttid] {tid} {what}");
+    crate::thread::thread_started(name);
 }
 
 /// The proxy and its render-thread state, for a thunk.
@@ -279,6 +309,31 @@ fn px() -> (&'static Proxy, &'static mut Front) {
     // SAFETY: the thunks run on the render thread, one at a time, and none holds the borrow
     // past its return.
     (p, unsafe { p.front() })
+}
+
+/// The render thread's lane, or with `G` the geometry thread's.
+#[inline]
+fn lane<const G: bool>() -> Lane {
+    if !G {
+        let (p, f) = px();
+        return Lane {
+            p,
+            tx: &mut f.tx,
+            handles: &mut f.handles,
+            seq: &mut f.geom_seq,
+        };
+    }
+    let p = PROXY.get().expect("its table is in it");
+    let geom = p.geom.as_ref().expect("its table is in it");
+    // SAFETY: only the geometry thread calls through the table, one call at a time, and none holds
+    // the borrow past its return.
+    let f = unsafe { &mut *geom.front.get() };
+    Lane {
+        p,
+        tx: &mut f.tx,
+        handles: &mut f.handles,
+        seq: &mut f.seq,
+    }
 }
 
 fn bytes<'a, T>(p: *const T, n: usize) -> &'a [u8] {
@@ -563,10 +618,8 @@ unsafe extern "C" fn p_blit(
     1
 }
 
-/// Queued like any create where [`prog_tls`] reaches the engine's program record: a sync per
-/// new pipeline (round 6) stalled Android startup for seconds, with hundreds created before
-/// the first frame. Elsewhere on the render thread after a sync, the record being in C
-/// thread-locals the real backend reads on the calling thread.
+/// Queued like any create: a sync per new pipeline stalled Android's start for seconds, with hundreds
+/// made before the first frame. The engine's program record goes with it.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn p_pipe_create(
     _: *mut c_void,
@@ -583,41 +636,24 @@ unsafe extern "C" fn p_pipe_create(
     }
     let (p, f) = px();
     let Some(v) = f.handles.alloc() else { return 0 };
-    if prog_tls::QUEUED {
-        // SAFETY: the engine's record on this thread, set for this call.
-        let [inp, vpb, fpb] = unsafe { prog_tls::payloads(prog_tls::get()) };
-        // SAFETY: NUL-terminated shader texts, and the engine's structs of these sizes.
-        let (vs, ps) = unsafe { (CStr::from_ptr(vs), CStr::from_ptr(ps)) };
-        worker::PipeSrc {
-            vs: vs.to_bytes_with_nul(),
-            ps: ps.to_bytes_with_nul(),
-            inp,
-            vp: vpb,
-            fp: fpb,
-            rs: bytes(rs, prog_tls::RENDER_STATE),
-            layout: bytes(layout, prog_tls::LAYOUT_PLAN),
-            stride,
-            rt_fmt,
-            rt_count,
-        }
-        .push(&mut f.tx, v, p.cfg.stats);
-        return v;
+    // SAFETY: the engine's record on this thread, set for this call.
+    let [inp, vp, fp] = unsafe { prog_tls::payloads(prog_tls::get()) };
+    // SAFETY: NUL-terminated shader texts, and the engine's structs of these sizes.
+    let (vs, ps) = unsafe { (CStr::from_ptr(vs), CStr::from_ptr(ps)) };
+    worker::PipeSrc {
+        vs: vs.to_bytes_with_nul(),
+        ps: ps.to_bytes_with_nul(),
+        inp,
+        vp,
+        fp,
+        rs: bytes(rs, prog_tls::RENDER_STATE),
+        layout: bytes(layout, prog_tls::LAYOUT_PLAN),
+        stride,
+        rt_fmt,
+        rt_count,
     }
-    pipeline_create_here(p, f, v, || match p.real.pipeline_create {
-        // SAFETY: the real backend's create with the engine's arguments; the worker sleeps.
-        Some(c) => unsafe { c(p.real.user, vs, ps, rs, layout, stride, rt_fmt, rt_count) },
-        None => 0,
-    });
+    .push(&mut f.tx, v, p.cfg.stats);
     v
-}
-
-#[cold]
-#[inline(never)]
-fn pipeline_create_here(p: &Proxy, f: &mut Front, v: u32, create: impl FnOnce() -> u32) {
-    if p.running() {
-        p.sync(f);
-    }
-    p.handles.set(v, create());
 }
 
 unsafe extern "C" fn p_pipe_release(_: *mut c_void, pipe: u32) {
@@ -700,32 +736,29 @@ unsafe extern "C" fn p_ps_const(_: *mut c_void, data: *const c_void, n: u32) {
 /// already holds: they alone go into the ring.
 fn textures(vertex: bool, t: *const u32, s: *const SamplerDesc, mask: u32) {
     let (p, f) = px();
-    let mut units = [Unit::default(); 32];
-    let mut n = 0;
-    let mut m = mask;
-    while m != 0 {
-        let i = m.trailing_zeros() as usize;
-        // SAFETY: the engine's arrays hold every unit its mask names.
-        units[n] = unsafe {
-            Unit {
-                t: if t.is_null() { 0 } else { t.add(i).read() },
-                s: if s.is_null() {
-                    SamplerDesc::default()
-                } else {
-                    s.add(i).read()
-                },
-            }
-        };
-        n += 1;
-        m &= m - 1;
-    }
-    let units = &units[..n];
+    // SAFETY: the engine's arrays hold every unit its mask names.
+    let unit = |i| unsafe {
+        Unit {
+            t: if t.is_null() { 0 } else { t.add(i).read() },
+            s: if s.is_null() {
+                SamplerDesc::default()
+            } else {
+                s.add(i).read()
+            },
+        }
+    };
     if f.shadow
-        .textures(vertex, f.handles.generation, mask, units, !s.is_null())
+        .textures(vertex, f.handles.generation, mask, !s.is_null(), unit)
     {
-        // SAFETY: plain-data units, viewed as bytes.
-        let raw =
-            unsafe { std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), size_of_val(units)) };
+        // Not zeroed: that was a call for 768 bytes, for the two or three units of a draw.
+        let mut units = [const { MaybeUninit::<Unit>::uninit() }; 32];
+        let mut n = 0;
+        for i in shadow::bits(mask) {
+            units[n].write(unit(i));
+            n += 1;
+        }
+        // Plain data, viewed as bytes: the first `n`, which the loop wrote.
+        let raw = bytes(units.as_ptr().cast::<u8>(), n * size_of::<Unit>());
         let code = if vertex { op::BIND_VTEX } else { op::BIND_TEX };
         f.tx.push_with(code, [raw], |[units]| rec::Tex { mask, units }, p.cfg.stats);
     }
@@ -760,11 +793,16 @@ unsafe extern "C" fn p_stencil_ref(_: *mut c_void, r: u32) {
     }
 }
 
-/// Android's half-rate shading switch, in draw order.
-#[cfg(target_os = "android")]
 unsafe extern "C" fn p_half_rate(_: *mut c_void, on: u32) {
     let (p, f) = px();
-    f.tx.push(op::HALF_RATE, on, p.cfg.stats);
+    if f.shadow.half_rate(on) {
+        f.tx.push(op::HALF_RATE, on, p.cfg.stats);
+    }
+}
+
+unsafe extern "C" fn p_visibility(_: *mut c_void, what: u32, arg: u32) {
+    let (p, f) = px();
+    f.tx.push(op::VISIBILITY, [what, arg], p.cfg.stats);
 }
 
 unsafe extern "C" fn p_depth_bias(_: *mut c_void, units: f32, factor: f32) {
@@ -783,7 +821,7 @@ unsafe extern "C" fn p_blend_color(_: *mut c_void, rgba: *const f32) {
     }
 }
 
-unsafe extern "C" fn p_draw(
+unsafe extern "C" fn p_draw<const G: bool>(
     _: *mut c_void,
     topo: Enum,
     v: *const c_void,
@@ -792,10 +830,10 @@ unsafe extern "C" fn p_draw(
     idx: *const u32,
     icount: u32,
 ) {
-    let (p, f) = px();
+    let Lane { p, tx, .. } = lane::<G>();
     let vd = bytes(v, vcount as usize * stride as usize);
     let id = bytes(idx, icount as usize * 4);
-    f.tx.push_with(
+    tx.push_with(
         op::DRAW,
         [vd, id],
         |[v, i]| rec::Draw {
@@ -829,6 +867,11 @@ unsafe extern "C" fn p_clear_ds(_: *mut c_void, d: u32, flags: u32, depth: f32, 
         },
         p.cfg.stats,
     );
+}
+
+unsafe extern "C" fn p_put_scene(_: *mut c_void, colour: u32, depth: u32, w: u32, h: u32) {
+    let (p, f) = px();
+    f.tx.push(op::PUT_SCENE, [colour, depth, w, h], p.cfg.stats);
 }
 
 unsafe extern "C" fn p_present(_: *mut c_void, s: u32) {
@@ -871,7 +914,7 @@ fn stats_line(p: &Proxy, f: &mut Front) {
     let mb = s.bytes.swap(0, Relaxed) as f64 / 1_048_576.0;
     eprintln!(
         "[be-proxy] 240 presents in {:.2} s: worker busy {:.0}% ({cmds} cmds, {mb:.1} MB); front waited: sync {}x {:.1} ms, \
-         ring {}x {:.1} ms, throttle {}x {:.1} ms; blits failed {}",
+         ring {}x {:.1} ms, throttle {}x {:.1} ms; blits failed {}; waited for geometry {}x {:.1} ms",
         span as f64 / 1e6,
         100.0 * busy as f64 / span as f64,
         f.syncs.0,
@@ -881,6 +924,8 @@ fn stats_line(p: &Proxy, f: &mut Front) {
         f.throttles.0,
         f.throttles.1 as f64 / 1e3,
         s.blit_fails.load(Relaxed),
+        s.geom_waits.swap(0, Relaxed),
+        s.geom_us.swap(0, Relaxed) as f64 / 1e3,
     );
     f.syncs = (0, 0);
     f.throttles = (0, 0);
@@ -918,22 +963,27 @@ unsafe extern "C" fn p_readback(
     })
 }
 
-unsafe extern "C" fn p_geom_upload(
+unsafe extern "C" fn p_geom_upload<const G: bool>(
     _: *mut c_void,
     v: *const c_void,
     vbytes: u32,
     idx: *const u32,
     ibytes: u32,
 ) -> u32 {
-    let (p, f) = px();
-    let Some(gv) = f.handles.alloc() else {
+    let Lane {
+        p,
+        tx,
+        handles,
+        seq,
+    } = lane::<G>();
+    let Some(gv) = handles.alloc() else {
         return 0;
     };
-    let seq = &mut f.geom_seq[gv as usize];
+    let seq = &mut seq[gv as usize];
     *seq = seq.wrapping_add(1).max(1);
     let seq = *seq;
     let (vd, id) = (bytes(v, vbytes as usize), bytes(idx, ibytes as usize));
-    f.tx.push_with(
+    tx.push_with(
         op::GEOM_UPLOAD,
         [vd, id],
         |[vtx, idx]| rec::Geom {
@@ -947,19 +997,25 @@ unsafe extern "C" fn p_geom_upload(
     gv
 }
 
-unsafe extern "C" fn p_geom_release(_: *mut c_void, g: u32) {
-    release(op::GEOM_RELEASE, g, false);
+unsafe extern "C" fn p_geom_release<const G: bool>(_: *mut c_void, g: u32) {
+    if g == 0 {
+        return;
+    }
+    let Lane { p, tx, handles, .. } = lane::<G>();
+    tx.push(op::GEOM_RELEASE, g, p.cfg.stats);
+    handles.free(g);
 }
 
 /// Nonzero when `g` has no GPU block: its upload was refused, or the real backend evicted or
 /// reset it. An upload still queued answers 0 (it may yet land); the sequence check keeps a
-/// recycled handle from answering with the previous object's result. Render thread only.
-unsafe extern "C" fn p_geom_failed(_: *mut c_void, g: u32) -> c_int {
-    let (p, f) = px();
+/// recycled handle from answering with the previous object's result. Only the thread whose the
+/// handle is.
+unsafe extern "C" fn p_geom_failed<const G: bool>(_: *mut c_void, g: u32) -> c_int {
+    let Lane { p, seq, .. } = lane::<G>();
     if g == 0 || g >= handles::MAX_V {
         return 1;
     }
-    if p.handles.done(g) != f.geom_seq[g as usize] {
+    if p.handles.done(g) != seq[g as usize] {
         return 0;
     }
     if p.handles.failed(g) {
@@ -974,12 +1030,12 @@ unsafe extern "C" fn p_geom_failed(_: *mut c_void, g: u32) -> c_int {
 }
 
 /// Every cached block dropped, ordered after the draws queued before it.
-unsafe extern "C" fn p_geom_reset(_: *mut c_void) {
-    let (p, f) = px();
-    f.tx.push(op::GEOM_RESET, 0u32, p.cfg.stats);
+unsafe extern "C" fn p_geom_reset<const G: bool>(_: *mut c_void) {
+    let Lane { p, tx, .. } = lane::<G>();
+    tx.push(op::GEOM_RESET, 0u32, p.cfg.stats);
 }
 
-unsafe extern "C" fn p_draw_cached(
+unsafe extern "C" fn p_draw_cached<const G: bool>(
     _: *mut c_void,
     topo: Enum,
     geom: u32,
@@ -987,8 +1043,8 @@ unsafe extern "C" fn p_draw_cached(
     stride: u32,
     icount: u32,
 ) {
-    let (p, f) = px();
-    f.tx.push(
+    let Lane { p, tx, .. } = lane::<G>();
+    tx.push(
         op::DRAW_CACHED,
         rec::DrawCached {
             topo,
@@ -1002,7 +1058,7 @@ unsafe extern "C" fn p_draw_cached(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn p_draw_cached_vi(
+unsafe extern "C" fn p_draw_cached_vi<const G: bool>(
     _: *mut c_void,
     topo: Enum,
     geom: u32,
@@ -1012,9 +1068,9 @@ unsafe extern "C" fn p_draw_cached_vi(
     icount: u32,
     vofs: c_int,
 ) {
-    let (p, f) = px();
+    let Lane { p, tx, .. } = lane::<G>();
     let d = bytes(idx, icount as usize * 4);
-    f.tx.push_with(
+    tx.push_with(
         op::DRAW_CACHED_VI,
         [d],
         |[i]| rec::DrawCachedVi {
@@ -1032,7 +1088,7 @@ unsafe extern "C" fn p_draw_cached_vi(
 
 /// The guest's big-endian indices go into the ring as they are (2 bytes each): the worker's
 /// backend swaps them as it copies them into its own buffer.
-unsafe extern "C" fn p_draw_cached_vi16(
+unsafe extern "C" fn p_draw_cached_vi16<const G: bool>(
     _: *mut c_void,
     geom: u32,
     vcount: u32,
@@ -1041,9 +1097,9 @@ unsafe extern "C" fn p_draw_cached_vi16(
     icount: u32,
     vofs: c_int,
 ) {
-    let (p, f) = px();
+    let Lane { p, tx, .. } = lane::<G>();
     let d = bytes(be, icount as usize * 2);
-    f.tx.push_with(
+    tx.push_with(
         op::DRAW_CACHED_VI16,
         [d],
         |[i]| rec::DrawCachedVi16 {
@@ -1058,9 +1114,40 @@ unsafe extern "C" fn p_draw_cached_vi16(
     );
 }
 
+/// The guest's indices once, and then the list's name alone. The list is the worker's to know: null.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn p_draw_cached_kept16<const G: bool>(
+    _: *mut c_void,
+    geom: u32,
+    vcount: u32,
+    stride: u32,
+    be: *const u8,
+    icount: u32,
+    vofs: c_int,
+    list: u32,
+) -> *const u8 {
+    let Lane { p, tx, .. } = lane::<G>();
+    let sent = if be.is_null() { 0 } else { icount as usize * 2 };
+    tx.push_with(
+        op::DRAW_CACHED_KEPT16,
+        [bytes(be, sent)],
+        |[i]| rec::DrawCachedKept16 {
+            geom,
+            vcount,
+            stride,
+            icount,
+            vofs,
+            list,
+            i,
+        },
+        p.cfg.stats,
+    );
+    std::ptr::null()
+}
+
 /// Virtualized geometry's cluster cut: the ranges go into the ring with the record (the
 /// caller's array lives for the call only).
-unsafe extern "C" fn p_draw_cached_ranges(
+unsafe extern "C" fn p_draw_cached_ranges<const G: bool>(
     _: *mut c_void,
     geom: u32,
     vcount: u32,
@@ -1071,9 +1158,9 @@ unsafe extern "C" fn p_draw_cached_ranges(
     if ranges.is_null() || nranges == 0 || nranges > u32::MAX / 8 {
         return;
     }
-    let (p, f) = px();
+    let Lane { p, tx, .. } = lane::<G>();
     let d = bytes(ranges, nranges as usize * 8);
-    f.tx.push_with(
+    tx.push_with(
         op::DRAW_CACHED_RANGES,
         [d],
         |[r]| rec::DrawCachedRanges {
@@ -1116,29 +1203,103 @@ fn table(real: &Backend) -> Backend {
         set_viewport: Some(p_viewport),
         set_scissor: Some(p_scissor),
         set_stencil_ref: Some(p_stencil_ref),
-        #[cfg(target_os = "android")]
         set_half_rate: real.set_half_rate.map(|_| p_half_rate as _),
-        draw: Some(p_draw),
+        draw: Some(p_draw::<false>),
         clear_color: Some(p_clear_color),
         clear_depth_stencil: Some(p_clear_ds),
         present: Some(p_present),
         readback: real.readback.map(|_| p_readback as _),
         depth_snapshot_sized: real.depth_snapshot_sized.map(|_| p_dsnap_sized as _),
         depth_reads_whole: real.depth_reads_whole.map(|_| p_depth_reads_whole as _),
-        geom_upload: real.geom_upload.map(|_| p_geom_upload as _),
-        geom_release: real.geom_release.map(|_| p_geom_release as _),
-        draw_cached: real.draw_cached.map(|_| p_draw_cached as _),
-        draw_cached_vi: real.draw_cached_vi.map(|_| p_draw_cached_vi as _),
-        draw_cached_vi16: real.draw_cached_vi16.map(|_| p_draw_cached_vi16 as _),
+        geom_upload: real.geom_upload.map(|_| p_geom_upload::<false> as _),
+        geom_release: real.geom_release.map(|_| p_geom_release::<false> as _),
+        draw_cached: real.draw_cached.map(|_| p_draw_cached::<false> as _),
+        draw_cached_vi: real.draw_cached_vi.map(|_| p_draw_cached_vi::<false> as _),
+        draw_cached_vi16: real
+            .draw_cached_vi16
+            .map(|_| p_draw_cached_vi16::<false> as _),
+        draw_cached_kept16: real
+            .draw_cached_kept16
+            .map(|_| p_draw_cached_kept16::<false> as _),
         bind_vs_constants_delta: Some(p_vs_delta),
         set_depth_bias: real.set_depth_bias.map(|_| p_depth_bias as _),
         set_blend_color: real.set_blend_color.map(|_| p_blend_color as _),
         texture_maps: real.texture_maps.map(|_| p_tex_maps as _),
-        draw_cached_ranges: real.draw_cached_ranges.map(|_| p_draw_cached_ranges as _),
-        geom_failed: real.geom_upload.map(|_| p_geom_failed as _),
-        geom_reset: real.geom_reset.map(|_| p_geom_reset as _),
+        draw_cached_ranges: real
+            .draw_cached_ranges
+            .map(|_| p_draw_cached_ranges::<false> as _),
+        geom_failed: real.geom_upload.map(|_| p_geom_failed::<false> as _),
+        geom_reset: real.geom_reset.map(|_| p_geom_reset::<false> as _),
+        visibility: real.visibility.map(|_| p_visibility as _),
+        put_scene: real.put_scene.map(|_| p_put_scene as _),
         ..Backend::EMPTY
     }
+}
+
+/// What the geometry thread calls of it.
+fn geometry(real: &Backend) -> Backend {
+    Backend {
+        draw: Some(p_draw::<true>),
+        geom_upload: real.geom_upload.map(|_| p_geom_upload::<true> as _),
+        geom_release: real.geom_release.map(|_| p_geom_release::<true> as _),
+        draw_cached: real.draw_cached.map(|_| p_draw_cached::<true> as _),
+        draw_cached_vi: real.draw_cached_vi.map(|_| p_draw_cached_vi::<true> as _),
+        draw_cached_vi16: real
+            .draw_cached_vi16
+            .map(|_| p_draw_cached_vi16::<true> as _),
+        draw_cached_kept16: real
+            .draw_cached_kept16
+            .map(|_| p_draw_cached_kept16::<true> as _),
+        draw_cached_ranges: real
+            .draw_cached_ranges
+            .map(|_| p_draw_cached_ranges::<true> as _),
+        geom_failed: real.geom_upload.map(|_| p_geom_failed::<true> as _),
+        geom_reset: real.geom_reset.map(|_| p_geom_reset::<true> as _),
+        ..Backend::EMPTY
+    }
+}
+
+/// Whether there is a [`geometry_table`] for an engine that draws through `be`.
+pub fn takes_geometry(be: &Backend) -> bool {
+    (PROXY.get()).is_some_and(|p| p.geom.is_some() && std::ptr::eq(be, &raw const p.table))
+}
+
+/// What the geometry thread draws through. Its own to call, and only after [`takes_geometry`].
+pub fn geometry_table() -> &'static Backend {
+    let p = PROXY.get().expect("it takes geometry");
+    &p.geom.as_ref().expect("it takes geometry").table
+}
+
+/// Has `f` called before each publish of the render thread's queue. On that thread.
+pub fn publish_first(f: fn()) {
+    if PROXY.get().is_some() {
+        px().1.tx.before = Some(f);
+    }
+}
+
+/// Publishes what the render thread has queued. On that thread.
+pub fn publish() {
+    if PROXY.get().is_some() {
+        px().1.tx.publish();
+    }
+}
+
+/// Here the backend goes on with what the geometry thread has for it, up to its [`geom_end`]. On the
+/// render thread, with a [`geometry_table`].
+pub fn geom_turn() {
+    let (p, f) = px();
+    f.tx.push(op::GEOM_TURN, 0u32, p.cfg.stats);
+}
+
+/// The end of a turn, on the geometry thread.
+pub fn geom_end() {
+    let Lane { p, tx, .. } = lane::<true>();
+    tx.push(op::GEOM_END, 0u32, p.cfg.stats);
+}
+
+/// Publishes what the geometry thread has queued. On that thread.
+pub fn geom_publish() {
+    lane::<true>().tx.publish();
 }
 
 /// `const rsx_draw_backend* rsx_be_proxy_wrap(const rsx_draw_backend* real)`: unless
@@ -1182,6 +1343,23 @@ pub unsafe extern "C" fn rsx_be_proxy_wrap(real: *const Backend) -> *const Backe
     if let Some(n) = env("APH_PX_PUB_CMDS").and_then(|e| e.trim().parse().ok()) {
         tx.set_pub_cmds(n);
     }
+    let shared_geom = (geometry_thread_wanted() && real_t.geom_upload.is_some())
+        .then(|| Shared::new(ring_bytes(None)))
+        .flatten()
+        .map(|s| &*Box::leak(Box::new(s)));
+    let (geom, geom_rx) = match shared_geom {
+        None => (None, None),
+        Some(s) => {
+            let (tx, rx) = s.split();
+            let front = UnsafeCell::new(GeomFront {
+                tx,
+                handles: VirtualHandles::between(GEOM_HANDLES, handles::MAX_V),
+                seq: vec![0; handles::MAX_V as usize].into_boxed_slice(),
+            });
+            let table = geometry(&real_t);
+            (Some(Geom { front, table }), Some(rx))
+        }
+    };
     let proxy = PROXY.get_or_init(|| Proxy {
         real: real_t,
         real_at: real as usize,
@@ -1193,7 +1371,11 @@ pub unsafe extern "C" fn rsx_be_proxy_wrap(real: *const Backend) -> *const Backe
         clock: Instant::now(),
         front: UnsafeCell::new(Front {
             tx,
-            handles: VirtualHandles::default(),
+            handles: if geom.is_some() {
+                VirtualHandles::between(1, GEOM_HANDLES)
+            } else {
+                VirtualHandles::default()
+            },
             keys: KeyCache::default(),
             shadow: ShadowState::default(),
             syncs: (0, 0),
@@ -1202,7 +1384,8 @@ pub unsafe extern "C" fn rsx_be_proxy_wrap(real: *const Backend) -> *const Backe
             last_line: None,
             geom_seq: vec![0; handles::MAX_V as usize].into_boxed_slice(),
         }),
-        rx: Mutex::new(Some(rx)),
+        geom,
+        rx: Mutex::new(Some((rx, geom_rx))),
         worker: Mutex::new(None),
     });
     eprintln!("[be-proxy] the draw backend runs on its own thread (RSX_BACKEND_THREAD)");

@@ -87,10 +87,23 @@ impl Reports {
         self.dma.store(DMA_LOCAL, Relaxed);
     }
 
-    /// `NV4097_GET_REPORT`: `word` is the kind of report above a 24-bit offset, `stamp` the time
-    /// after the last one. Only the walker's thread calls it.
+    /// [`Self::write_at`] where the last `SET_CONTEXT_DMA_REPORT` says.
+    #[cfg(test)]
     pub fn write(
         &self,
+        word: u32,
+        stamp: impl Fn(u64) -> u64,
+        io_to_ea: impl Fn(u32) -> Option<u32>,
+    ) {
+        self.write_at(self.dma.load(Relaxed), word, stamp, io_to_ea);
+    }
+
+    /// `NV4097_GET_REPORT`: `word` is the kind of report above a 24-bit offset, `stamp` the time
+    /// after the last one. One thread calls it: the walker's, or the geometry thread when there is
+    /// one.
+    pub fn write_at(
+        &self,
+        dma: u32,
         word: u32,
         stamp: impl Fn(u64) -> u64,
         io_to_ea: impl Fn(u32) -> Option<u32>,
@@ -101,7 +114,6 @@ impl Reports {
         let value: u32 = if kind == 1 { 0xFFFF } else { 0 };
         let time = stamp(self.last.load(Relaxed));
         self.last.store(time, Relaxed);
-        let dma = self.dma.load(Relaxed);
         if first(&LOGS, 6) {
             println!("[GET_REPORT] type={kind} off=0x{offset:X} dma=0x{dma:08X}");
         }

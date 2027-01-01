@@ -1,0 +1,26 @@
+[package]
+name = "perihelion-upscale-fsr"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+description = "AMD FSR as an upscale-link library: loads AMD's own amd_fidelityfx_vk.dll, or another with its interface"
+
+[lib]
+name = "upscale_fsr"
+crate-type = ["cdylib"]
+
+[dependencies]
+ash = "0.38"
+libloading = "0.8"
+upscale-common = { path = "../upscale-common" }
+upscale-link = { path = "../upscale-link" }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cast_possible_truncation = { level = "allow", priority = 0 }   # small counts and sizes
+doc_markdown = "allow"   # FidelityFX is a name
+
+[lints.cargo]
+unused_dependencies = "warn"

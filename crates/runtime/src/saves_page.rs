@@ -1,6 +1,8 @@
 //! The in-game menu's Saves page: save sync's status, Sync now, and pairing with another
 //! device: one on the same network, by comparing three words, or any other by a one-time code
-//! (shown here, or the other device's entered).
+//! (shown here, or the other device's entered). A game whose devices pair by themselves
+//! ([`DevicesHost`]) also has its question answered here (is that device yours?), and its paired
+//! devices listed and removed.
 //!
 //! Game-agnostic. What syncing and pairing do belongs to the game's side, a [`SyncHost`]
 //! registered with [`set_host`] from Rust or `rsx_host_ui_set_sync` from C; with none, the page
@@ -140,10 +142,49 @@ pub trait NearbyHost: Send + Sync {
     fn stop(&self);
 }
 
+/// The paired devices, and pairing by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Devices {
+    /// Devices on one network pair by themselves.
+    pub auto: bool,
+    /// A device that has saves too, id and name: is it the player's?
+    pub ask: Option<(String, String)>,
+    /// Id and name.
+    pub paired: Vec<(String, String)>,
+}
+
+/// The paired devices of a game whose devices pair by themselves on one network. Calls come from
+/// the page's own threads.
+pub trait DevicesHost: Send + Sync {
+    /// Read every few seconds while the page is up, so no network here.
+    fn read(&self) -> Devices;
+    /// Whether device `id`, the one [`Devices::ask`] named, is the player's.
+    fn answer(&self, id: &str, yes: bool);
+    /// Unpairs device `id`.
+    ///
+    /// # Errors
+    /// Why it couldn't.
+    fn remove(&self, id: &str) -> Result<(), String>;
+    /// Turns pairing by itself on or off.
+    ///
+    /// # Errors
+    /// Why it couldn't.
+    fn set_auto(&self, on: bool) -> Result<(), String>;
+    /// Something to tell the player now, in the game or the menu, once: one or two lines.
+    fn notice(&self) -> Option<String>;
+}
+
+/// How often [`DevicesHost::notice`] is asked.
+const NOTICE_EVERY: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Status, Sync now and the two ways to pair.
     Main,
+    /// The paired devices, and whether new ones pair by themselves.
+    Devices,
+    /// Whether to remove the chosen one.
+    Remove,
     /// The devices on this network, and the words to compare.
     Near,
     /// This device's code on screen, waiting for the other device.
@@ -154,7 +195,16 @@ enum Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
+    /// The device asked about is the player's, or not.
+    Mine,
+    NotMine,
     SyncNow,
+    Devices,
+    /// Remove the paired device at this place in the list.
+    Paired(usize),
+    Auto,
+    Remove,
+    Keep,
     Nearby,
     /// The device at this place in the list.
     Device(usize),
@@ -173,7 +223,14 @@ enum Row {
 impl Row {
     const fn label(self) -> &'static str {
         match self {
+            Self::Mine => "Yes, it's mine",
+            Self::NotMine => "No, it isn't mine",
             Self::SyncNow => "Sync now",
+            Self::Devices => "Paired devices",
+            Self::Paired(_) => "Remove a device",
+            Self::Auto => "Pair by itself on this network",
+            Self::Remove => "Remove it",
+            Self::Keep => "Keep it",
             Self::Nearby => "Pair a device on this network",
             Self::Device(_) => "Device",
             Self::Match => "Yes, the words match",
@@ -198,6 +255,11 @@ pub const PASTE: u32 = 2;
 struct Inner {
     host: Option<Arc<dyn SyncHost>>,
     nearby: Option<Arc<dyn NearbyHost>>,
+    devices: Option<Arc<dyn DevicesHost>>,
+    /// The paired devices as last read.
+    known: Devices,
+    /// The paired device being removed, id and name.
+    removing: (String, String),
     /// The devices on this network as last read.
     look: Look,
     /// When the question in `look` came up.
@@ -292,10 +354,26 @@ impl Inner {
             return Vec::new();
         }
         match self.mode {
-            Mode::Main if self.nearby.is_some() => {
-                vec![Row::SyncNow, Row::Nearby, Row::ShowCode, Row::EnterCode]
+            Mode::Main => {
+                let mut rows = Vec::new();
+                if self.known.ask.is_some() {
+                    rows.extend([Row::Mine, Row::NotMine]);
+                }
+                rows.push(Row::SyncNow);
+                if self.nearby.is_some() {
+                    rows.push(Row::Nearby);
+                }
+                rows.extend([Row::ShowCode, Row::EnterCode]);
+                if self.devices.is_some() {
+                    rows.push(Row::Devices);
+                }
+                rows
             }
-            Mode::Main => vec![Row::SyncNow, Row::ShowCode, Row::EnterCode],
+            Mode::Devices => (0..self.known.paired.len())
+                .map(Row::Paired)
+                .chain([Row::Auto, Row::Back])
+                .collect(),
+            Mode::Remove => vec![Row::Remove, Row::Keep],
             Mode::Near => match self.look.step {
                 Near::Asking { agreed: false, .. } => vec![Row::Match, Row::NoMatch],
                 Near::Looking | Near::Failed(_) => (0..self.look.devices.len())
@@ -312,9 +390,39 @@ impl Inner {
     fn label(&self, row: Row) -> String {
         match row {
             Row::Device(i) => self.look.devices.get(i).map(|d| d.1.clone()),
+            Row::Paired(i) => self.known.paired.get(i).map(|d| format!("Remove {}", d.1)),
+            Row::Auto => {
+                let state = if self.known.auto { "on" } else { "off" };
+                Some(format!("{}: {state}", row.label()))
+            }
             _ => None,
         }
         .unwrap_or_else(|| row.label().to_owned())
+    }
+
+    /// Takes in the paired devices, keeping the selection on what it was on: a press on its way
+    /// can't answer a question that just came up.
+    fn read(&mut self, known: Devices) {
+        if known == self.known {
+            return;
+        }
+        let was = self.rows().get(self.sel).copied();
+        let id = match was {
+            Some(Row::Paired(i)) => self.known.paired.get(i).map(|d| d.0.clone()),
+            _ => None,
+        };
+        self.known = known;
+        let rows = self.rows();
+        let now = id.map_or(was, |id| {
+            let at = self.known.paired.iter().position(|d| d.0 == id);
+            at.map(Row::Paired)
+        });
+        self.sel = rows
+            .iter()
+            .position(|r| Some(*r) == now)
+            // What it was on is gone: the last row changes nothing.
+            .unwrap_or_else(|| rows.len().saturating_sub(1));
+        self.hit_y.clear();
     }
 
     /// Takes in what the network look found, keeping the selection on the device it was on.
@@ -351,13 +459,14 @@ impl Inner {
         self.asked_at.elapsed() >= READ
     }
 
-    /// The words a press on `row` answers about, read with the row under one lock: none when it
-    /// answers nothing (yet).
+    /// What a press on `row` answers about, read with the row under one lock: the words, or the
+    /// id of the device asked about. None when it answers nothing (yet).
     fn answers(&self, row: Option<Row>) -> Option<String> {
-        let (_, words) = self.look.question()?;
+        let words = || Some(self.look.question()?.1.to_owned());
         match row? {
-            Row::Match if self.yes_counts() => Some(words.to_owned()),
-            Row::NoMatch => Some(words.to_owned()),
+            Row::Match if self.yes_counts() => words(),
+            Row::NoMatch => words(),
+            Row::Mine | Row::NotMine => Some(self.known.ask.as_ref()?.0.clone()),
             _ => None,
         }
     }
@@ -386,6 +495,9 @@ impl Page {
         Self(Arc::new(Mutex::new(Inner {
             host: None,
             nearby: None,
+            devices: None,
+            known: Devices::default(),
+            removing: Default::default(),
             look: Look::default(),
             asked_at: Instant::now(),
             drawn_at: Instant::now(),
@@ -434,6 +546,67 @@ impl Page {
         s.nearby = nearby;
     }
 
+    /// Sets (or clears) the paired devices. Their notices go up as the menu's notes from now on.
+    pub fn set_devices(&self, devices: Option<Arc<dyn DevicesHost>>) {
+        {
+            let mut s = lock(&self.0);
+            if matches!(s.mode, Mode::Devices | Mode::Remove) {
+                s.go(Mode::Main);
+            }
+            s.read(Devices::default());
+            s.devices.clone_from(&devices);
+            s.status_at = None;
+        }
+        let Some(devices) = devices else { return };
+        let page = Arc::downgrade(&self.0);
+        let watch = move || {
+            loop {
+                std::thread::sleep(NOTICE_EVERY);
+                // Until the page has other devices.
+                let ours = page.upgrade().is_some_and(|p| {
+                    let s = lock(&p);
+                    s.devices.as_ref().is_some_and(|d| Arc::ptr_eq(d, &devices))
+                });
+                if !ours {
+                    return;
+                }
+                if let Some(text) = devices.notice() {
+                    let (a, b) = text.split_once('\n').unwrap_or((&text, ""));
+                    crate::host_overlays::show(crate::host_present::Notice {
+                        head: "Save sync".to_owned(),
+                        l1: a.to_owned(),
+                        l2: b.to_owned(),
+                    });
+                }
+            }
+        };
+        let started = std::thread::Builder::new()
+            .name("saves-notices".to_owned())
+            .spawn(watch);
+        if let Err(e) = started {
+            eprintln!("[saves] no notices: {e}");
+        }
+    }
+
+    /// Runs `job` with the paired devices on a thread of its own; what goes wrong is the note.
+    fn with_devices(
+        &self,
+        busy: &'static str,
+        job: impl FnOnce(&dyn DevicesHost) -> Result<String, String> + Send + 'static,
+    ) {
+        let Some(devices) = lock(&self.0).devices.clone() else {
+            return;
+        };
+        self.spawn(
+            busy,
+            move |_, _| (job(devices.as_ref()), devices.read()),
+            |s, (said, known)| {
+                s.note = said.unwrap_or_else(|e| e);
+                s.read(known);
+            },
+        );
+    }
+
     /// Runs `job` with the host on a thread of its own; `done` then applies its result to the
     /// page unless the host changed meanwhile.
     fn spawn<T: Send + 'static>(
@@ -472,7 +645,8 @@ impl Page {
         }
     }
 
-    /// Does what `row` says; `words` are the ones it answers about ([`Inner::answers`]).
+    /// Does what `row` says; `words` are what it answers about ([`Inner::answers`]).
+    #[allow(clippy::too_many_lines, reason = "one match over every row")]
     fn activate(&self, row: Row, words: Option<&str>) -> u32 {
         match row {
             Row::SyncNow => self.spawn(
@@ -480,6 +654,55 @@ impl Page {
                 |h, _| h.sync_now(),
                 |s, lines| s.note = sync_note(&lines),
             ),
+            Row::Mine | Row::NotMine => {
+                let yes = row == Row::Mine;
+                if let Some(id) = words.map(str::to_owned) {
+                    self.with_devices("One moment...", move |d| {
+                        d.answer(&id, yes);
+                        Ok(if yes {
+                            "It pairs once the other device says yes too.".to_owned()
+                        } else {
+                            "It won't be paired.".to_owned()
+                        })
+                    });
+                }
+            }
+            Row::Devices => {
+                let mut s = lock(&self.0);
+                s.note.clear();
+                s.go(Mode::Devices);
+                // On Back, so a second press removes and changes nothing.
+                s.sel = s.rows().len() - 1;
+            }
+            Row::Paired(i) => {
+                let mut s = lock(&self.0);
+                if let Some(d) = s.known.paired.get(i).cloned() {
+                    s.removing = d;
+                    s.note.clear();
+                    s.go(Mode::Remove);
+                    s.sel = 1;
+                }
+            }
+            Row::Remove => {
+                let (id, name) = {
+                    let mut s = lock(&self.0);
+                    s.go(Mode::Devices);
+                    s.removing.clone()
+                };
+                self.with_devices("Removing...", move |d| {
+                    d.remove(&id)?;
+                    Ok(format!(
+                        "{name} is removed. It keeps the saves it has, and won't pair by itself again."
+                    ))
+                });
+            }
+            Row::Keep => lock(&self.0).go(Mode::Devices),
+            Row::Auto => {
+                let on = !lock(&self.0).known.auto;
+                self.with_devices("One moment...", move |d| {
+                    d.set_auto(on).map(|()| String::new())
+                });
+            }
             Row::Nearby => self.pair_nearby(),
             Row::Device(i) => {
                 let (nearby, id) = {
@@ -654,7 +877,12 @@ impl Page {
             // Release pairs with the waiting thread's Acquire load.
             s.cancel.store(true, Ordering::Release);
         }
-        s.go(Mode::Main);
+        let up = if s.mode == Mode::Remove {
+            Mode::Devices
+        } else {
+            Mode::Main
+        };
+        s.go(up);
     }
 
     /// One input event while the page is up. Returns [`USED`] when it was the page's (the rest,
@@ -802,25 +1030,30 @@ impl Page {
 
     /// Reads the status lines again on a thread of their own when they are old.
     fn refresh_status(&self) {
-        let (host, generation) = {
+        let (host, devices, generation) = {
             let mut s = lock(&self.0);
             let fresh = s.status_at.is_some_and(|t| t.elapsed() < STATUS_EVERY);
             let Some(host) = s.host.clone().filter(|_| !fresh && !s.status_busy) else {
                 return;
             };
             s.status_busy = true;
-            (host, s.generation)
+            (host, s.devices.clone(), s.generation)
         };
         let page = self.0.clone();
         let started = std::thread::Builder::new()
             .name("saves-status".to_owned())
             .spawn(move || {
                 let status = host.status();
+                let known = devices.as_ref().map(|d| d.read());
                 let mut s = lock(&page);
                 s.status_busy = false;
                 if s.generation == generation {
                     s.status = status;
                     s.status_at = Some(Instant::now());
+                    // While a job runs it reads them itself, after its change.
+                    if let Some(known) = known.filter(|_| s.busy.is_none()) {
+                        s.read(known);
+                    }
                 }
             });
         if started.is_err() {
@@ -901,7 +1134,44 @@ impl Page {
         lines(&mut ops, &mut y, status, white, 3);
         y += lh * 0.4;
         match s.mode {
-            Mode::Main => {}
+            Mode::Main => {
+                if let Some((_, name)) = s.known.ask.clone() {
+                    head(&mut ops, &mut y, &format!("Is {name} yours?"));
+                    lines(
+                        &mut ops,
+                        &mut y,
+                        "It is on this network and has saves of its own. If you say yes on both devices, their saves are put together and stay the same on both.",
+                        grey,
+                        4,
+                    );
+                    y += lh * 0.4;
+                }
+            }
+            Mode::Devices => {
+                head(&mut ops, &mut y, "Paired devices");
+                let t = if s.known.auto {
+                    "Devices with this game open on the same network pair by themselves. When both have saves, both ask first."
+                } else {
+                    "New devices pair only when you pick them. Devices you have paired still sync."
+                };
+                lines(&mut ops, &mut y, t, grey, 3);
+                if s.known.paired.is_empty() {
+                    lines(&mut ops, &mut y, "None yet.", grey, 1);
+                }
+                y += lh * 0.4;
+            }
+            Mode::Remove => {
+                let name = s.removing.1.clone();
+                head(&mut ops, &mut y, &format!("Remove {name}?"));
+                lines(
+                    &mut ops,
+                    &mut y,
+                    "Your saves stop syncing with it. The saves on both devices stay as they are.",
+                    grey,
+                    3,
+                );
+                y += lh * 0.4;
+            }
             Mode::Near => {
                 head(&mut ops, &mut y, "Pair a device on this network");
                 let look = s.look.clone();
@@ -1131,6 +1401,12 @@ pub fn set_nearby(nearby: Option<Arc<dyn NearbyHost>>) {
     page().set_nearby(nearby);
 }
 
+/// Registers the paired devices with the menu's Saves page (`None`: no list, and no pairing by
+/// itself).
+pub fn set_devices(devices: Option<Arc<dyn DevicesHost>>) {
+    page().set_devices(devices);
+}
+
 pub mod ffi {
     //! The Saves page for `rsx_host_ui.c`, and `rsx_host_ui_set_sync` for a game in C or in
     //! another library.
@@ -1139,7 +1415,7 @@ pub mod ffi {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Look, Near, NearbyHost, SyncHost, Wait, page};
+    use super::{Devices, DevicesHost, Look, Near, NearbyHost, SyncHost, Wait, page};
     use crate::msg_dialog::Event;
 
     type Out = unsafe extern "C" fn(out: *mut c_char, n: c_int) -> c_int;
@@ -1350,6 +1626,100 @@ pub mod ffi {
         // SAFETY: the caller's contract.
         let near = unsafe { api.as_ref() }.map(|a| Arc::new(CNear(*a)) as Arc<dyn NearbyHost>);
         page().set_nearby(near);
+    }
+
+    /// `rsx_devices_api`: the paired devices as C functions. Apart from the other two tables, so
+    /// a library built without it still works.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CDevices {
+        /// Writes a line each, tabs between fields: `auto 0|1`, `ask ID NAME`, `device ID NAME`.
+        pub read: Option<Out>,
+        /// 1: device `id`, the one asked about, is the player's.
+        pub answer: Option<unsafe extern "C" fn(id: *const c_char, yes: c_int)>,
+        /// Unpairs device `id`: 1, or 0 with the error in `out`.
+        pub remove:
+            Option<unsafe extern "C" fn(id: *const c_char, out: *mut c_char, n: c_int) -> c_int>,
+        /// Pairing by itself on or off: 1, or 0 with the error in `out`.
+        pub set_auto: Option<unsafe extern "C" fn(on: c_int, out: *mut c_char, n: c_int) -> c_int>,
+        /// Writes one or two lines to tell the player and returns 1, or returns 0.
+        pub notice: Option<Out>,
+    }
+
+    struct CDev(CDevices);
+
+    /// Reads what `read` writes.
+    pub(super) fn parse_devices(text: &str) -> Devices {
+        let mut d = Devices::default();
+        for line in text.lines() {
+            match line.split('\t').collect::<Vec<_>>()[..] {
+                ["auto", on] => d.auto = on == "1",
+                ["ask", id, name] => d.ask = Some((id.to_owned(), name.to_owned())),
+                ["device", id, name] => d.paired.push((id.to_owned(), name.to_owned())),
+                _ => {}
+            }
+        }
+        d
+    }
+
+    impl DevicesHost for CDev {
+        fn read(&self) -> Devices {
+            self.0.read.map_or_else(Devices::default, |f| {
+                // SAFETY: the registered function, with a buffer of the size it is told.
+                parse_devices(&call(|o, n| unsafe { f(o, n) }).1)
+            })
+        }
+
+        fn answer(&self, id: &str, yes: bool) {
+            if let (Some(f), Ok(id)) = (self.0.answer, std::ffi::CString::new(id)) {
+                // SAFETY: `id` is NUL-terminated and outlives the call.
+                unsafe { f(id.as_ptr(), c_int::from(yes)) };
+            }
+        }
+
+        fn remove(&self, id: &str) -> Result<(), String> {
+            let f = self.0.remove.ok_or("This game can't do that from here.")?;
+            let id = std::ffi::CString::new(id).map_err(|e| e.to_string())?;
+            // SAFETY: as above, for both.
+            match call(|o, n| unsafe { f(id.as_ptr(), o, n) }) {
+                (1, _) => Ok(()),
+                (_, e) => Err(e),
+            }
+        }
+
+        fn set_auto(&self, on: bool) -> Result<(), String> {
+            let f = self
+                .0
+                .set_auto
+                .ok_or("This game can't do that from here.")?;
+            // SAFETY: as above.
+            match call(|o, n| unsafe { f(c_int::from(on), o, n) }) {
+                (1, _) => Ok(()),
+                (_, e) => Err(e),
+            }
+        }
+
+        fn notice(&self) -> Option<String> {
+            let f = self.0.notice?;
+            // SAFETY: as above.
+            match call(|o, n| unsafe { f(o, n) }) {
+                (1, text) => Some(text),
+                _ => None,
+            }
+        }
+    }
+
+    /// `void rsx_host_ui_set_devices(const rsx_devices_api* api)`: the paired devices for the
+    /// Saves page; NULL removes them. The functions are copied.
+    ///
+    /// # Safety
+    /// `api` is NULL or points to a readable `rsx_devices_api` whose functions stay callable from
+    /// any thread for as long as they are registered.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rsx_host_ui_set_devices(api: *const CDevices) {
+        // SAFETY: the caller's contract.
+        let devices = unsafe { api.as_ref() }.map(|a| Arc::new(CDev(*a)) as Arc<dyn DevicesHost>);
+        page().set_devices(devices);
     }
 
     /// `int rsx_sync_event(const rsx_msg_ev* e)`: [`super::Page::event`]'s bits (1 the page's,
@@ -1788,6 +2158,117 @@ mod tests {
         until(&p, "TV");
         p.event(&key(sdl::K_RETURN));
         assert_eq!(*near.picked.lock().unwrap(), ["id-phone"]);
+    }
+
+    #[derive(Default)]
+    struct FakeDevices {
+        known: Mutex<Devices>,
+        answers: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl DevicesHost for FakeDevices {
+        fn read(&self) -> Devices {
+            self.known.lock().unwrap().clone()
+        }
+        fn answer(&self, id: &str, yes: bool) {
+            self.answers.lock().unwrap().push((id.to_owned(), yes));
+            self.known.lock().unwrap().ask = None;
+        }
+        fn remove(&self, id: &str) -> Result<(), String> {
+            self.known.lock().unwrap().paired.retain(|d| d.0 != id);
+            Ok(())
+        }
+        fn set_auto(&self, on: bool) -> Result<(), String> {
+            self.known.lock().unwrap().auto = on;
+            Ok(())
+        }
+        fn notice(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn devices_page() -> (Page, Arc<FakeDevices>) {
+        let (p, d) = (Page::new(), Arc::new(FakeDevices::default()));
+        *d.known.lock().unwrap() = Devices {
+            auto: true,
+            ask: None,
+            paired: vec![
+                ("id-mac".to_owned(), "Mac".to_owned()),
+                ("id-tv".to_owned(), "TV".to_owned()),
+            ],
+        };
+        p.set_host(Some(Arc::new(Fake::default())));
+        p.set_devices(Some(d.clone()));
+        until(&p, "Paired with 1 device.");
+        (p, d)
+    }
+
+    fn on(p: &Page) -> Row {
+        let s = lock(&p.0);
+        s.rows()[s.sel]
+    }
+
+    /// The question comes up while the player is about to press Sync now.
+    #[test]
+    fn a_question_never_takes_the_press_meant_for_another_row() {
+        let (p, d) = devices_page();
+        assert_eq!(on(&p), Row::SyncNow);
+        d.known.lock().unwrap().ask = Some(("id-pc".to_owned(), "PC".to_owned()));
+        until(&p, "Is PC yours?");
+        assert_eq!(on(&p), Row::SyncNow);
+        p.event(&key(sdl::K_UP));
+        p.event(&key(sdl::K_UP));
+        assert_eq!(on(&p), Row::Mine);
+        p.event(&key(sdl::K_RETURN));
+        assert!(p.idle(Duration::from_secs(5)));
+        assert_eq!(*d.answers.lock().unwrap(), [("id-pc".to_owned(), true)]);
+        assert!(!texts(&p).iter().any(|t| t.contains("Is PC yours?")));
+    }
+
+    #[test]
+    fn a_paired_device_is_removed_after_asking() {
+        let (p, d) = devices_page();
+        p.event(&key(sdl::K_UP)); // Paired devices, the last row
+        p.event(&key(sdl::K_RETURN));
+        assert_eq!(on(&p), Row::Back);
+        p.event(&key(sdl::K_DOWN)); // round to the first
+        p.event(&key(sdl::K_DOWN));
+        p.event(&key(sdl::K_RETURN));
+        assert!(texts(&p).iter().any(|t| t == "Remove TV?"));
+        // A second press keeps it.
+        p.event(&key(sdl::K_RETURN));
+        assert_eq!(d.known.lock().unwrap().paired.len(), 2);
+        p.event(&key(sdl::K_DOWN));
+        p.event(&key(sdl::K_RETURN));
+        p.event(&key(sdl::K_UP));
+        p.event(&key(sdl::K_RETURN));
+        assert!(p.idle(Duration::from_secs(5)));
+        let left = d.known.lock().unwrap().paired.clone();
+        assert_eq!(left, [("id-mac".to_owned(), "Mac".to_owned())]);
+        let shown = texts(&p);
+        assert!(shown.iter().any(|t| t == "Remove Mac") && !shown.iter().any(|t| t == "Remove TV"));
+    }
+
+    #[test]
+    fn pairing_by_itself_can_be_turned_off() {
+        let (p, d) = devices_page();
+        p.event(&key(sdl::K_UP));
+        p.event(&key(sdl::K_RETURN));
+        p.event(&key(sdl::K_UP));
+        assert_eq!(on(&p), Row::Auto);
+        p.event(&key(sdl::K_RETURN));
+        assert!(p.idle(Duration::from_secs(5)));
+        assert!(!d.known.lock().unwrap().auto);
+        assert!(texts(&p).iter().any(|t| t.ends_with("network: off")));
+        assert_eq!(on(&p), Row::Auto);
+    }
+
+    #[test]
+    fn devices_written_by_c_read_back() {
+        let d = ffi::parse_devices("auto\t1\nask\tab\tPC\ndevice\tcd\tMy Mac\nnonsense");
+        assert!(d.auto);
+        assert_eq!(d.ask, Some(("ab".to_owned(), "PC".to_owned())));
+        assert_eq!(d.paired, [("cd".to_owned(), "My Mac".to_owned())]);
     }
 
     #[test]

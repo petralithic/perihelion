@@ -499,7 +499,7 @@ fn kernel_read(host: *const u8, buf: &mut [u8]) -> bool {
 /// `bool vm_stack_read(uint32_t ea, uint32_t* word)`: one guest word, read so an unmapped or
 /// concurrently unmapped page is a `false` instead of a crash (diagnostics walking a guest
 /// stack; deliberately not the fast path). The word is in host order as stored (big-endian
-/// guest bytes, unswapped), as `ppu_stack_read.h`'s readers expect.
+/// guest bytes, unswapped).
 ///
 /// # Safety
 /// `word` is null or valid for a 4-byte write.

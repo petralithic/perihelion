@@ -81,6 +81,10 @@ pub static g_rsx_ww_heap_us: AtomicU64 = AtomicU64::new(0);
 pub static g_rsx_ww_heap_polls: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 pub static g_rsx_ww_range_us: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// `GetWriteWatch` calls, on Windows; those of the heap polls; the pages the heap polls found.
+pub static WW_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static WW_HEAP_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static WW_HEAP_PAGES: AtomicU64 = AtomicU64::new(0);
 /// Chunks read, or armed, by their first check.
 #[unsafe(no_mangle)]
 pub static g_rsx_ww_demand_pulls: AtomicU64 = AtomicU64::new(0);
@@ -103,15 +107,19 @@ fn wanted(default: bool) -> bool {
     on && !set("APH_NO_WRITE_WATCH")
 }
 
-/// The watch, started by the first caller.
+/// The watch, started by the first caller once there is guest memory. One before that is told no,
+/// and settles nothing.
 fn ww() -> Option<&'static Watch> {
+    if let Some(settled) = WW.get() {
+        return settled.as_ref();
+    }
+    let base = crate::vm::base();
+    if base.is_null() {
+        return None;
+    }
     WW.get_or_init(|| {
-        let base = crate::vm::base();
         let linux = cfg!(all(target_os = "linux", not(target_os = "android")));
-        if base.is_null() || !wanted(!linux) {
-            return None;
-        }
-        Watch::start(base)
+        wanted(!linux).then(|| Watch::start(base)).flatten()
     })
     .as_ref()
 }
@@ -272,6 +280,14 @@ pub extern "C" fn rsx_ww_host_write_end(host: *const c_void, len: usize) {
     }
 }
 
+/// The walker has just written `len` bytes at `host` for a copy in the command stream: stamped now
+/// and not at the next poll, as the draws behind it read them.
+pub fn written_now(host: *const u8, len: c_uint) {
+    if let Some(w) = ww() {
+        w.written_now(host.cast(), len);
+    }
+}
+
 /// `size_t rsx_ww_fread(void* buf, size_t size, size_t n, FILE* f)`: `fread` into guest memory
 /// inside [`rsx_ww_host_write_begin`] .. [`rsx_ww_host_write_end`].
 ///
@@ -302,13 +318,11 @@ pub extern "C" fn rsx_ww_heap_span_mb() -> c_uint {
     ww().map_or(0, Watch::heap_span_mb)
 }
 
-/// `void rsx_ww_set_view(uint8_t* view, uint32_t lo, uint64_t span)`: the PPU fastmem view
-/// (ps3recomp `ppu_loader.cpp`), whose window `[lo, lo + span)` maps the arena's pages again. A
+/// The PPU fastmem view (`ppu/view.rs`), whose window `[lo, lo + span)` maps the arena's pages again. A
 /// store through it would get past a protection set on the arena only, so every change is made
 /// in both.
 #[cfg(all(unix, not(target_family = "wasm")))]
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_ww_set_view(view: *mut u8, lo: u32, span: u64) {
+pub fn set_view(view: *mut u8, lo: u32, span: u64) {
     // Pages closed before the view was known (or under its old window) are open in it: watched
     // no longer, until they are closed again in both.
     if let Some(w) = running() {
@@ -331,6 +345,74 @@ static mut vm_base: *mut u8 = std::ptr::null_mut();
 #[allow(non_upper_case_globals)]
 static mut ppu_vm_size: u32 = 0;
 
+/// What the geometry thread relies on, with a title that writes and a walker that polls beside it:
+/// whoever takes the epoch before it looks at the bytes, and keeps that one, has the bytes as they
+/// are for as long as the watch says nothing was written since. `p` is the start of 64 watched
+/// pages of `w`. The writer is held only to compare.
+#[cfg(all(test, any(unix, windows)))]
+fn copies_stay_true(w: &Watch, p: *mut u8) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, PoisonError};
+    const PAGES: usize = 64;
+    let ps = w.page_size() as usize;
+    let at = p as usize;
+    // One word of each page, the one its number says.
+    let word = |i: usize| (at + i * ps + i * 8) as *mut u64;
+    let read = |i| {
+        // SAFETY: inside the pages, aligned; the writer writes whole words.
+        unsafe { AtomicU64::from_ptr(word(i)) }.load(Relaxed)
+    };
+    let seen = |i: usize, e| w.written_since(word(i).cast(), 8, e);
+    let (stop, turn) = (AtomicBool::new(false), Mutex::new(()));
+    let hold = || turn.lock().unwrap_or_else(PoisonError::into_inner);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut n = 1u64;
+            while !stop.load(Relaxed) {
+                let _held = hold();
+                for _ in 0..8 {
+                    n = n.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+                    // SAFETY: as in `read`.
+                    unsafe { AtomicU64::from_ptr(word((n >> 40) as usize % PAGES)) }
+                        .store(n, Relaxed);
+                }
+            }
+        });
+        s.spawn(|| {
+            while !stop.load(Relaxed) {
+                w.poll(1);
+                w.poll(3);
+            }
+        });
+        let mut kept = [(0u64, 0u32); PAGES];
+        let mut look = |i: usize| {
+            let e = w.epoch();
+            if seen(i, kept[i].1) {
+                kept[i].0 = read(i);
+            }
+            kept[i].1 = e;
+            kept[i]
+        };
+        let mut wrong = None;
+        for round in 0..3_000usize {
+            for i in 0..PAGES {
+                look((i * 7 + round) % PAGES);
+            }
+            if round % 10 == 0 {
+                let _held = hold();
+                // What was written before this poll it finds.
+                w.poll(1);
+                wrong = (0..PAGES).find(|&i| look(i).0 != read(i));
+                if wrong.is_some() {
+                    break;
+                }
+            }
+        }
+        stop.store(true, Relaxed);
+        assert_eq!(wrong, None, "a page's copy is old, and no write was seen");
+    });
+}
+
 /// What the watches' tests share: guest memory mapped twice, as in the game.
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod testing {
@@ -338,7 +420,7 @@ mod testing {
     use crate::ppu::arena;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    /// What the fastmem view maps of the arena (`ppu_loader.cpp`), and its window's start.
+    /// What the fastmem view maps of the arena (`ppu/view.rs`), and its window's start.
     pub const VIEW_LEN: u64 = 0xE000_0000;
     pub const VIEW_LO: u32 = 0x1_0000;
 
@@ -367,7 +449,7 @@ mod testing {
             let (a, v) = map_twice();
             // SAFETY: set before anything reads it, by the one thread in here.
             unsafe { vm_base = a };
-            rsx_ww_set_view(v, VIEW_LO, VIEW_LEN - u64::from(VIEW_LO));
+            set_view(v, VIEW_LO, VIEW_LEN - u64::from(VIEW_LO));
             assert!(WW.get_or_init(|| Watch::start(a)).is_some());
             (a as usize, v as usize)
         });
@@ -416,6 +498,12 @@ mod testing {
             rsx_ww_poll();
             assert_eq!(rsx_ww_written_since(p.cast(), 0x4000, e), 1);
         }
+    }
+
+    #[test]
+    fn copies_by_the_epoch_before_them_stay_true() {
+        let (a, _, _turn) = guest();
+        copies_stay_true(ww().expect("it runs"), a.wrapping_add(0x2A00_0000));
     }
 
     /// The same with writes, checks and commits on three threads: nothing crashes, and the last

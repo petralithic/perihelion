@@ -21,10 +21,10 @@
 //! Each piece of state has one owner.
 
 pub mod blit;
-mod capture;
+pub(crate) mod capture;
 pub mod displays;
 pub mod exports;
-mod ffi;
+pub(in crate::rsx) mod ffi;
 pub mod flips;
 mod game;
 pub mod handlers;
@@ -54,9 +54,9 @@ use spu_blocks::SpuBlocks;
 use tiles::Regions;
 use transfer::Engines;
 
-static MAP: IoMap = IoMap::new();
+pub(in crate::rsx) static MAP: IoMap = IoMap::new();
 static REGIONS: Regions = Regions::new();
-static DISPLAYS: Displays = Displays::new();
+pub(in crate::rsx) static DISPLAYS: Displays = Displays::new();
 static REPORTS: Reports = Reports::new();
 static HANDLERS: Handlers = Handlers::new();
 static ENGINES: Engines = Engines::new();
@@ -231,13 +231,24 @@ pub fn report_method(method: u32, data: u32) {
         0x01A8 => REPORTS
             .dma
             .store(data, std::sync::atomic::Ordering::Relaxed),
-        0x1800 => REPORTS.write(
-            data,
-            |last| super::walker::report_stamp(crate::clock::guest_ns(), last),
-            |io| MAP.io_to_ea(io),
-        ),
+        0x1800 => {
+            let dma = REPORTS.dma.load(std::sync::atomic::Ordering::Relaxed);
+            if !super::draw::geometry::ahead::report(data, dma) {
+                report_now(data, dma);
+            }
+        }
         _ => {}
     }
+}
+
+/// `GET_REPORT` where `dma` says, once everything the draws before it read has been read.
+pub fn report_now(word: u32, dma: u32) {
+    REPORTS.write_at(
+        dma,
+        word,
+        |last| super::walker::report_stamp(crate::clock::guest_ns(), last),
+        |io| MAP.io_to_ea(io),
+    );
 }
 
 /// The HLE window: guest memory the runtime keeps for itself (labels, control registers, tables).

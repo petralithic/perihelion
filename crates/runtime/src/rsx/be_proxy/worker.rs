@@ -15,47 +15,73 @@ const TOPO_TRIANGLES: Enum = 4;
 
 /// Record ops (`OP_PAD` is the ring's).
 pub mod op {
-    pub const TEX_CREATE: u32 = 2;
-    pub const TEX_UPLOAD: u32 = 3;
-    pub const TEX_RELEASE: u32 = 4;
-    pub const COLOR_CREATE: u32 = 5;
-    pub const COLOR_RELEASE: u32 = 6;
-    pub const VIEW: u32 = 7;
-    pub const DEPTH_CREATE: u32 = 8;
-    pub const DEPTH_RELEASE: u32 = 9;
-    pub const DSNAP: u32 = 10;
-    pub const DSNAP_SIZED: u32 = 11;
-    pub const CSNAP: u32 = 12;
-    pub const BLIT: u32 = 13;
-    pub const PIPE_RELEASE: u32 = 14;
-    pub const BIND_TARGETS: u32 = 15;
-    pub const BIND_PIPE: u32 = 16;
-    pub const VS_CONST: u32 = 17;
-    pub const PS_CONST: u32 = 18;
-    pub const BIND_TEX: u32 = 19;
-    pub const BIND_VTEX: u32 = 20;
-    pub const VIEWPORT: u32 = 21;
-    pub const SCISSOR: u32 = 22;
-    pub const STENCIL_REF: u32 = 23;
-    pub const DRAW: u32 = 24;
-    pub const CLEAR_COLOR: u32 = 25;
-    pub const CLEAR_DS: u32 = 26;
-    pub const PRESENT: u32 = 27;
-    pub const GEOM_UPLOAD: u32 = 28;
-    pub const GEOM_RELEASE: u32 = 29;
-    pub const DRAW_CACHED: u32 = 30;
-    pub const SUBMIT: u32 = 31;
-    pub const VS_DELTA: u32 = 32;
-    pub const DRAW_CACHED_VI: u32 = 33;
-    pub const DEPTH_BIAS: u32 = 34;
-    pub const BLEND_COLOR: u32 = 35;
-    pub const DRAW_CACHED_VI16: u32 = 36;
-    pub const TEX_MAPS: u32 = 37;
-    pub const DRAW_CACHED_RANGES: u32 = 38;
-    #[cfg(target_os = "android")]
-    pub const HALF_RATE: u32 = 39;
-    pub const GEOM_RESET: u32 = 40;
-    pub const PIPE_CREATE: u32 = 41;
+    macro_rules! ops {
+        ($($(#[$about:meta])* $name:ident = $number:literal;)*) => {
+            $($(#[$about])* pub const $name: u32 = $number;)*
+
+            /// Two of one number would be read as each other.
+            const _: () = {
+                let all = [$($number),*];
+                let mut taken = 0u64;
+                let mut i = 0;
+                while i < all.len() {
+                    assert!(taken >> all[i] & 1 == 0, "two records have one number");
+                    taken |= 1 << all[i];
+                    i += 1;
+                }
+            };
+        };
+    }
+
+    ops! {
+        TEX_CREATE = 2;
+        TEX_UPLOAD = 3;
+        TEX_RELEASE = 4;
+        COLOR_CREATE = 5;
+        COLOR_RELEASE = 6;
+        VIEW = 7;
+        DEPTH_CREATE = 8;
+        DEPTH_RELEASE = 9;
+        DSNAP = 10;
+        DSNAP_SIZED = 11;
+        CSNAP = 12;
+        BLIT = 13;
+        PIPE_RELEASE = 14;
+        BIND_TARGETS = 15;
+        BIND_PIPE = 16;
+        VS_CONST = 17;
+        PS_CONST = 18;
+        BIND_TEX = 19;
+        BIND_VTEX = 20;
+        VIEWPORT = 21;
+        SCISSOR = 22;
+        STENCIL_REF = 23;
+        DRAW = 24;
+        CLEAR_COLOR = 25;
+        CLEAR_DS = 26;
+        PRESENT = 27;
+        GEOM_UPLOAD = 28;
+        GEOM_RELEASE = 29;
+        DRAW_CACHED = 30;
+        SUBMIT = 31;
+        VS_DELTA = 32;
+        DRAW_CACHED_VI = 33;
+        DEPTH_BIAS = 34;
+        BLEND_COLOR = 35;
+        DRAW_CACHED_VI16 = 36;
+        TEX_MAPS = 37;
+        DRAW_CACHED_RANGES = 38;
+        HALF_RATE = 39;
+        GEOM_RESET = 40;
+        PIPE_CREATE = 41;
+        VISIBILITY = 42;
+        /// The geometry thread's next records go here, up to its [`GEOM_END`].
+        GEOM_TURN = 43;
+        /// Only in the geometry thread's ring: the end of a turn.
+        GEOM_END = 44;
+        PUT_SCENE = 46;
+        DRAW_CACHED_KEPT16 = 45;
+    }
 }
 
 /// Record bodies (after the header).
@@ -212,6 +238,18 @@ pub mod rec {
         pub vofs: i32,
         pub i: Blob,
     }
+    /// `i` is empty for a list sent before.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DrawCachedKept16 {
+        pub geom: u32,
+        pub vcount: u32,
+        pub stride: u32,
+        pub icount: u32,
+        pub vofs: i32,
+        pub list: u32,
+        pub i: Blob,
+    }
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct DrawCachedRanges {
@@ -302,6 +340,9 @@ pub struct WorkerStats {
     pub bytes: AtomicU64,
     pub cmds: AtomicU64,
     pub blit_fails: AtomicU64,
+    /// Waits for the geometry thread, and their microseconds.
+    pub geom_waits: AtomicU64,
+    pub geom_us: AtomicU64,
 }
 
 /// What the worker reads besides the ring.
@@ -355,8 +396,14 @@ impl Replayer {
         }
     }
 
-    /// Replay records until told to quit with the ring empty.
-    pub fn run(&mut self, rx: &mut Consumer<'_>, env: &Env<'_>) {
+    /// Replay records until told to quit with the ring empty. `geom` is the geometry thread's ring,
+    /// when there is one.
+    pub fn run(
+        &mut self,
+        rx: &mut Consumer<'_>,
+        mut geom: Option<&mut Consumer<'_>>,
+        env: &Env<'_>,
+    ) {
         loop {
             let Some(r) = rx.peek() else {
                 if rx.idle(env.spin) {
@@ -364,12 +411,45 @@ impl Replayer {
                 }
                 return;
             };
-            if env.timed {
+            if r.op == op::GEOM_TURN {
+                if let Some(g) = geom.as_deref_mut() {
+                    self.turn(g, env);
+                }
+            } else if env.timed {
                 self.replay_timed(rx, env, r);
             } else {
                 self.replay(rx, env, r);
             }
             rx.advance(r);
+        }
+    }
+
+    /// The geometry thread's records up to the end of its turn, waiting for them. Whoever queued
+    /// the turn had published the work for it before.
+    fn turn(&mut self, g: &mut Consumer<'_>, env: &Env<'_>) {
+        loop {
+            let Some(r) = g.peek() else {
+                let t0 = env.timed.then(std::time::Instant::now);
+                let on = g.idle(env.spin);
+                if let Some(t0) = t0 {
+                    env.stats.geom_waits.fetch_add(1, Relaxed);
+                    (env.stats.geom_us).fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                }
+                if on {
+                    continue;
+                }
+                return;
+            };
+            let end = r.op == op::GEOM_END;
+            if env.timed {
+                self.replay_timed(g, env, r);
+            } else {
+                self.replay(g, env, r);
+            }
+            g.advance(r);
+            if end {
+                return;
+            }
         }
     }
 
@@ -450,6 +530,30 @@ impl Replayer {
                         be,
                         draw_cached_vi16(g, a.vcount, a.stride, ptr(&r, a.i), a.icount, a.vofs)
                     ),
+                }
+                a.i.free();
+            }
+            op::DRAW_CACHED_KEPT16 => {
+                let a: rec::DrawCachedKept16 = unsafe { r.body() };
+                let geom = t.tr(a.geom);
+                // SAFETY: the record's payload, and the live backend's function.
+                let at = be.draw_cached_kept16.map(|f| unsafe {
+                    f(
+                        be.user,
+                        geom,
+                        a.vcount,
+                        a.stride,
+                        ptr(&r, a.i),
+                        a.icount,
+                        a.vofs,
+                        a.list,
+                    )
+                });
+                if let Some(at) = at.filter(|p| geom == 0 && !p.is_null()) {
+                    // SAFETY: the backend's list, of `icount` indices, until the next frame's.
+                    let i = unsafe { std::slice::from_raw_parts(at.cast(), a.icount as usize) };
+                    let d = (a.vcount, a.stride, a.icount, a.vofs);
+                    self.plain(be, a.geom, TOPO_TRIANGLES, d, Indices::U16(i));
                 }
                 a.i.free();
             }
@@ -596,10 +700,13 @@ impl Replayer {
                 let v: u32 = unsafe { r.body() };
                 call!(be, set_stencil_ref(v));
             }
-            #[cfg(target_os = "android")]
             op::HALF_RATE => {
                 let v: u32 = unsafe { r.body() };
                 call!(be, set_half_rate(v));
+            }
+            op::VISIBILITY => {
+                let [what, arg]: [u32; 2] = unsafe { r.body() };
+                call!(be, visibility(what, arg));
             }
             op::DEPTH_BIAS => {
                 let [u, f]: [f32; 2] = unsafe { r.body() };
@@ -613,7 +720,7 @@ impl Replayer {
                 let v: u32 = unsafe { r.body() };
                 self.present(rx, env, r, v);
             }
-            OP_PAD => {}
+            OP_PAD | op::GEOM_END => {}
             _ => self.cold(env, r),
         }
     }
@@ -805,6 +912,10 @@ impl Replayer {
                     clear_depth_stencil(t.tr(a.v), a.flags, a.depth, a.stencil)
                 );
             }
+            op::PUT_SCENE => {
+                let [colour, depth, w, h]: [u32; 4] = unsafe { r.body() };
+                call!(be, put_scene(t.tr(colour), t.tr(depth), w, h));
+            }
             op::GEOM_UPLOAD => {
                 let a: rec::Geom = unsafe { r.body() };
                 let h = call!(
@@ -819,7 +930,7 @@ impl Replayer {
                 t.set(a.v, h);
                 t.set_failed(a.v, h == 0);
                 t.set_done(a.v, a.seq);
-                if h == 0 && a.vtx.len() != 0 {
+                if h == 0 && !a.vtx.is_empty() {
                     // Refused (the GPU geometry heap is full): keep the bytes, so draws queued
                     // behind it still draw until the engine sees `geom_failed`.
                     let vtx = a.vtx.take().unwrap_or_else(|| {
@@ -863,21 +974,29 @@ impl Replayer {
     }
 }
 
-/// Sleep, then spin, until `at` on the `now` clock. Rust's sleep uses a high-resolution
-/// waitable timer on Windows (to within a few hundred microseconds): wake 250 us early and
-/// spin the rest. Elsewhere sleep to 1.5 ms before, yield to 0.3 ms before, spin the rest.
+/// Sleep, then spin, until `at` on the `now` clock. Elsewhere than on Windows and Android, sleep to
+/// 1.5 ms before, yield to 0.3 ms before, spin the rest.
+///
+/// On Windows 11 a sleep of 1 to 8 ms ends about 0.3 ms late, one in ten 0.5 ms and one in a
+/// hundred 0.6 to 0.7 ms (measured on a 5900X, idle and beside a game; the length hardly
+/// matters). One of a fraction of a millisecond is less exact still, so the last is spun.
 pub fn wait_until(now: &dyn Fn() -> u64, at: u64) {
     use std::time::Duration;
+    /// How early to wake, and the shortest wait worth a sleep.
+    const EARLY: (u64, u64) = if cfg!(windows) {
+        (700, 1_200)
+    } else {
+        (250, 400)
+    };
     loop {
         let t = now();
         if t >= at {
             return;
         }
         let left = at - t;
-        // Android's (and Windows') sleep is fine-grained enough to sleep to 250 us before.
         if cfg!(any(windows, target_os = "android")) {
-            if left > 400 {
-                std::thread::sleep(Duration::from_micros(left - 250));
+            if left > EARLY.1 {
+                std::thread::sleep(Duration::from_micros(left - EARLY.0));
                 continue;
             }
         } else if left > 2_000 {
@@ -942,5 +1061,95 @@ mod tests {
             rx.advance(r);
         }
         assert_eq!(n, 100);
+    }
+
+    /// Each turn takes the geometry thread's records up to its end and no further, wherever they
+    /// come in time, among the render thread's own.
+    #[test]
+    fn turns_keep_the_order_of_the_draws() {
+        use std::cell::RefCell;
+        unsafe extern "C" fn note(
+            user: *mut c_void,
+            _: Enum,
+            _: *const c_void,
+            vertices: u32,
+            _: u32,
+            _: *const u32,
+            _: u32,
+        ) {
+            // SAFETY: the test's list.
+            unsafe { &*user.cast::<RefCell<Vec<u32>>>() }
+                .borrow_mut()
+                .push(vertices);
+        }
+        fn draw(tx: &mut super::super::ring::Producer<'_>, n: u32) {
+            tx.push_with(
+                op::DRAW,
+                [&[][..], &[][..]],
+                |[v, i]| rec::Draw {
+                    topo: 4,
+                    vcount: n,
+                    stride: 0,
+                    icount: 0,
+                    v,
+                    i,
+                },
+                false,
+            );
+        }
+        let (a, b) = (
+            Shared::new(64 << 10).unwrap(),
+            Shared::new(64 << 10).unwrap(),
+        );
+        let ((mut tx, mut rx), (mut geom, mut geom_rx)) = (a.split(), b.split());
+        let drawn = RefCell::new(Vec::<u32>::new());
+        let be = Backend {
+            user: (&raw const drawn).cast_mut().cast(),
+            draw: Some(note),
+            ..Backend::EMPTY
+        };
+        std::thread::scope(|s| {
+            // Every third turn has two draws, and every fifth none.
+            s.spawn(move || {
+                for i in 0..500u32 {
+                    for k in 0..[1, 2][usize::from(i % 3 == 0)] * u32::from(i % 5 != 0) {
+                        draw(&mut geom, i * 4 + 1 + k);
+                    }
+                    geom.push(op::GEOM_END, 0u32, false);
+                    if i % 7 == 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(30));
+                        geom.publish();
+                    }
+                }
+                geom.publish();
+            });
+            for i in 0..500u32 {
+                draw(&mut tx, i * 4);
+                tx.push(op::GEOM_TURN, 0u32, false);
+            }
+            tx.publish();
+            tx.quit_and_wake();
+            let env = Env {
+                be: &be,
+                table: &Table::new(),
+                stats: &WorkerStats::default(),
+                timed: false,
+                now_us: &|| 0,
+                pace_cfg: &|| unreachable!("nothing is presented"),
+                spin: 100,
+            };
+            Replayer::new().run(&mut rx, Some(&mut geom_rx), &env);
+        });
+        let want: Vec<u32> = (0..500u32)
+            .flat_map(|i| {
+                let n = if i % 5 == 0 {
+                    0
+                } else {
+                    1 + u32::from(i % 3 == 0)
+                };
+                (0..=n).map(move |k| i * 4 + k)
+            })
+            .collect();
+        assert_eq!(drawn.into_inner(), want);
     }
 }

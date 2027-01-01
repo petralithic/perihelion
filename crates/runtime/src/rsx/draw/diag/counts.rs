@@ -1,5 +1,5 @@
-//! What the engine counts. Only the walker's thread counts, and only while a report wants it. The
-//! counts only grow: each report keeps those of its last line and prints the difference, so the
+//! What the engine counts, on the walker's thread and the geometry's, and only while a report wants
+//! it. The counts only grow: each report keeps those of its last line and prints the difference, so the
 //! two do not disturb each other.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -40,7 +40,6 @@ pub struct Counts {
     pub draw_ticks: u64,
 
     pub tex_lookups: u64,
-    pub tex_probes: u64,
     pub tex_hashes: u64,
     pub tex_hash_bytes: u64,
     pub tex_hash_ticks: u64,
@@ -79,6 +78,8 @@ pub struct Counts {
     pub block_builds: u64,
     pub block_grown: u64,
     pub block_rewritten: u64,
+    /// Of those, kept: what was written lay near them, or was the same.
+    pub block_alike: u64,
     pub block_fallback: u64,
     pub block_bytes: u64,
 
@@ -127,9 +128,15 @@ pub fn wanted() -> bool {
 /// Adds to the count at word `at` of [`Counts`]; [`count!`] names it.
 #[cold]
 pub fn add(at: usize, n: u64) {
-    let c = &g_rsx_counts[at];
-    // One thread counts, so nothing is lost between the two.
-    c.store(c.load(Relaxed).wrapping_add(n), Relaxed);
+    g_rsx_counts[at].fetch_add(n, Relaxed);
+}
+
+/// A draw ended so.
+#[inline]
+pub fn ended(outcome: usize) {
+    if wanted() {
+        add(std::mem::offset_of!(Counts, outcome) / 8 + outcome, 1);
+    }
 }
 
 /// `count!(field)` or `count!(field, n)`: adds to that count while a report wants it.

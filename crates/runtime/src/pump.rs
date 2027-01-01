@@ -36,59 +36,6 @@ pub fn run_pumping<T: Send>(
     })
 }
 
-pub mod ffi {
-    //! The C side (`libs/video/rsx_vulkan_backend.c`).
-    use super::run_pumping;
-    use std::ffi::{c_int, c_uint, c_void};
-    use std::time::Duration;
-
-    /// A C pointer carried to the work thread; the caller keeps what it points at alive and
-    /// untouched until [`phl_run_pumping`] returns.
-    struct Arg(*mut c_void);
-    // SAFETY: only the work thread uses the pointer while the call runs (see `phl_run_pumping`).
-    unsafe impl Send for Arg {}
-
-    /// `int phl_run_pumping(int (*work)(void*), void* arg, void (*pump)(void*), void* pump_arg,
-    /// unsigned period_ms)`: `work(arg)` on a thread of its own while this thread calls
-    /// `pump(pump_arg)` every `period_ms` (at least 1); returns what `work` returned, or -1 if
-    /// the thread could not be started or `work` is null (then nothing ran).
-    ///
-    /// # Safety
-    /// `work` and `pump` are valid C functions (`pump` may be null); `work` may be called from
-    /// another thread with `arg`, and `pump` from this one with `pump_arg`, until this returns.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn phl_run_pumping(
-        work: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-        arg: *mut c_void,
-        pump: Option<unsafe extern "C" fn(*mut c_void)>,
-        pump_arg: *mut c_void,
-        period_ms: c_uint,
-    ) -> c_int {
-        let Some(work) = work else { return -1 };
-        let a = Arg(arg);
-        let period = Duration::from_millis(u64::from(period_ms.max(1)));
-        // A C callback cannot unwind, and thread start failure panics in run_pumping: keep it
-        // from crossing the FFI boundary.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_pumping(
-                move || {
-                    let a = a;
-                    // SAFETY: the caller's contract above.
-                    unsafe { work(a.0) }
-                },
-                || {
-                    if let Some(p) = pump {
-                        // SAFETY: the caller's contract above.
-                        unsafe { p(pump_arg) }
-                    }
-                },
-                period,
-            )
-        }))
-        .unwrap_or(-1)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::run_pumping;
@@ -119,38 +66,5 @@ mod tests {
         assert_eq!(v, 7);
         assert!(pumped_while_running);
         assert!(pumps >= 3, "{pumps} pumps");
-    }
-
-    #[test]
-    fn c_entry_returns_the_work_result() {
-        unsafe extern "C" fn work(p: *mut std::ffi::c_void) -> i32 {
-            // SAFETY: the test passes a valid i32.
-            unsafe { *p.cast::<i32>() * 2 }
-        }
-        let mut x = 21;
-        // SAFETY: valid callbacks, `x` outlives the call.
-        let r = unsafe {
-            super::ffi::phl_run_pumping(
-                Some(work),
-                (&raw mut x).cast(),
-                None,
-                std::ptr::null_mut(),
-                1,
-            )
-        };
-        assert_eq!(r, 42);
-        // SAFETY: null work is refused.
-        assert_eq!(
-            unsafe {
-                super::ffi::phl_run_pumping(
-                    None,
-                    std::ptr::null_mut(),
-                    None,
-                    std::ptr::null_mut(),
-                    1,
-                )
-            },
-            -1
-        );
     }
 }

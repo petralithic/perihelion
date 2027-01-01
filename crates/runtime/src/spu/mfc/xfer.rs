@@ -13,7 +13,7 @@ use crate::spu::ls::LS_SIZE;
 pub const MAX_SIZE: u32 = 0x4000;
 const MASK: u32 = LS_SIZE as u32 - 1;
 /// Sibling lanes' local stores, 1 MiB apart from 0xF0000000.
-const LANES: std::ops::Range<u32> = 0xF000_0000..0xF060_0000;
+pub const LANES: std::ops::Range<u32> = 0xF000_0000..0xF060_0000;
 
 /// Why the engine refused a transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +56,9 @@ pub const fn malformed(lsa: u32, ea: u32, size: u32, kind: Kind) -> bool {
 }
 
 /// Runs one GET, PUT or SDCRZ (`mfc_do_transfer`); other commands move nothing.
-#[inline]
+// Always inline: a list runs one per element, and a call each costs 7% more instructions on the
+// replay. As a plain hint it came and went with unrelated changes.
+#[inline(always)]
 pub fn transfer<H: Host>(
     h: &H,
     d: &Diag,
@@ -74,7 +76,7 @@ pub fn transfer<H: Host>(
     // Transfers use the low word of the address (EAH is only ever 0 for a valid one).
     let ea = ea as u32;
     if d.on {
-        before(h, d, spu, lsa, ea, size, cmd);
+        before(d, spu, lsa, ea, size, cmd);
     }
     if !d.lax && malformed(lsa, ea, size, cmd.kind) {
         report_malformed(d, spu, lsa, ea, size, cmd);
@@ -121,6 +123,45 @@ pub fn transfer<H: Host>(
     Ok(())
 }
 
+/// A transfer that was checked, `lsa` inside local store, for [`super::direct`]: the copy, and what
+/// [`transfer`] does around it with no diagnostic on.
+#[inline(always)]
+pub fn moved<H: Host>(h: &H, spu: Spu, lsa: u32, ea: u32, size: u32, cmd: Command) {
+    let far = h.guest().wrapping_add(ea as usize);
+    let near = spu.ls_ptr().wrapping_add(lsa as usize);
+    if cmd.kind == Kind::Get {
+        if !h.copy_hook(spu, lsa, ea, size, near, far) {
+            // SAFETY: `near` is inside local store and `far` inside committed guest memory, both
+            // for `size` bytes.
+            unsafe { copy(far, near, size) };
+        }
+        h.after_get(spu, cmd.raw, lsa, ea, size);
+        return;
+    }
+    if h.any_reserved(ea, size) {
+        // SAFETY: as above.
+        unsafe { put(h, spu, lsa, ea, size, near, far) };
+    } else {
+        // SAFETY: as above.
+        unsafe { copy(near, far, size) };
+        // As in `put`: a line reserved during the copy.
+        if h.any_reserved(ea, size) {
+            notify_reserved(h, spu, ea, size);
+        }
+    }
+    h.after_put(spu, cmd.raw, lsa, ea, size);
+}
+
+/// Tells the holders of the lines of `[ea, ea + size)` that they were written.
+#[cold]
+fn notify_reserved<H: Host>(h: &H, spu: Spu, ea: u32, size: u32) {
+    for l in lines(ea, size).filter(|&l| h.reserved(l)) {
+        h.lock();
+        h.notify_except(l, spu);
+        h.unlock();
+    }
+}
+
 /// A PUT's copy and the notices it owes.
 ///
 /// A plain PUT is a store by another processor to every SPU holding a reservation on the lines
@@ -138,6 +179,9 @@ pub fn transfer<H: Host>(
 /// # Safety
 ///
 /// `src` (local store) and `dst` (guest memory) are valid for `size` bytes; `size` > 0.
+// Out of line, with `sdcrz`: with the lock-line code in them they are large, and `transfer` goes
+// into each of its callers.
+#[inline(never)]
 unsafe fn put<H: Host>(
     h: &H,
     spu: Spu,
@@ -151,11 +195,7 @@ unsafe fn put<H: Host>(
     if !h.any_reserved(ea, size) {
         unsafe { copy(src, dst, size) };
         if h.any_reserved(ea, size) {
-            for l in lines(ea, size).filter(|&l| h.reserved(l)) {
-                h.lock();
-                h.notify_except(l, spu);
-                h.unlock();
-            }
+            notify_reserved(h, spu, ea, size);
         }
         return;
     }
@@ -206,6 +246,7 @@ unsafe fn put<H: Host>(
 /// and a parked list in that group hasn't finished, so it is refused behind one. Every touched
 /// line is notified even when it was already zero: comparing bytes can't tell a peer its
 /// reservation was lost.
+#[inline(never)]
 fn sdcrz<H: Host>(h: &H, d: &Diag, spu: Spu, ea: u64, size: u32) -> Result<(), Rejected> {
     let tag = spu.regs().tag;
     let bad = size == 0
@@ -326,20 +367,25 @@ unsafe fn copy_short(src: *const u8, dst: *mut u8, n: usize) {
 /// Asks for the cache lines of `[p, p + n)` (the first and the last), without waiting.
 #[inline(always)]
 pub fn prefetch(p: *const u8, n: u32) {
-    for p in [p, p.wrapping_add(n as usize - 1)] {
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: PRFM reads nothing architecturally and never faults.
-        unsafe {
-            core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags));
-        }
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: as above, PREFETCHT0.
-        unsafe {
-            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p.cast());
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let _ = p;
+    prefetch_line(p);
+    prefetch_line(p.wrapping_add(n as usize - 1));
+}
+
+/// Asks for the cache line at `p`, wherever that points.
+#[inline(always)]
+pub fn prefetch_line(p: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: PRFM reads nothing architecturally and never faults.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags));
     }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above, PREFETCHT0.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p.cast());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = p;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -347,13 +393,8 @@ pub fn prefetch(p: *const u8, n: u32) {
 
 #[cold]
 fn report_malformed(d: &Diag, spu: Spu, lsa: u32, ea: u32, size: u32, cmd: Command) {
-    // Zero-size transfers come by the hundred from some audio jobs at boot: a budget of their own.
-    let shown = if size == 0 {
-        Diag::first(&d.n.zero_size, 8)
-    } else {
-        Diag::first(&d.n.malformed, 300)
-    };
-    if shown {
+    // An empty transfer is nothing to the console either. Job managers' copy loops end with one.
+    if (size != 0 || d.on) && Diag::first(&d.n.malformed, 300) {
         eprintln!(
             "[mfc] REJECTED malformed transfer: img={} pc=0x{:05X} cmd=0x{:X} lsa=0x{lsa:05X} \
              ea=0x{ea:08X} size={size}",
@@ -416,10 +457,7 @@ fn report_sync_put(d: &Diag, spu: Spu, lsa: u32, ea: u32, b: u32) {
 
 /// Before a transfer, with some diagnostic on.
 #[cold]
-fn before<H: Host>(h: &H, d: &Diag, spu: Spu, lsa: u32, ea: u32, size: u32, cmd: Command) {
-    if d.ring {
-        h.ring_note(cmd.raw, lsa, ea, size);
-    }
+fn before(d: &Diag, spu: Spu, lsa: u32, ea: u32, size: u32, cmd: Command) {
     if d.in_range(ea, size) && Diag::first(&d.n.range, d.range_max) {
         let job = ls_word(spu.ls(), 0x100);
         eprintln!(

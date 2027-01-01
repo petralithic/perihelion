@@ -152,14 +152,15 @@ pub(super) fn poll() {
                 menu::aim(page, sub, i);
                 match did {
                     Did::Slide(x) => menu::slide(&Own, i, x),
-                    // Trophies and saves have a screen of their own: over the game's menu, and
-                    // Back leaves it.
+                    // Trophies and saves have a screen of their own, and a question its box: over
+                    // the game's menu, and Back leaves it.
                     Did::Press(p) => {
                         let done = menu::press(&Own, p);
-                        if let Some(Sub::Trophies | Sub::Sync) = menu::sub() {
+                        if let Some(Sub::Trophies | Sub::Sync | Sub::Ask) = menu::sub() {
+                            let here = menu::here();
                             super::set_src("the game's menu");
                             super::open_menu(true);
-                            menu::alone();
+                            menu::alone(here);
                         }
                         done
                     }
@@ -212,6 +213,11 @@ pub struct Click {
     /// The right button: back.
     pub back: bool,
     pub finger: bool,
+}
+
+/// A setting changed without a press.
+pub(super) fn touch() {
+    CHANGED.fetch_add(1, Ordering::Release);
 }
 
 /// Grows with every press done: the rows may read differently.

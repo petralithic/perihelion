@@ -2,13 +2,12 @@
  * independently of run/stop/channel state. Exercises the real channel, full
  * interpreter channel instruction, and SMC branch feature bits. */
 #include "../spu_helpers.h"
-#include "../spu_interp.h"
+#include "spu_interp.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 uint8_t* vm_base;
-uint32_t ppu_vm_size;
 extern void spu_begin_image(int);
 extern void spu_register_function(uint32_t, void (*)(spu_context*));
 extern u128 spu_rdch(spu_context*, uint32_t);
@@ -56,18 +55,15 @@ int main(void) {
         word(0x4000,0x35000000|(7<<7)|(ie?0x40000:0x80000)); /* bi E/D $7 */
         spu_indirect_branch(&ctx);
         assert(ctx.int_enable==ie);check("branch feature bit",ie);
-        g_spu_trampoline_fn=0;
+        SPU_TRAMP_OF(&ctx)=0;
     }
     printf("PASS: %u machine-status channel cases\n",checks);return 0;
 }
 void ppu_resv_break_store(uint64_t ea){(void)ea;abort();}
 void ps3_ww_report_inline(uint32_t a,uint64_t v,int w){(void)a;(void)v;(void)w;abort();}
-unsigned long long ps3_ms_now(void){abort();}
 uint32_t g_ww_lo=0xFFFFFFFFu,g_ww_hi;int g_resv_store_active;
 
-uint32_t g_barrier_sync_watch;
 uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
 void ydkj_wake_all_event_flags(void) { abort(); }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d) {
     (void)c; (void)a; (void)b; (void)d; abort();

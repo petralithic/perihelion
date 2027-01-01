@@ -268,6 +268,16 @@ impl Event {
             self.f32_at(36),
         )
     }
+    /// `tfinger.fingerId`.
+    #[must_use]
+    pub fn finger_id(&self) -> i64 {
+        (i64::from(self.i32_at(20)) << 32) | i64::from(self.u32_at(16))
+    }
+    /// `common.timestamp`, in milliseconds: when it happened, not when it was read.
+    #[must_use]
+    pub fn time_ms(&self) -> u32 {
+        self.u32_at(4)
+    }
     /// `tfinger.windowID`.
     #[must_use]
     pub fn finger_window(&self) -> u32 {

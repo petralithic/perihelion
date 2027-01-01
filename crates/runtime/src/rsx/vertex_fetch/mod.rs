@@ -84,7 +84,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// `rsx_vertex_layout_plan_init`: the attributes of `input_mask` (its low 16 bits).
+    /// The attributes of `input_mask` (its low 16 bits).
     #[must_use]
     pub fn new(input_mask: u32) -> Self {
         let mut l = Self {

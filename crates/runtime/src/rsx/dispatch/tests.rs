@@ -85,7 +85,8 @@ fn classes_and_constants() {
         0x1680, 0x16BC, 0x1738, 0x173C, 0x181C, 0x1820, 0x1C08, 0x1E98, 0x1E9C, 0x1EFC,
     ];
     assert!(all(Class::Geometry, &geometry));
-    assert!(all(Class::Slow, &[0x1808, 0x1508, 0x1C0C]));
+    assert!(all(Class::Draw, &[0x1808, 0x1814, 0x1824]));
+    assert!(all(Class::Slow, &[0x1508, 0x1C0C, 0x1D94]));
 
     let mut f = file();
     // Unit 1: two new words (two bumps), the offset again unchanged (none), then a new one.
@@ -99,11 +100,11 @@ fn classes_and_constants() {
     f.methods(0x1F00 + 2 * 4, &[w(0x11), w(0x22), w(0x33)], true);
     assert_eq!(f.constants[3][2..], [0x11, 0x22]);
     assert_eq!(f.constants[4][0], 0x33);
-    assert_eq!((f.const_dirty_lo, f.const_dirty_hi), (3, 5));
+    assert_eq!((f.const_dirty_lo.get(), f.const_dirty_hi.get()), (3, 5));
     // One word through the single path lands the same way.
     f.method(0x1F00 + 4 * 4, 0x44);
     assert_eq!(f.constants[4][0], 0x44);
-    assert_eq!((f.const_dirty_lo, f.const_dirty_hi), (3, 5));
+    assert_eq!((f.const_dirty_lo.get(), f.const_dirty_hi.get()), (3, 5));
 }
 
 #[test]
@@ -119,6 +120,10 @@ fn state_generation() {
     f.methods(0x1EFC, &[w(4)], false);
     f.methods(0x1F00, &[w(4)], false);
     f.method(0x1D94, 3);
+    // What draws read anew: the fragment program, the blend constant and GET_REPORT.
+    f.methods(0x08E4, &[w(0x101)], false);
+    f.methods(0x031C, &[w(5)], false);
+    f.method(0x1800, 0x0100_0010);
     assert_eq!(f.state_gen, 1);
     f.methods(0x1740, &[w(0x22)], false);
     f.method(0x0204, 9);
@@ -312,4 +317,55 @@ fn getters() {
     f.method(M_RESTART_INDEX, 0x1_0000);
     assert!(f.restart_index_enabled(true) && !f.restart_index_enabled(false));
     EVENTS.take();
+}
+
+/// However a packet is taken (one word, constants, registers, any mix), it does what its words do
+/// one by one through [`Rsx::method`].
+#[test]
+fn a_packet_does_what_its_words_do() {
+    let (mut packets, mut words) = (file(), file());
+    // Where packets start: each class, both windows and what is just before and in them.
+    let starts = [
+        0x0208, 0x0310, 0x0A20, 0x0B00, 0x0B70, 0x0B80, 0x0BF0, 0x0C00, 0x1680, 0x1740, 0x1800,
+        0x1808, 0x1814, 0x1824, 0x1840, 0x1A00, 0x1BF0, 0x1D80, 0x1E90, 0x1EF0, 0x1EFC, 0x1F00,
+        0x1F70, 0x0900, 0x1FE0,
+    ];
+    let mut x = 1u32;
+    let mut next = || {
+        x = x.wrapping_mul(0x9E37_79B1).rotate_left(13) ^ 0x55;
+        x
+    };
+    for round in 0..4000 {
+        let method = starts[next() as usize % starts.len()];
+        let len = [1, 1, 2, 5, 17, 33, 40][next() as usize % 7];
+        let incrementing = !next().is_multiple_of(4);
+        // Small values, so that some repeat and the load pointers stay in and near their files.
+        let be: Vec<_> = (0..len).map(|_| w(next() % 600)).collect();
+        EVENTS.take();
+        packets.methods(method, &be, incrementing);
+        let events = EVENTS.take();
+        for (i, b) in (0..).zip(&be) {
+            let m = method + if incrementing { i * 4 } else { 0 };
+            words.method(m & 0x1FFC, u32::from_be_bytes(*b));
+        }
+        let at = format!("round {round}: {method:04X} x{len} {incrementing}");
+        assert_eq!(events, EVENTS.take(), "{at}");
+        let gens = |f: &Rsx| (f.vp_gen, f.tex_gen, f.tex_gen_all, f.vtex_gen, f.state_gen);
+        assert_eq!(gens(&packets), gens(&words), "{at}");
+        assert!(packets.constants == words.constants, "{at}: constants");
+        assert!(packets.vp == words.vp, "{at}: program");
+        // The constant window's own registers and counts are not kept by packets.
+        let window = ix(M_VP_UPLOAD_CONST)..ix(0x1F80);
+        for i in (0..METHODS).filter(|i| !window.contains(i)) {
+            assert_eq!(packets.regs[i], words.regs[i], "{at}: 0x{:04X}", i * 4);
+            assert_eq!(
+                packets.seen[i],
+                words.seen[i],
+                "{at}: 0x{:04X} count",
+                i * 4
+            );
+        }
+        let dirty = |f: &Rsx| f.const_dirty_lo.replace(0)..f.const_dirty_hi.replace(0);
+        assert_eq!(dirty(&packets), dirty(&words), "{at}");
+    }
 }

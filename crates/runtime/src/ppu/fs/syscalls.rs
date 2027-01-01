@@ -10,8 +10,9 @@
 
 use super::{
     Ctx, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EIO, EISDIR, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY,
-    Slot, Stream, dir, fd_arg, file, fstat, fsync, ftruncate, guest_be64, guest_path, lseek,
-    move_path, open, opendir, own_path, path, path_error, read, readdir, release, stat, write,
+    Slot, Stream, close_file, dir, fd_arg, file, fstat, fsync, ftruncate, guest_be64, guest_path,
+    lseek, move_path, open, opendir, own_path, path, path_error, read, readdir, release, stat,
+    write,
 };
 use crate::lv2::cell::Table;
 use std::fs::{self, File, FileTimes};
@@ -69,9 +70,7 @@ fn sys_write(c: &mut Ctx) -> Answer {
 
 /// 804 (fd).
 fn sys_close(c: &mut Ctx) -> Answer {
-    release(fd_arg(c.gpr[3]), |s| matches!(s, Slot::File(_)))
-        .map(drop)
-        .ok_or(EBADF)
+    close_file(c).then_some(()).ok_or(EBADF)
 }
 
 /// 805 (path, s32* fd).

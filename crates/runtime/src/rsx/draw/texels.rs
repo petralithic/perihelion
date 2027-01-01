@@ -12,7 +12,7 @@ use crate::rsx::texture::layout::{
 };
 
 /// What a texture is besides its width and height.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Extent {
     Flat,
     Cube,

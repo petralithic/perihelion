@@ -37,6 +37,8 @@ pub enum Indices<'a> {
     U32(&'a [u32]),
     /// The guest's big-endian 16-bit indices, rebased by `vofs` (`draw_cached_vi16`).
     Be16(&'a [u8]),
+    /// The same in the host's order, from the backend (`draw_cached_kept16`).
+    U16(&'a [u16]),
 }
 
 /// A draw the fallback makes: vertices, vertex count, stride and indices (empty for none).
@@ -136,25 +138,23 @@ impl Fallback {
         }
         let n = icount as usize;
         let rebase = |i: u32| i.wrapping_add_signed(vofs);
+        let to = &mut self.scratch;
+        to.clear();
         let idx: &[u32] = match ix {
-            Indices::Own if n > p.idx.len() => return None,
-            Indices::Own => &p.idx[..n],
+            Indices::Own => p.idx.get(..n)?,
             Indices::U32(i) if vofs == 0 => i.get(..n)?,
             Indices::U32(i) => {
-                self.scratch.clear();
-                self.scratch.extend(i.get(..n)?.iter().map(|&i| rebase(i)));
-                &self.scratch
+                to.extend(i.get(..n)?.iter().map(|&i| rebase(i)));
+                to
+            }
+            Indices::U16(i) => {
+                to.extend(i.get(..n)?.iter().map(|&i| rebase(i.into())));
+                to
             }
             Indices::Be16(b) => {
-                self.scratch.clear();
-                self.scratch.extend(
-                    b.get(..n * 2)?
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&c| rebase(u32::from(u16::from_be_bytes(c)))),
-                );
-                &self.scratch
+                let be = b.get(..n * 2)?.as_chunks().0.iter();
+                to.extend(be.map(|&i| rebase(u16::from_be_bytes(i).into())));
+                to
             }
         };
         Some(Plain { vtx: &p.vtx, idx })
@@ -185,6 +185,8 @@ mod tests {
         let p = f
             .plain(3, 4, 12, 2, 1, Indices::Be16(&[0, 0, 0, 2]))
             .unwrap();
+        assert_eq!(p.idx, &[1, 3]);
+        let p = f.plain(3, 4, 12, 2, 1, Indices::U16(&[0, 2])).unwrap();
         assert_eq!(p.idx, &[1, 3]);
         assert!(
             f.plain(3, 5, 12, 3, 0, Indices::Own).is_none(),

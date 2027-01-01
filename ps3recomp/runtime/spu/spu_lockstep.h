@@ -6,7 +6,7 @@
  * predicted-not-taken branch and behavior is byte-identical to no gate.
  *
  * Tick site is SPU_DRAIN (spu_context.h) -- the trampoline re-entry, the real
- * per-transfer hot loop. A blocking channel wait (spu_ch_wait, spu_channels.c)
+ * per-transfer hot loop. A blocking channel wait (spu::wait)
  * brackets with block_begin/block_end so a waiter releases the token before its
  * OS-level wait (a peer SPU that must post the awaited data is never blocked on
  * this ctx). Each ctx is pinned to one host thread for its lifetime; this gates

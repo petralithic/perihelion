@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::{TASK_ALIGN, TASK_BUSY, TASK_NOMEM, TASK_NULL, TASK_STAT, env_on, first, guest, sys};
+use super::{
+    TASK_ALIGN, TASK_BUSY, TASK_NOMEM, TASK_NULL, TASK_STAT, env_on, first, guest, task_signal,
+};
 
 // The flag's layout (offsets into the 128 bytes).
 const EVENTS: u32 = 0x00; // be u16
@@ -149,7 +151,7 @@ fn set_locked(ea: u32, bits: u16) {
     });
     for (s, &task) in tasks.iter().enumerate() {
         if pending & (0x8000 >> s) != 0 {
-            sys::spu_taskset_signal_task(taskset, u32::from(task));
+            task_signal::signal(taskset, u32::from(task));
         }
     }
     deliver(ea, bits, pending);
@@ -171,14 +173,10 @@ fn deliver(ea: u32, bits: u16, pending: u16) {
             guest::st16(obj + 0x30 + 2 * s, bits);
         }
     }
-    sys::spu_ef_bits_post(obj, bits);
+    task_signal::owe(obj, bits);
     if pending == 0 && env_on("SPURS_EF_WAKE_PARKED") && guest::r8(ea + DIRECTION) == 2 {
         let ts = guest::r64(ea + ADDR) as u32;
-        let woke = sys::spu_taskset_signal_parked_obj(ts, obj) != 0
-            || sys::spu_taskset_signal_parked_obj(ts, 0) != 0;
-        if !woke {
-            sys::spu_taskset_latch_wake(ts);
-        }
+        let woke = task_signal::wake_parked(ts, obj);
         if first(&WAKE_LOGS, 12) {
             eprintln!(
                 "[cellSpurs] EventFlagSet 0x{ea:08X} bits=0x{bits:04X}: no slot, parked wake {}",
@@ -425,13 +423,13 @@ mod tests {
         guest::raw_w16(G + SPU_WAIT_MASK + 2, 1);
         guest::st8(G + WAITING_TASK, 5);
         guest::st8(G + WAITING_TASK + 1, 6);
-        sys::ON_SIGNAL.set(Some(|ts, task| {
+        task_signal::ON_SIGNAL.set(Some(|ts, task| {
             assert_eq!(ts, TS);
             SIGNALLED.with_borrow_mut(|v| v.push(task));
             guest::st8(G + WAITING_TASK + 1, 99);
         }));
         assert_eq!(cellSpursEventFlagSet(G, 1), 0);
-        sys::ON_SIGNAL.set(None);
+        task_signal::ON_SIGNAL.set(None);
         assert_eq!(SIGNALLED.with_borrow(Clone::clone), [5, 6]);
         free(G);
     }

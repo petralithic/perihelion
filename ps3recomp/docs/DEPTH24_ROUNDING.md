@@ -25,17 +25,7 @@ Z24S8 and unchanged Z16 bytes, zero stencil, decoded texture uploads, dirty
 refresh, unchanged-depth reuse, clear decoding and untouched bytes outside the
 used rectangle.
 
-From the repository root:
-
-```sh
-clang -std=c11 -Wno-comment -I include -I libs/video \
-  libs/video/tests/test_depth24_rounding.c libs/video/rsx_draw_engine.c \
-  libs/video/rsx_dispatch.c libs/video/rsx_vertex_fetch.c \
-  libs/video/rsx_vertex_compact.c libs/video/rsx_texture_layout.c \
-  libs/video/rsx_vp_decompiler.c libs/video/rsx_fp_decompiler.c \
-  -lm -o /tmp/test_depth24_rounding
-/tmp/test_depth24_rounding
-```
+The test and the C engine it linked are in Git history: the engine is Rust now.
 
 The unchanged parent fails 26 checks; the change passes all 126 at both default
 optimization and `-O2`. The existing complete draw-engine suite also passes.

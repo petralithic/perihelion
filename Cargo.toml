@@ -5,3 +5,13 @@ members = ["crates/*"]
 [workspace.package]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/petralithic/perihelion"
+
+# Backtraces keep files and lines. All of the debug data made Aphelion's engine tests 4.0 GiB on disk instead of 2.9.
+[profile.dev]
+debug = "line-tables-only"
+
+# One piece, not 16: small helpers, closures above all, stay calls when the compiler puts them in
+# another piece than the loop that uses them. A profile counts in the workspace that builds, so a
+# game's own workspace says this again.
+[profile.release.package.perihelion-runtime]
+codegen-units = 1

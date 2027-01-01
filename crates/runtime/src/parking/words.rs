@@ -2,6 +2,7 @@
 //! is its caller's: a wait takes a `park`, which sleeps on the held lock and says whether time ran
 //! out.
 
+use std::collections::VecDeque;
 use std::sync::PoisonError;
 
 use super::sync::{
@@ -111,8 +112,22 @@ impl Count {
     }
 }
 
-/// A mutex's owner: a thread id, 0 when free.
+/// Set in an [`Owner`]'s word while it has heirs: its release hands it to the oldest.
+const HEIRS: u64 = 1 << 63;
+
+/// The threads an [`Owner`] goes to next, oldest first. Boxed, so that none is all zero bytes and a
+/// table of owners takes no room in the binary.
+#[allow(clippy::box_collection, reason = "an empty VecDeque is not zero bytes")]
+pub type Heirs = Option<Box<VecDeque<u64>>>;
+
+/// A mutex's owner: a thread id (below 2^63), 0 when free.
+///
+/// Threads that want it take it in any order, whoever finds it free. A thread that a condition's
+/// signal picked is an heir instead: it has the mutex from the signal on if it was free, else from
+/// a release on, and at no time between can another thread take it.
 pub struct Owner {
+    /// The owner, with [`HEIRS`] exactly while `heirs` holds any (which only changes with it
+    /// locked).
     id: AtomicU64,
     /// Threads parked acquiring it.
     waiters: AtomicU32,
@@ -121,6 +136,9 @@ pub struct Owner {
     woken: AtomicBool,
     park: Mutex<()>,
     wake: Condvar,
+    heirs: Mutex<Heirs>,
+    /// Heirs that sleep until they own it.
+    inherited: Condvar,
 }
 
 impl Owner {
@@ -131,15 +149,18 @@ impl Owner {
             woken: AtomicBool::new(false),
             park: Mutex::new(()),
             wake: Condvar::new(),
+            heirs: Mutex::new(None),
+            inherited: Condvar::new(),
         }
     }
 
     pub fn id(&self, order: Ordering) -> u64 {
-        self.id.load(order)
+        self.id.load(order) & !HEIRS
     }
 
+    /// Threads parked acquiring it, all its heirs counted as one.
     pub fn waiters(&self) -> u32 {
-        self.waiters.load(SeqCst)
+        self.waiters.load(SeqCst) + u32::from(self.id.load(SeqCst) & HEIRS != 0)
     }
 
     pub fn try_take(&self, id: u64) -> bool {
@@ -175,9 +196,63 @@ impl Owner {
         got
     }
 
-    /// Frees it and wakes one parked thread, if any and none is already waking.
+    /// Gives it to thread `id`, which must not be waiting for it in [`Self::take`]: now if it is
+    /// free, else when those before it are done. The thread finds out in [`Self::inherit`].
+    pub fn bequeath(&self, id: u64) {
+        let mut heirs = self.heirs();
+        let mut now = self.id.load(SeqCst);
+        while now & HEIRS == 0 {
+            let to = if now == 0 { id } else { now | HEIRS };
+            match self.id.compare_exchange(now, to, SeqCst, SeqCst) {
+                Ok(0) => return,
+                Ok(_) => break,
+                Err(other) => now = other,
+            }
+        }
+        heirs.get_or_insert_with(Box::default).push_back(id);
+    }
+
+    /// Waits until `id`, already an heir ([`Self::bequeath`]), owns it. `park` sleeps on the held
+    /// lock.
+    pub fn inherit(
+        &self,
+        id: u64,
+        mut park: impl for<'a> FnMut(&'a Condvar, MutexGuard<'a, Heirs>) -> MutexGuard<'a, Heirs>,
+    ) {
+        if self.id(Ordering::Acquire) == id {
+            return;
+        }
+        // It changes hands to an heir under this lock, so none is missed between look and sleep.
+        let mut g = self.heirs();
+        while self.id(SeqCst) != id {
+            g = park(&self.inherited, g);
+        }
+    }
+
+    fn heirs(&self) -> MutexGuard<'_, Heirs> {
+        self.heirs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cold]
+    fn hand_over(&self) {
+        let mut g = self.heirs();
+        let next = g.as_deref_mut().and_then(VecDeque::pop_front);
+        let more = g.as_deref().is_some_and(|q| !q.is_empty());
+        self.id
+            .store(next.unwrap_or(0) | if more { HEIRS } else { 0 }, SeqCst);
+        drop(g);
+        self.inherited.notify_all();
+    }
+
+    /// Hands it to the oldest heir. With none, frees it and wakes one parked thread, if any and
+    /// none is already waking.
     pub fn release(&self) {
-        self.id.store(0, SeqCst);
+        let now = self.id.load(Relaxed);
+        // Only heirs change the word of an owned mutex: a swap that fails has found the first.
+        if now & HEIRS != 0 || self.id.compare_exchange(now, 0, SeqCst, Relaxed).is_err() {
+            self.hand_over();
+            return;
+        }
         if self.waiters.load(SeqCst) > 0 && !self.woken.swap(true, SeqCst) {
             // Pass through the parking lock so a waiter between its failed swap and its park
             // has parked, then wake one after dropping it (a waiter woken under the lock

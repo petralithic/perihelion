@@ -126,7 +126,7 @@ extern uint32_t ppu_hle_inject_base;
 extern uint8_t* vm_base;
 
 /* Guest address-space size; set non-zero once the host has mapped guest memory
- * (ppu_loader.cpp). Under native-VA mapping vm_base is deliberately 0 (guest
+ * (crates/runtime ppu/memory.rs). Under native-VA mapping vm_base is deliberately 0 (guest
  * addr == host addr), so "is the VM ready?" must test this, not vm_base. */
 extern uint32_t ppu_vm_size;
 #define VM_READY (vm_base != 0 || ppu_vm_size != 0)

@@ -8,21 +8,14 @@
  * keyboard, the PS / Guide button or the touchpad on a controller, or L3+R3
  * pressed together. F11 or Alt+Enter toggles fullscreen at any time.
  *
- * Split in two:
- *   - this module (platform-neutral C + SDL2): the option values, loading
- *     them from the environment (settings.txt is loaded into it at start) and
- *     writing them back to the file named by APH_SETTINGS_FILE, input,
- *     window-mode changes, the font atlas (CPU side) and the menu layout as a
- *     list of textured, coloured quads in screen pixels.
- *   - the Vulkan backend: the GPU side -- the atlas texture, the pass that
- *     draws those quads, the upscaling/letterbox pass, present mode and the
- *     sampler quality options (rsx_vulkan_backend.c).
+ * The settings, input, window modes, the font and the menu's layout are Rust
+ * (crates/runtime/src/host_ui, host_font.rs), and so is the pass that draws them
+ * (rsx/vulkan/present); rsx/vulkan has the window, the present mode and the
+ * samplers.
  *
- * Threads: rsx_host_ui_event() and rsx_host_ui_attach() run on the thread
- * that owns the window and pumps its events; rsx_host_ui_build(),
- * rsx_host_ui_on_present() and rsx_host_ui_options() on the render worker;
- * rsx_host_ui_capturing() from the pad library on guest threads. Shared state
- * is behind one lock.
+ * Threads: rsx_host_ui_event() and rsx_host_ui_attach() run on the thread that owns the
+ * window and pumps its events, rsx_host_ui_on_present() and rsx_host_ui_options() on the
+ * render worker, rsx_host_ui_capturing() from the pad library on guest threads.
  */
 #ifndef PS3RECOMP_RSX_HOST_UI_H
 #define PS3RECOMP_RSX_HOST_UI_H
@@ -41,11 +34,7 @@ int         rsx_present_mode_parse(const char* text);
 int         rsx_present_mode_next(int setting, int dir);
 const char* rsx_present_mode_token(int setting);
 const char* rsx_present_mode_label(int setting);
-int         rsx_present_mode_pick(int setting, const int* modes, uint32_t n);
-void        rsx_present_mode_set_limit(int limit);
-int         rsx_present_mode_limit(void);
 int         rsx_present_fps_limit(int display_hz);
-uint32_t    rsx_present_image_count(int setting, int picked, uint32_t min, uint32_t max);
 enum { RSX_UI_UPSCALE_BILINEAR = 0, RSX_UI_UPSCALE_SHARP = 1, RSX_UI_UPSCALE_NEAREST = 2 };
 enum { RSX_UI_HDR_OFF = 0, RSX_UI_HDR_ON = 1 };
 /* The HDR setting (APH_HDR, APH_HDR_PAPER_WHITE, APH_HDR_PEAK), the swapchain format it picks
@@ -55,19 +44,6 @@ const char* rsx_hdr_token(int setting);
 const char* rsx_hdr_label(int setting);
 int         rsx_hdr_nits_parse(const char* text, int which);   /* 0 paper white, 1 peak */
 int         rsx_hdr_nits_next(int which, int v, int dir);
-int         rsx_hdr_pick(int setting, const int* formats, const int* spaces, uint32_t n, int* out);
-float       rsx_hdr_scale(int out, int paper_nits);
-int         rsx_hdr_pq_lut(float gamma, float scale, uint16_t* out, int n);   /* Rust: rsx::hdr::pq_lut */
-int         rsx_hdr_offscreen(uint32_t* w, uint32_t* h);   /* RSX_PP_OFFSCREEN=WxH:OUT: kind, or -1 */
-const char* rsx_hdr_encode_program(void);
-/* Rust: rsx::pipeline_key. The build and descriptor layout a pipeline cache file was saved by. */
-uint64_t    rsx_pcache_key(const uint32_t* words, uint32_t n);
-int         rsx_pcache_key_matches(const char* cache, uint64_t key);   /* 1: saved with key */
-int         rsx_pcache_key_mark(const char* cache, uint64_t key);      /* 0: recorded */
-int         rsx_hdr_write_pfm(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h,
-                              uint32_t pitch, float* peak);
-int         rsx_hdr_write_pq_ppm(const char* path, const uint8_t* px, uint32_t w, uint32_t h,
-                                 uint32_t pitch, int out, float* peak);
 
 typedef struct rsx_host_options {
     int   display_mode;   /* RSX_UI_DISPLAY_*                                  */
@@ -109,7 +85,7 @@ typedef struct rsx_host_options {
                            * ds_swap, ds_lightbar and ds_motion as 0; the stored values stay. */
     int   tex_quality;    /* 0 high (as shipped), 1 medium, 2 low: top mip levels left out (applies at start) */
     int   bloom;          /* 1 on (as shipped), 0 off: whether the game's glow is added
-                           * back over the scene (rsx_draw_engine.c) */
+                           * back over the scene (the draw engine) */
     int   msaa;           /* 1: the scene at the game's own two samples a pixel, 0 (default) one (Rust: rsx::msaa) */
     int   cpu_mode;       /* 0 efficient (SPU lanes sleep after a short spin), 1 maximum (they spin) */
     int   present_pace;   /* 1: presents held to an even 60 Hz (rsx_be_proxy.c) */
@@ -147,20 +123,6 @@ typedef struct rsx_host_options {
 _Static_assert(sizeof(rsx_host_options) == 244, "rsx_host_options must match host_options.rs");
 #endif
 
-/* One vertex of the overlay: screen pixels, atlas UV, RGBA8 (R in the low byte). */
-typedef struct rsx_ui_vtx { float x, y, u, v; uint32_t rgba; } rsx_ui_vtx;
-
-/* CPU font atlas: R8 coverage. Glyph 127 is a solid block (for rectangles). */
-typedef struct rsx_ui_glyph { short x, y, w, h, xoff, adv; } rsx_ui_glyph;
-typedef struct rsx_ui_font {
-    int px;                 /* the size it was built for (0 = none)  */
-    int line_h, ascent;
-    int atlas_w, atlas_h;
-    unsigned char* pixels;  /* atlas_w * atlas_h                     */
-    rsx_ui_glyph g[96];     /* characters 32..127                    */
-    unsigned gen;           /* bumped whenever pixels change         */
-} rsx_ui_font;
-
 /* The picture's shape (Rust: perihelion-runtime rsx::present, rsx::ffi). Choices: 0 native (the
  * window's shape), 16:9, 16:10, 21:9, 32:9, 5 stretch. A game that widens its view to
  * rsx_view_aspect() says so with rsx_view_set_widens(1); otherwise every choice but stretch
@@ -168,18 +130,9 @@ typedef struct rsx_ui_font {
 int         rsx_aspect_parse(const char* v);          /* settings value -> choice; "keep" is 16:9 */
 int         rsx_aspect_count(void);
 const char* rsx_aspect_name(int choice, int label);   /* settings token, or menu text if label */
-void        rsx_present_rect(int choice, uint32_t w, uint32_t h, uint32_t guest_w, uint32_t guest_h, int32_t r[4]);
 double      rsx_view_aspect(void);                    /* the shape to widen the view to, 0 = the game's own */
 void        rsx_view_set_widens(int on);
 int         rsx_view_widens(void);                    /* the game called rsx_view_set_widens(1) */
-/* How much wider (k[0]) or taller (k[1]) than the frame the render targets are drawn for a
- * game that said it widens before the renderer started; w x h 0 x 0 is APH_WINDOW_SIZE. */
-void        rsx_view_target_axes(int choice, uint32_t w, uint32_t h, uint32_t guest_w, uint32_t guest_h, float k[2]);
-/* The live target reshape's timing (Rust rsx::reshape): per present 0 nothing, 1 read the
- * wanted axes, 2 the test axes are in k; then 1 with the new scales in out once due. */
-int         rsx_reshape_tick(int widens, float k[2]);
-int         rsx_reshape_decide(const float k[2], float rs, uint32_t guest_w, uint32_t guest_h,
-                               uint32_t cur_w, uint32_t cur_h, float out[2]);
 
 /* Read the options from the environment (settings.txt has been loaded into
  * it by then). Called once, before the window opens. Idempotent. */
@@ -235,20 +188,8 @@ extern volatile int g_aph_kbm_on;
 int rsx_host_ui_mouse_take(int* dx, int* dy, int* wheel, unsigned* buttons);
 int rsx_host_ui_test_key(int key);
 
-/* Anything to draw this frame (menu open or the FPS counter on)? */
-int rsx_host_ui_visible(void);
-
 /* A frame went to the screen (render worker): feeds the FPS counter. */
 void rsx_host_ui_on_present(void);
-
-/* The font for a screen `screen_h` pixels tall: rebuilds `f` when the size
- * changed (returns 1 then: the GPU copy must be refreshed). */
-int rsx_host_ui_font_for(rsx_ui_font* f, int screen_w, int screen_h);
-
-/* Lay the overlay out for a sw x sh target: fills up to `cap` vertices
- * (triangle list) and returns how many. `f` must be the font from
- * rsx_host_ui_font_for for the same size. */
-int rsx_host_ui_build(const rsx_ui_font* f, int sw, int sh, rsx_ui_vtx* out, int cap);
 
 /* ---- Save data screen ------------------------------------------------------
  * The PS3 shows its own save list when a title asks for one (cellSaveData's
@@ -338,27 +279,6 @@ void rsx_host_ui_trophy_icon(int id, const unsigned char* rgba, int w, int h);
  * scaled into its cell; from then on the host UI draws that button with it, at
  * the touch controls' opacity. Any thread. */
 void rsx_host_ui_touch_icon(int icon, const unsigned char* rgba, int w, int h);
-/* 1 once every touch button picture is in the sheet: the host UI draws the
- * buttons with them only then, all or none. */
-int rsx_host_ui_touch_icons_ready(void);
-
-/* The overlay's image sheet (RGBA8, RSX_UI_SHEET_W x RSX_UI_SHEET_H): the
- * save icons (rows 0-791), the trophy icons (96x96 cells from row 800,
- * ten to a row) and the touch controls' button pictures. The GPU atlas is the font (as white, coverage in alpha) with
- * this sheet below it; rsx_host_ui_atlas_size gives its size. Returns the
- * sheet's generation (bumped when its pixels change) and copies the pixels
- * into `out` when it is not NULL. */
-#define RSX_UI_SHEET_W 1024
-#define RSX_UI_SHEET_H (800 + 6 * 96 + 2 * 128)
-#define RSX_UI_TROPHY_SHEET_Y 800
-#define RSX_UI_TROPHY_CELL 96
-/* The touch controls' button pictures (touch_controls.h TC_ICON_*): 128x128
- * cells, eight to a row, below the trophies. */
-#define RSX_UI_TOUCH_SHEET_Y (800 + 6 * 96)
-#define RSX_UI_TOUCH_CELL 128
-unsigned rsx_host_ui_sheet(unsigned char* out);
-void rsx_host_ui_atlas_size(const rsx_ui_font* f, int* w, int* h);
-
 /* Test hook (event thread): APH_UI_FILE=<file> holds commands, one run
  * per call (at most every 50 ms) and removed from the file: "key F1|F11|ESC|
  * UP|DOWN|LEFT|RIGHT|ENTER|TAB|PGUP|PGDN", "pad GUIDE|A|B|Y|START|UP|DOWN|
@@ -371,9 +291,6 @@ void rsx_host_ui_poll_script(void);
 /* The host's extra `[perf]` log fields (its heat state, say), as logfmt text or "";
  * NULL for none. Any thread. */
 void rsx_host_ui_set_perf_extra(const char* (*f)(void));
-
-/* A pending "shot" request: copies its path into `out` (render worker). */
-int rsx_host_ui_take_shot(char* out, int n);
 
 /* ---------------------------------------------------------------------------
  * The cheat menu (APH_CHEATS=1, the launcher's Settings > Game): a

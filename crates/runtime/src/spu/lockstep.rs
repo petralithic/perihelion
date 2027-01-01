@@ -6,7 +6,7 @@
 //! sites). Off, every entry point is one load of [`g_yz_lockstep_on`] and a return, and C's
 //! `SPU_DRAIN` tests that flag itself before calling [`yz_lockstep_tick`].
 //!
-//! The tick site is the trampoline re-entry (`spu_drain.c`); a blocking channel wait brackets its
+//! The tick site is the trampoline re-entry (`spu::steps`); a blocking channel wait brackets its
 //! OS wait with [`yz_lockstep_block_begin`] and [`yz_lockstep_block_end`], so a waiter gives the
 //! token up and a peer that must post the awaited data is never blocked behind it. Each context
 //! stays on one host thread for its life: the gate blocks the threads that don't hold the token.

@@ -19,6 +19,26 @@ pub trait Host {
     fn tiled(&self, r: Range) -> bool;
     /// The range in order through the tiling, zero where nothing is mapped.
     fn detile(&self, r: Range, out: &mut [u8]);
+    /// The bytes the range is stored in, more than its own under a tile, and a name of the tiles
+    /// over it, 0 for none.
+    fn stored(&self, r: Range) -> (Range, u64) {
+        if !self.tiled(r) {
+            return (r, 0);
+        }
+        let end = u64::from(r.offset) + u64::from(r.len);
+        let (mut at, mut name) = (u64::from(r.offset), 1);
+        while at < end {
+            // Both below `end`, which is at most 4 GB.
+            let Some(t) = tiling::find(r.location, at as u32, (end - at) as u32) else {
+                break;
+            };
+            name = mix(name, u64::from(t.offset), u64::from(t.size));
+            name = mix(name, u64::from(t.pitch), u64::from(t.bank));
+            at = u64::from(t.offset) + u64::from(t.size);
+        }
+        let (_, offset, len) = tiling::footprint(r.location, r.offset, r.len);
+        (Range { offset, len, ..r }, name | 1)
+    }
     /// Moves whenever pages are mapped or unmapped or a tile is bound: until then, what lay in
     /// order at an address still does.
     fn arrangement(&self) -> u32;
@@ -70,7 +90,7 @@ impl Host for Live<'_> {
 const IO_PAGE: u32 = 1 << 20;
 
 /// `r` cut where IO pages meet.
-fn pieces(r: Range) -> impl Iterator<Item = Range> {
+pub fn pieces(r: Range) -> impl Iterator<Item = Range> {
     let end = u64::from(r.offset) + u64::from(r.len);
     let mut at = u64::from(r.offset);
     std::iter::from_fn(move || {
@@ -91,7 +111,7 @@ fn pieces(r: Range) -> impl Iterator<Item = Range> {
 /// Whether `r`, found at `p`, lies there in one piece. Pages of main memory that touch for the
 /// RSX need not touch in memory.
 #[inline]
-fn together<H: Host>(host: &H, r: Range, p: *const u8) -> bool {
+pub fn together<H: Host>(host: &H, r: Range, p: *const u8) -> bool {
     r.location != tiling::LOCATION_MAIN
         || r.offset / IO_PAGE == r.offset.saturating_add(r.len - 1) / IO_PAGE
         || pieces(r).all(|x| host.ptr(x) == Some(p.wrapping_add((x.offset - r.offset) as usize)))

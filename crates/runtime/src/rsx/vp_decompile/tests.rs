@@ -143,6 +143,50 @@ fn user_clip_planes() {
     assert_eq!(apply_user_clip("not a shader", 2), None);
 }
 
+/// Without `SV_ClipDistance` the pair cuts by the same distances, and the outputs and inputs sit in one
+/// order, by which the locations are given: with the velocity twin's too.
+#[test]
+fn clip_planes_without_clip_distances() {
+    use crate::rsx::{fp_decompile::discard_clipped, velocity};
+    let (t, _) = hlsl(&[mov(0, 0, false), mov(3, 5, true)], &Options::default());
+    let vs = user_clip_as_varyings(&t, 2 | (1 << 2) | (2 << 10)).unwrap();
+    assert!(!vs.contains("SV_ClipDistance"));
+    assert!(vs.contains("Out.rsx_clip0 = float4(o[5].y, -(o[5].z), 0.5, 0.5);"));
+    assert!(vs.contains("Out.rsx_clip1 = float2(0.5, o[6].w);"));
+    let ps = "struct PSInput {\n    float4 tc7:TEXCOORD7;\n    bool _rsx_front : SV_IsFrontFace;\n};\n\
+              float4 main(PSInput input) : SV_TARGET\n{\n    float4 c = 1;\n    return c;\n}\n";
+    let cut = discard_clipped(ps, 2 | (2 << 10)).unwrap().unwrap();
+    assert!(cut.contains("{\n    if (any(input.rsx_clip0 < 0.0)) discard;\n    if (any(input.rsx_clip1 < 0.0)) discard;\n"));
+    assert_eq!(discard_clipped(ps, 0), Ok(None));
+    assert!(discard_clipped(&cut, 2).is_err() && discard_clipped("x", 2).is_err());
+    // One vertex output less where four planes do.
+    assert!(
+        !discard_clipped(ps, 2)
+            .unwrap()
+            .unwrap()
+            .contains("rsx_clip1")
+    );
+    let order = |s: &str| {
+        [
+            "TEXCOORD8",
+            "TEXCOORD9",
+            "TEXCOORD10",
+            "TEXCOORD11",
+            "TEXCOORD12",
+            "TEXCOORD13",
+        ]
+        .map(|n| s.find(n).unwrap())
+    };
+    let vs = vs.replace(
+        "    float4 vp_c[512];\n    float4 vp_posscale;\n    float4 vp_posoffset;\n",
+        "    float4 vp_posscale;\n    float4 vp_posoffset;\n    float4 vp_c[512];\n",
+    );
+    let twin = velocity::patch_ps(&cut).unwrap();
+    assert!(order(&velocity::patch_vs(&vs).unwrap()).is_sorted());
+    assert!(order(&twin).is_sorted());
+    assert!(!twin.contains("earlydepthstencil"), "it discards");
+}
+
 #[test]
 fn vertex_texture() {
     let ins = [mov(0, 0, false), vec_out(0x19, 8, 0, 1, true)];
@@ -210,42 +254,6 @@ fn a_body_past_192_kib_decompiles() {
     let (t, n) = hlsl(&ins, &Options::default());
     assert_eq!(n, 601);
     assert!(t.len() > 192 * 1024, "{}", t.len());
-}
-
-/// Behaviour change: the branch base and bits the C setters give belong to the calling
-/// thread. They were one global, so two threads decompiling at once could bake in each
-/// other's bits.
-#[test]
-fn branch_bits_are_per_thread() {
-    let ins = [
-        mov(0, 0, false),
-        branch(0x11, 3, 3, 0),
-        mov(1, 1, false),
-        mov(2, 2, true),
-    ];
-    let code = prog(&ins);
-    let run = |bits: u32| {
-        let code = code.clone();
-        std::thread::spawn(move || {
-            ffi::rsx_vp_set_branch_bits(bits);
-            std::thread::yield_now();
-            let mut out = vec![0u8; 64 * 1024];
-            let n = unsafe {
-                ffi::rsx_vp_decompile(
-                    code.as_ptr(),
-                    code.len() as u32,
-                    out.as_mut_ptr().cast(),
-                    out.len() as u32,
-                )
-            };
-            assert!(n > 0);
-            String::from_utf8_lossy(&out)
-                .contains("BRB @1 -> 3 cond=7 test=0 swz=xxxx */\n        _pc = 2;")
-        })
-    };
-    let (a, b) = (run(0x8), run(0));
-    assert!(a.join().unwrap());
-    assert!(!b.join().unwrap());
 }
 
 /// Behaviour change: a program longer than 1024 instructions decompiles every instruction

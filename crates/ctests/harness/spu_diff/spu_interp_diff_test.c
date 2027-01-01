@@ -31,14 +31,10 @@
  *   lifted --lifted [scale] [seed]                lifted C vs RPCS3
  */
 #define SPU_DRAIN_CALL_STUB 1   /* this test supplies spu_drain_call */
-#include "spu_interp.c"   /* spu_step / spu_decode1 are static */
-#undef A
-#undef B
-#undef T
-#undef I
-#undef DST
-#undef DSTC
-#undef PREF
+#include "spu_helpers.h"
+#include "spu_interp.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
@@ -46,23 +42,22 @@
 #include "spu_optab.h"           /* written by tests/spu_diff.rs */
 #include "oracle.h"
 
-/* ---- stubs for the runtime the interpreter links against ---- */
 static uint32_t g_ch_n, g_ch_last; static u128 g_ch_val; static uint32_t g_ch_cnt;
+uint8_t* vm_base = 0;
+/* SPU_DIFF_SHOW=N: print up to N mismatches per op (default 3). */
+static int show_limit(void) { static int n = -1; if (n < 0) { const char* e = getenv("SPU_DIFF_SHOW"); n = e ? atoi(e) : 3; } return n; }
+#ifdef LIFTED_CASES_INC
+/* ---- stubs for the runtime the lifted code links against. The interpreter comes with its own. ---- */
 u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c; g_ch_last = ch; g_ch_n++; return g_ch_val; }
 /* Lifted MFC parameter writes go through this recorder, not inline into ctx. */
 int g_spu_chhist_wr = 1;
 void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c; g_ch_last = ch; g_ch_n++; g_ch_val = v; }
 uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c; g_ch_last = ch; g_ch_n++; return g_ch_cnt; }
 int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_smc_watch, g_spu_ls_dbg;
-spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c;(void)a; return 0; }
 int (*g_spu_lv2_stop_hook)(spu_context*) = 0;   /* no lv2: stops end the step */
-void spu_spurs_taskset_syscall(spu_context* c) { (void)c; }
 void spu_trace_pc(spu_context* c, uint32_t pc) { (void)c; (void)pc; }
-/* SPU_DIFF_SHOW=N: print up to N mismatches per op (default 3). */
-static int show_limit(void) { static int n = -1; if (n < 0) { const char* e = getenv("SPU_DIFF_SHOW"); n = e ? atoi(e) : 3; } return n; }
-SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;   /* lifted cases' tail dispatch */
-uint8_t* vm_base = 0;   /* SPU_INTERP_XFER_LOG reads guest memory; never armed here */
 void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)l;(void)w;(void)p;(void)pc;(void)lr; }
+#endif
 
 enum { R_UNK = 0,
 #define X(m, v, n) R_##n,
@@ -355,7 +350,6 @@ static Ref ref_exec(int op, uint32_t insn, uint32_t pc, const u128* regs, const 
 
 
 /* ---- runtime stubs the lifter's emitted code references (lifted mode) ---- */
-/* g_spu_trampoline_fn is a spu_context field now (spu_context.h). */
 static uint32_t g_lc_target; static int g_lc_called;
 void spu_indirect_branch(spu_context* c) { g_lc_called = 1; g_lc_target = c->pc & 0x3FFFC; }
 void spu_call_indirect(spu_context* c) { spu_indirect_branch(c); }
@@ -548,11 +542,13 @@ static int compare(const oracle_result* e, const oracle_result* g, char* why, si
 
 /* backend: run one instruction on g_ctx (registers already loaded); return nonzero if it halted/stopped */
 typedef int (*backend_fn)(spu_context* ctx, uint32_t insn, uint32_t pc, void* user);
+#ifndef LIFTED_CASES_INC
 static int backend_interp(spu_context* ctx, uint32_t insn, uint32_t pc, void* user) {
     (void)user; uint32_t m = pc & 0x3FFFC;
     ctx->ls[m] = insn >> 24; ctx->ls[m+1] = insn >> 16; ctx->ls[m+2] = insn >> 8; ctx->ls[m+3] = insn;
-    ctx->pc = pc; return spu_step(ctx);
+    ctx->pc = pc; return spu_interp_step(ctx);
 }
+#endif
 
 static long g_total_trials, g_total_fail, g_total_skip, g_total_hand, g_total_audit;
 static int  g_ops_done;
@@ -659,10 +655,10 @@ static int run_op(int op, long scale, backend_fn be, void* user) {
 static int backend_lifted(spu_context* ctx, uint32_t insn, uint32_t pc, void* user) {
     long idx = (long)user;
     uint32_t m = pc & 0x3FFFC; ctx->ls[m] = insn >> 24; ctx->ls[m+1] = insn >> 16; ctx->ls[m+2] = insn >> 8; ctx->ls[m+3] = insn;   /* code is in LS (lqr of own word) */
-    g_spu_trampoline_fn = 0; g_lc_called = 0; ctx->pc = pc;
+    SPU_TRAMP_OF(ctx) = 0; g_lc_called = 0; ctx->pc = pc;
     g_lc_cases[idx].fn(ctx);
     if (g_lc_called) ctx->pc = g_lc_target;               /* call / indirect-call: the callee entry */
-    else if (!g_spu_trampoline_fn && !(ctx->status & (SPU_STATUS_STOPPED_BY_STOP | SPU_STATUS_STOPPED_BY_HALT))) ctx->pc = pc + 4;
+    else if (!SPU_TRAMP_OF(ctx) && !(ctx->status & (SPU_STATUS_STOPPED_BY_STOP | SPU_STATUS_STOPPED_BY_HALT))) ctx->pc = pc + 4;
     else if (ctx->status & SPU_STATUS_STOPPED_BY_STOP) ctx->pc = (pc + 4) & 0x3FFFC;
     return (ctx->status & (SPU_STATUS_STOPPED_BY_STOP | SPU_STATUS_STOPPED_BY_HALT)) != 0;
 }
@@ -691,25 +687,23 @@ static int run_lifted_cases(long scale) {
 }
 #endif
 
-/* ---- decode cross-check ---- */
+#ifndef LIFTED_CASES_INC
+/* What RPCS3 has no instruction for must halt here. Every other opcode gets its trials. */
 static long decode_check(void) {
-    long bad = 0, n = 0; spu_ins d;
-    for (uint32_t p = 0; p < 2048; p++) for (int k = 0; k < 64; k++) {
-        uint32_t insn = (p << 21) | (rnd() & 0x1FFFFF);
-        if (k == 0) insn = p << 21;
-        if (k == 1) insn = (p << 21) | 0x1FFFFF;
-        spu_decode1(insn, 0, &d); n++;
-        int rop = ref_decode(insn); const char* have = d.op == SPU_word ? "?" : spu_op_name[d.op]; char nm[32]; lname(rop, nm);
-        int match = (rop == R_UNK) ? (d.op == SPU_word) : (d.op != SPU_word && !strcmp(have, nm));
-        if (!match) { if (bad < 12) printf("  DECODE %08X: interp '%s' ref '%s'\n", insn, have, rop == R_UNK ? "?" : nm); bad++; }
+    long bad = 0, n = 0;
+    freopen("/dev/null", "w", stderr);   /* the interpreter names each */
+    for (uint32_t p = 0; p < 2048; p++) for (int k = 0; k < 2; k++) {
+        uint32_t insn = p << 21 | (k ? 0x1FFFFF : 0);
+        if (ref_decode(insn) != R_UNK) continue;
+        n++; g_ctx.stop_code = 0; memset(&g_ctx.gpr[127], 0, 16);
+        if (!backend_interp(&g_ctx, insn, 0x100, 0) || !(g_ctx.status & SPU_STATUS_STOPPED_BY_HALT) || g_ctx.stop_code) {
+            printf("  DECODE %08X: not an instruction for RPCS3\n", insn); bad++; }
     }
-    for (long i = 0; i < 2000000; i++) { uint32_t insn = rnd() ^ (rnd() << 16); spu_decode1(insn, 0, &d); n++;
-        int rop = ref_decode(insn); const char* have = d.op == SPU_word ? "?" : spu_op_name[d.op]; char nm[32]; lname(rop, nm);
-        int match = (rop == R_UNK) ? (d.op == SPU_word) : (d.op != SPU_word && !strcmp(have, nm));
-        if (!match) { if (bad < 12) printf("  DECODE %08X: interp '%s' ref '%s'\n", insn, have, rop == R_UNK ? "?" : nm); bad++; } }
+    memcpy(g_ctx.ls + 0x100, g_ls0 + 0x100, 4);
     printf("decode cross-check vs RPCS3 opcode table: %ld words, %ld mismatches\n", n, bad);
     return bad;
 }
+#endif
 
 /* Deterministic sample of instruction words for lifted mode: every op, alias patterns, boundary + random immediates. */
 static void emit_cases(long scale) {
@@ -756,7 +750,6 @@ int main(int argc, char** argv) {
     memcpy(g_ls0, g_ctx.ls, sizeof g_ls0);
     rpcs3_oracle_set_ls(g_ls0);
     for (int r = 0; r < 128; r++) fill_reg(r, 0);
-    long dbad = (g_audit || lifted) ? 0 : decode_check();
     int failing = 0;
 #ifdef LIFTED_CASES_INC
     if (lifted) {
@@ -768,12 +761,14 @@ int main(int argc, char** argv) {
         printf("spu_lifted_diff_test: %s\n", g_total_fail ? "FAIL" : "PASS");
         return g_total_fail ? 1 : 0;
     }
-#endif
+#else
     if (lifted) { printf("built without lifted cases (see tests/spu_diff.rs)\n"); return 2; }
+    long dbad = g_audit ? 0 : decode_check();
     for (int op = 1; op < R_COUNT; op++) {
         char nm[32]; lname(op, nm);
         if (only && strcmp(only, nm)) continue;
         if (op_magn(op) < 0) continue;
+        if (op == R_RDCH || op == R_WRCH || op == R_RCHCNT) continue;   /* the real channels: runtime/spu/tests */
         failing += run_op(op, scale, backend_interp, 0);
         if ((op & 7) == 0) for (int r = 0; r < 128; r++) fill_reg(r, 0);
         if (memcmp(g_ctx.ls, g_ls0, sizeof g_ls0)) { printf("LS corrupted after %s\n", nm); memcpy(g_ctx.ls, g_ls0, sizeof g_ls0); g_total_fail++; }
@@ -783,4 +778,5 @@ int main(int argc, char** argv) {
     int okk = !g_total_fail && !dbad;
     printf("spu_interp_diff_test%s: %s\n", g_audit ? " (audit hand-ref vs RPCS3)" : "", okk ? "PASS" : "FAIL");
     return okk ? 0 : 1;
+#endif
 }

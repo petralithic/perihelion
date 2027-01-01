@@ -355,24 +355,28 @@ impl Fixture {
         }
     }
 
-    /// The first `count` indices as triangles: each corner's first attribute's x, from the
-    /// block. None when no block serves it.
-    fn draw(&mut self, rsx: &Rsx, mem: &Memory, count: u32) -> Option<Vec<f32>> {
-        let (group, be) = (indexed(rsx, &[(0, count)]), self.backend());
+    /// The first `count` indices as triangles, from the block. None when no block serves it.
+    fn drawn(&mut self, be: &Backend, rsx: &Rsx, mem: &Memory, count: u32) -> Option<super::Drawn> {
         let ask = Ask {
             rsx,
-            group: &group,
+            group: &indexed(rsx, &[(0, count)]),
             layout: &self.layout,
             primitive: TRIANGLES,
             triangles: true,
             frame: self.frame,
             host: mem,
-            be: &be,
+            be,
         };
         let streams = Streams::new(rsx, &self.layout);
         let (blocks, b) = (&mut self.blocks, &mut self.builder);
         // SAFETY: `mem` gives pointers into its bytes; `be` is the test's.
-        let d = unsafe { blocks.draw(b, &ask, &streams) }?.unwrap();
+        Some(unsafe { blocks.draw(b, &ask, &streams) }?.unwrap())
+    }
+
+    /// [`Self::drawn`]: each corner's first attribute's x.
+    fn draw(&mut self, rsx: &Rsx, mem: &Memory, count: u32) -> Option<Vec<f32>> {
+        let be = self.backend();
+        let d = self.drawn(&be, rsx, mem, count)?;
         let Source::Block { gpu, base, indices } = d.source else {
             panic!("{d:?}");
         };
@@ -382,7 +386,9 @@ impl Fixture {
             // SAFETY: `draw` indices are there.
             List::Elements(p) => unsafe { *p.add(i) },
             // SAFETY: the same.
-            List::Guest(p) => u32::from(u16::from_be_bytes(unsafe { *p.cast::<[u8; 2]>().add(i) })),
+            List::Guest(p, _) => {
+                u32::from(u16::from_be_bytes(unsafe { *p.cast::<[u8; 2]>().add(i) }))
+            }
         };
         let corner = |i| vertices[index(i).wrapping_add_signed(base) as usize * slots];
         Some((0..d.draw as usize).map(corner).collect())
@@ -414,6 +420,29 @@ fn a_block_is_kept_until_written_or_lost() {
     k.heap.dead = 3;
     assert_eq!(k.draw(&rsx, &mem, 3).unwrap(), [9.0, 1.0, 2.0]);
     assert_eq!(k.heap.uploads.len(), 4, "a dead block is made again");
+}
+
+/// The watch sees pages: from the second write on, a block whose own bytes stayed is kept.
+#[test]
+fn a_write_beside_a_block_leaves_it() {
+    let (mut mem, rsx) = six();
+    let mut k = Fixture::new(1);
+    let mut draw = |mem: &Memory| (k.draw(&rsx, mem, 6).unwrap()[0], k.heap.uploads.len());
+    assert_eq!(draw(&mem), (0.0, 1));
+    mem.watch = Some((2, 2));
+    assert_eq!(draw(&mem), (0.0, 2), "its bytes were not known yet");
+    mem.watch = Some((3, 3));
+    assert_eq!(draw(&mem), (0.0, 2));
+    mem.floats(256, &[9.0]);
+    mem.watch = Some((4, 4));
+    assert_eq!(draw(&mem), (9.0, 3), "written after it was kept");
+    mem.floats(256, &[0.0]);
+    mem.watch = Some((5, 5));
+    assert_eq!(draw(&mem), (0.0, 4), "only the last bytes count");
+    k.blocks.always = true;
+    mem.watch = Some((6, 6));
+    k.draw(&rsx, &mem, 6).unwrap();
+    assert_eq!(k.heap.uploads.len(), 5, "switched off");
 }
 
 #[test]
@@ -579,4 +608,76 @@ fn a_base_index_carries_round() {
     set(&mut rsx, 0x173C, 0xF_FFFE);
     let x = Fixture::new(1).draw(&rsx, &mem, 3).unwrap();
     assert_eq!(x, [0.0, 1.0, 2.0]);
+}
+
+/// What [`sent16`] was given: a list's name, and its bytes unless it had them.
+type Sent = (u32, Option<Vec<u8>>);
+
+unsafe extern "C" fn sent16(
+    user: *mut c_void,
+    _: u32,
+    _: u32,
+    _: u32,
+    from: *const u8,
+    n: u32,
+    _: c_int,
+    list: u32,
+) -> *const u8 {
+    // SAFETY: `user` is the test's list, and `from` null or `n` indices.
+    unsafe {
+        let bytes = (!from.is_null()).then(|| std::slice::from_raw_parts(from, n as usize * 2));
+        (*user.cast::<Vec<Sent>>()).push((list, bytes.map(Into::into)));
+    }
+    std::ptr::null()
+}
+
+/// Draws `count` indices; the draw is dropped before it is issued unless `issued`.
+fn list_of(k: &mut Fixture, rsx: &Rsx, mem: &Memory, count: u32, issued: bool) -> Option<Sent> {
+    let mut be = k.backend();
+    be.draw_cached_kept16 = Some(sent16);
+    let d = k.drawn(&be, rsx, mem, count)?;
+    let mut sent: Vec<Sent> = Vec::new();
+    be.user = (&raw mut sent).cast();
+    if issued {
+        // SAFETY: the last answer, for `sent16` alone.
+        unsafe { d.issue(&be, 4, k.layout.stride, Some(k.blocks.lists())) };
+    }
+    sent.pop()
+}
+
+/// A list goes to the backend once a frame, and again as soon as anything about it may differ.
+#[test]
+fn a_list_drawn_again_is_only_named() {
+    let (mut mem, rsx) = six();
+    let mut k = Fixture::new(1);
+    let bytes = |first: u8| Some(vec![0, first, 0, 1, 0, 2]);
+    assert_eq!(
+        list_of(&mut k, &rsx, &mem, 3, false),
+        None,
+        "a dropped draw"
+    );
+    let (a, sent) = list_of(&mut k, &rsx, &mem, 3, true).unwrap();
+    assert_eq!(sent, bytes(0), "nothing was sent for the dropped one");
+    assert_eq!(list_of(&mut k, &rsx, &mem, 3, true), Some((a, None)));
+    // Another length is another list.
+    let (b, sent) = list_of(&mut k, &rsx, &mem, 6, true).unwrap();
+    assert!(b != a && sent.is_some());
+    // The game writes it in place, in the same frame.
+    mem.put(4096, &5u16.to_be_bytes());
+    mem.watch = Some((2, 2));
+    let (c, sent) = list_of(&mut k, &rsx, &mem, 3, true).unwrap();
+    assert!(c != a && sent == bytes(5));
+    assert_eq!(list_of(&mut k, &rsx, &mem, 3, true), Some((c, None)));
+    // The next frame, with nothing written.
+    k.frame = 1;
+    let (d, sent) = list_of(&mut k, &rsx, &mem, 3, true).unwrap();
+    assert!(d >> 16 != c >> 16 && sent == bytes(5));
+    // The backend begins anew.
+    let be = k.backend();
+    k.blocks.clear(&be);
+    let (e, sent) = list_of(&mut k, &rsx, &mem, 3, true).unwrap();
+    assert!(e >> 16 != d >> 16 && sent == bytes(5));
+    // Without the watch nothing says a list stayed: it goes with each draw.
+    mem.watch = None;
+    assert_eq!(list_of(&mut k, &rsx, &mem, 3, true), None);
 }

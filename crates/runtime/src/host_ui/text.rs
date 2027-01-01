@@ -194,7 +194,8 @@ impl Face {
         String::new()
     }
 
-    /// The letters as the host UI's own font has them (its older screens draw with that).
+    /// The letters as the host UI's own font has them (its older screens draw with that), without the
+    /// atlas.
     #[must_use]
     pub fn as_font(&self, f: &Font) -> Font {
         let mut g = f.g;
@@ -205,7 +206,10 @@ impl Face {
             line_h: self.line_h as i32,
             ascent: self.ascent as i32,
             g,
-            ..*f
+            atlas_w: f.atlas_w,
+            atlas_h: f.atlas_h,
+            pixels: Vec::new(),
+            gen_: f.gen_,
         }
     }
 }

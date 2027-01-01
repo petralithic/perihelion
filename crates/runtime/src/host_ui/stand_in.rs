@@ -2,7 +2,6 @@
 //! one choice, the classic look.
 
 use std::ffi::{c_char, c_int};
-use std::sync::atomic::AtomicI32;
 
 #[unsafe(no_mangle)]
 extern "C" fn aph_fps_cap_parse(_: *const c_char) -> c_int {
@@ -21,7 +20,3 @@ extern "C" fn aph_look_key() {}
 extern "C" fn aph_remaster_look() -> c_int {
     0
 }
-#[unsafe(no_mangle)]
-static g_aph_bloom: AtomicI32 = AtomicI32::new(1);
-#[unsafe(no_mangle)]
-static g_aph_spu_spin_us: AtomicI32 = AtomicI32::new(0);

@@ -54,12 +54,6 @@ pub fn is_wide(w: u32, h: u32) -> bool {
     active() && w > 2 * h
 }
 
-/// `int rsx_msaa_is_wide(uint32_t w, uint32_t h)`: [`is_wide`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_msaa_is_wide(w: u32, h: u32) -> std::ffi::c_int {
-    is_wide(w, h).into()
-}
-
 /// Whether a unit with this `SET_TEXTURE_FILTER` value resolves two-sample targets: its
 /// minification (bits 16-18) or magnification (bits 24-26) filter is the convolution one.
 ///
@@ -70,26 +64,6 @@ pub extern "C" fn rsx_msaa_is_wide(w: u32, h: u32) -> std::ffi::c_int {
 #[must_use]
 pub const fn resolves(filter: u32, two_samples: bool) -> bool {
     two_samples && ((filter >> 16) & 7 == 7 || (filter >> 24) & 7 == 4)
-}
-
-/// `int rsx_msaa_resolves(uint32_t filter)`: [`resolves`] for the frame being drawn.
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_msaa_resolves(filter: u32) -> std::ffi::c_int {
-    resolves(filter, active()).into()
-}
-
-/// `uint32_t rsx_msaa_grid(uint32_t surface_format)`: samples a pixel for the frame being
-/// drawn, x in bits 0-7 and y in bits 8-15.
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_msaa_grid(surface_format: u32) -> u32 {
-    let (x, y) = grid(surface_format, active());
-    x | y << 8
-}
-
-/// `int rsx_msaa_new_frame(void)`: [`new_frame`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_msaa_new_frame() -> std::ffi::c_int {
-    new_frame().into()
 }
 
 #[cfg(test)]

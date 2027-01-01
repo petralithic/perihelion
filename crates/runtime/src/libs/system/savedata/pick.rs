@@ -86,9 +86,16 @@ pub enum Pick {
     Nothing,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The screens a test's picks asked for, and how many saves each had.
+    pub static ASKED: std::cell::RefCell<Vec<(SaveScreen, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Tests have no window.
 #[cfg(test)]
-fn pick_save(_: SaveScreen, _: Vec<Entry>, _: Option<usize>, _: Delete) -> Option<Choice> {
+fn pick_save(s: SaveScreen, e: Vec<Entry>, _: Option<usize>, _: Delete) -> Option<Choice> {
+    ASKED.with_borrow_mut(|a| a.push((s, e.len())));
     None
 }
 
@@ -154,6 +161,7 @@ pub fn from_list(
     offer: &Offer,
 ) -> Pick {
     let rows = rows(store, &offer.saves);
+    let mut at_start = false;
     if !saving {
         if person {
             auto.cancel();
@@ -164,11 +172,14 @@ pub fn from_list(
                 println!("[cellSaveData] continue at start: loading {}", save.dir);
                 return Pick::Save(save.dir.clone());
             }
-            println!("[cellSaveData] continue at start: no save to load here, showing the list");
+            at_start = true;
+            println!("[cellSaveData] continue at start: no save to load here");
         }
     }
     let new = offer.new.as_ref().filter(|_| saving);
-    if !rows.is_empty() || new.is_some() {
+    // A player who asks to load is told when there is nothing, as the console's list does. At
+    // the start nobody asked.
+    if !rows.is_empty() || new.is_some() || !(saving || at_start) {
         let last = rows.len().wrapping_sub(1);
         let named = || {
             let name = offer.focus_name.as_ref()?;

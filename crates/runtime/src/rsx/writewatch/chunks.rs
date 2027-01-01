@@ -45,9 +45,9 @@ use super::{
     zeroed,
 };
 use std::ffi::{c_uint, c_void};
-use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release, SeqCst};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Interest chunks: 1 MB.
@@ -88,7 +88,8 @@ enum Opened {
     Already,
 }
 
-/// The poll's own bookkeeping (the walker thread's, behind a lock it alone takes).
+/// The poll's own bookkeeping, whose lock is also held for a chunk's first check and around the
+/// engine's own writes: the geometry thread checks pages beside the walker.
 struct Polls {
     generation: u32,
     generation_at: Instant,
@@ -327,11 +328,9 @@ impl Watch {
     }
 
     pub fn poll(&self, nr: usize) {
-        let Ok(mut g) = self.polls.lock() else {
-            return;
-        };
+        let mut g = self.lock();
         let w = &mut *g;
-        let epoch = self.epoch.fetch_add(1, Relaxed) + 1;
+        let epoch = self.epoch.load(Relaxed) + 1;
         // A new generation on a full poll at least GENERATION after the last.
         let new_gen = nr > 1 && w.generation_at.elapsed() >= GENERATION;
         if new_gen {
@@ -343,7 +342,7 @@ impl Watch {
                 eprintln!("[rsx ww] {f} faults so far; {hot} hot pages; {bad} mprotect failures");
             }
         }
-        let retry = new_gen && w.generation % HOT_RETRY == 0;
+        let retry = new_gen && w.generation.is_multiple_of(HOT_RETRY);
         let gen_now = w.generation;
         w.rearm.clear();
         for &(ea, size) in &RANGES[..nr] {
@@ -393,6 +392,7 @@ impl Watch {
                 }
             }
         }
+        self.publish(epoch);
     }
 
     /// Arms chunk `c` (every page `Free` -> `Armed`), stamping its pages with `epoch`.
@@ -414,21 +414,31 @@ impl Watch {
         Some(span(off, end, self.arena.shift))
     }
 
+    /// Arms those of the chunks `c0..=c1` never armed, under a new epoch (later than any a reader
+    /// has), so this check and every older one read as written once. Once a chunk, so out of line:
+    /// inlined it made each check save twelve registers.
+    #[cold]
+    #[inline(never)]
+    fn arm_chunks(&self, c0: usize, c1: usize) {
+        let _polls = self.lock();
+        let e = self.epoch.load(Relaxed) + 1;
+        for (c, armed) in self.interest[c0..=c1].iter().enumerate() {
+            if !armed.load(Relaxed) {
+                self.pull(c0 + c, e);
+                armed.store(true, Release);
+                count(&g_rsx_ww_demand_pulls, 1);
+            }
+        }
+        self.publish(e);
+    }
+
     fn since(&self, host: *const c_void, len: c_uint, epoch: u32, with_own: bool) -> bool {
         let Some((off, end)) = watched_range(self.arena.base, host, len) else {
             return true;
         };
         let (c0, c1) = span(off, end, CHUNK_SHIFT);
-        if self.interest[c0..=c1].iter().any(|i| !i.load(Relaxed)) {
-            // Chunks never armed: armed now, under a new epoch (later than any a reader has),
-            // so this check and every older one read as written once.
-            let e = self.epoch.fetch_add(1, Relaxed) + 1;
-            for (c, armed) in self.interest[c0..=c1].iter().enumerate() {
-                if !armed.swap(true, Relaxed) {
-                    self.pull(c0 + c, e);
-                    count(&g_rsx_ww_demand_pulls, 1);
-                }
-            }
+        if self.interest[c0..=c1].iter().any(|i| !i.load(Acquire)) {
+            self.arm_chunks(c0, c1);
         }
         let (p0, p1) = span(off, end, self.arena.shift);
         let per = self.pages_per_chunk();
@@ -442,8 +452,20 @@ impl Watch {
         })
     }
 
+    /// Whoever keeps it reads it before the bytes it stands for: every write a stamp up to it was
+    /// for is in them.
     pub fn epoch(&self) -> u32 {
-        self.epoch.load(Relaxed)
+        self.epoch.load(Acquire)
+    }
+
+    /// `epoch` is there for the readers, all of its stamps before it.
+    fn publish(&self, epoch: u32) {
+        self.epoch.store(epoch, Release);
+    }
+
+    /// Held by whoever stamps pages or arms them.
+    fn lock(&self) -> MutexGuard<'_, Polls> {
+        self.polls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub const fn page_size(&self) -> u32 {
@@ -468,6 +490,7 @@ impl Watch {
         let Some((p0, p1)) = self.polled_pages(host, len) else {
             return;
         };
+        let _polls = self.lock();
         let next = self.epoch() + 1;
         for p in (p0..=p1).filter(|&p| matches!(self.st(p), St::Dirty | St::Hot)) {
             self.stamp(p, next);
@@ -484,12 +507,23 @@ impl Watch {
         let Some((p0, p1)) = self.polled_pages(host, len) else {
             return;
         };
+        let _polls = self.lock();
         let next = self.epoch() + 1;
         for p in (p0..=p1).filter(|&p| self.st(p) != St::Free) {
             self.stamp_as(p, next, true);
         }
         let own = (p0..=p1).filter(|&p| self.st(p) == St::Own);
         self.arm(own.inspect(|&p| _ = self.dirty[p / 64].fetch_and(!(1 << (p % 64)), AcqRel)));
+    }
+
+    /// Stamps the pages under a new epoch. They stay as the store left them, for the next poll.
+    pub fn written_now(&self, host: *const c_void, len: c_uint) {
+        if let Some((p0, p1)) = self.polled_pages(host, len) {
+            let _polls = self.lock();
+            let epoch = self.epoch.load(Relaxed) + 1;
+            (p0..=p1).for_each(|p| self.stamp(p, epoch));
+            self.publish(epoch);
+        }
     }
 
     pub fn host_write(&self, host: *const c_void, len: usize) {
@@ -617,6 +651,15 @@ mod tests {
         put(p.wrapping_add(1), 8);
         rsx_ww_poll_heap();
         assert_eq!(since(e), 1);
+
+        // A copy of the walker's: seen before the next poll, which arms the page again.
+        let e = rsx_ww_epoch();
+        put(p, 10);
+        assert_eq!(since(e), 0);
+        super::super::written_now(p, len);
+        assert_eq!(since(e), 1);
+        assert_eq!(since(rsx_ww_epoch()), 0);
+        rsx_ww_poll();
 
         // The engine's own write: seen by caches, not as the guest's.
         let e = rsx_ww_epoch();

@@ -1,6 +1,6 @@
 //! Frame inputs and flash lights for replacement pixel shaders: the bookkeeping behind the Vulkan
-//! backend's `vk_fx_inputs` and `vk_fxl_draw` (`libs/video/rsx_vulkan_backend.c`, documented in
-//! `rsx_draw_engine.h` under "Frame inputs" and "Flash lights").
+//! backend's `vulkan::engine::inputs` and `vulkan::engine::stores`, documented in
+//! `rsx_draw_engine.h` under "Frame inputs" and "Flash lights".
 //!
 //! A replacement program names what it reads: `rsx_scene_depth` (a copy of its pass's depth),
 //! `rsx_scene_color` (a copy of its first colour target), `rsx_fx_lights` (the flash-light
@@ -33,11 +33,11 @@ pub const HISTORY_OUT: u32 = 16;
 pub const HDR_GAIN: u32 = 32;
 
 /// The sub-pixel offset, in pixels of the image drawn, for the scene draws of frame `frame`
-/// while a temporal pass reads `rsx_history`: the 2, 3 Halton sequence's first 8 points,
-/// centred on the pixel (each in -0.5..0.5). Over 8 frames they cover the pixel evenly, so the
-/// pass's running average converges on a supersampled image.
+/// while a temporal pass reads `rsx_history`: the 2, 3 Halton sequence's first `cycle` points
+/// ([`jitter_cycle`]), centred on the pixel (each in -0.5..0.5). Over a cycle they cover the pixel
+/// evenly, so the pass's running average converges on a supersampled image.
 #[must_use]
-pub fn jitter(frame: u32) -> (f32, f32) {
+pub fn jitter(frame: u32, cycle: u32) -> (f32, f32) {
     let halton = |mut i: u32, base: u32| {
         let (mut f, mut r) = (1.0f32, 0.0f32);
         while i > 0 {
@@ -47,8 +47,17 @@ pub fn jitter(frame: u32) -> (f32, f32) {
         }
         r
     };
-    let i = frame % 8 + 1;
+    let i = frame % cycle + 1;
     (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+}
+
+/// Frames until the offsets repeat, for a picture `sharper` times the scene's scale each way: 8 for
+/// each of its pixels in one of the scene's, so that every one of them is hit as often.
+#[must_use]
+pub fn jitter_cycle(sharper: f32) -> u32 {
+    let pixels = sharper.clamp(1.0, 4.0).powi(2);
+    // Less what a scale and its inverse leave over.
+    (8.0f32.mul_add(pixels, -1e-3)).ceil() as u32
 }
 
 /// What a program's HLSL asks for: the `DEPTH | COLOR | LIGHTS` bits, and the units whose
@@ -128,10 +137,9 @@ pub struct FrameFx {
 
 /// A flash-light turn the backend records ([`FrameFx::lights_turn`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
 pub struct Turn {
     /// Zero the whole buffer first (its first turn).
-    pub zero: u32,
+    pub zero: bool,
     /// Byte offset of the history slot the open frame's tiles go to.
     pub slot: u32,
     /// The frame count to write to the header.
@@ -163,8 +171,6 @@ pub const CONTACTS_AT: u32 = 6144;
 pub const CONTACTS_MAX: usize = 32;
 pub const CONTACT_BYTES: u32 = 32;
 pub const CONTACTS_BYTES: u32 = 16 + CONTACTS_MAX as u32 * CONTACT_BYTES;
-// The Vulkan backend's staging array for them (vk_fxl_draw) is this size.
-const _: () = assert!(CONTACTS_BYTES == 1040);
 /// Every claimed range of the flash-light buffer, as (name, first byte, bytes): a new user adds
 /// its range here, and a test fails if two overlap or one runs past [`LIGHT_BYTES`].
 pub const RANGES: [(&str, u32, u32); 9] = [
@@ -365,7 +371,7 @@ impl FrameFx {
         }
         self.unturned = false;
         let t = Turn {
-            zero: !self.zeroed as u32,
+            zero: !self.zeroed,
             slot: 16 + TILES + (self.turned % HISTORY) * (SLOT_HEADER + TILES),
             frame: self.turned.wrapping_add(1),
         };
@@ -429,9 +435,13 @@ mod tests {
 
     #[test]
     fn jitter_covers_the_pixel() {
-        let pts: Vec<_> = (0..8).map(jitter).collect();
+        let pts: Vec<_> = (0..8).map(|i| jitter(i, 8)).collect();
         assert_eq!(pts[0], (0.0, 1.0 / 3.0 - 0.5));
-        assert_eq!(jitter(8), pts[0]);
+        assert_eq!(jitter(8, 8), pts[0]);
+        assert_eq!([1.0, 1.5, 2.0, 9.0].map(jitter_cycle), [8, 18, 32, 128]);
+        // A longer cycle starts with the same points and goes on.
+        assert_eq!(jitter(5, 32), pts[5]);
+        assert_ne!(jitter(8, 32), pts[0]);
         let (mx, my) = pts.iter().fold((0.0, 0.0), |(a, b), p| (a + p.0, b + p.1));
         assert!(
             (mx / 8.0f32).abs() < 0.07 && (my / 8.0f32).abs() < 0.07,
@@ -547,11 +557,11 @@ mod tests {
     fn lights_turn_once_a_frame_through_the_ring() {
         let mut f = FrameFx::new();
         let t = f.lights_turn().unwrap();
-        assert_eq!((t.zero, t.slot, t.frame), (1, 272, 1));
+        assert_eq!((t.zero, t.slot, t.frame), (true, 272, 1));
         assert!(f.lights_turn().is_none());
         f.presented();
         let t = f.lights_turn().unwrap();
-        assert_eq!((t.zero, t.slot, t.frame), (0, 272 + 288, 2));
+        assert_eq!((t.zero, t.slot, t.frame), (false, 272 + 288, 2));
         for _ in 0..7 {
             f.presented();
             f.lights_turn();

@@ -71,7 +71,7 @@ impl Mutex {
         self.count.load(Ordering::Relaxed)
     }
 
-    /// Threads parked acquiring it.
+    /// Threads parked acquiring it, or owed it by a condition's signal (those count as one).
     #[must_use]
     pub fn waiters(&self) -> u32 {
         self.owner.waiters()
@@ -148,7 +148,29 @@ impl Mutex {
         depth
     }
 
-    /// Takes it back after a condition wait, at `depth`. Counts as a waiter while parked (the
+    /// A condition's signal picked thread `tid`: the mutex is that thread's next, before any that
+    /// asks for it from here on. As on lv2, whose signal moves the thread to the mutex's queue.
+    /// Quest for Booty hangs without it: its main thread signals, then finds the mutex free with
+    /// `sys_mutex_trylock` before the thread it woke has run.
+    pub(crate) fn bequeath(&self, tid: u64) {
+        self.owner.bequeath(tid);
+    }
+
+    /// Waits until the mutex is `tid`'s, which a signal picked, and takes it at `depth`.
+    pub(crate) fn inherit(&self, tid: u64, depth: u32) {
+        for _ in 0..YIELDS {
+            if self.owner() == tid {
+                break;
+            }
+            crate::platform::yield_now();
+        }
+        self.owner.inherit(tid, |wake, g| {
+            wake.wait(g).unwrap_or_else(PoisonError::into_inner)
+        });
+        self.count.store(depth, Ordering::Relaxed);
+    }
+
+    /// Takes it back after a condition wait that timed out, at `depth`. Counts as a waiter while parked (the
     /// slow path of [`Self::acquire`]).
     pub(crate) fn reacquire(&self, tid: u64, depth: u32) {
         self.acquire(tid, None, None);
@@ -216,7 +238,7 @@ pub fn destroy(id: u32) -> i32 {
     let _g = ADMIN.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(m) = get(id) else { return ESRCH };
     // No guest thread has this id. Held through the end of this life, it keeps a racing lock out.
-    let taken = m.waiters() == 0 && m.try_take(u64::MAX);
+    let taken = m.waiters() == 0 && m.try_take(u64::MAX >> 1);
     if !taken || m.waiters() > 0 {
         if taken {
             m.release();

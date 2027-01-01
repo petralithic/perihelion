@@ -19,7 +19,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
-use super::super::fifo::{Run, TRACE_N, Trace};
+use super::super::fifo::{Run, TRACE_N, Trace, walker_sees};
 use super::super::fifo_edge::{Side, leads_to};
 use super::{Word, decode};
 
@@ -980,12 +980,7 @@ fn packet<H: Host>(
             method
         };
         let has = |lo, hi| covers(method, last, lo, hi);
-        if last <= 0x1FFC
-            && !has(0x50, 0x50)
-            && !has(0x1A8, 0x1A8)
-            && !has(0x1800, 0x1800)
-            && !has(0x1D6C, 0x1D74)
-        {
+        if last <= 0x1FFC && !walker_sees(method, last) {
             h.engine_methods(method, sp, count, incrementing);
             n = count;
             if incrementing {
@@ -1006,7 +1001,7 @@ fn packet<H: Host>(
             break;
         }
         let m = if incrementing { method + i * 4 } else { method };
-        if fast && !matches!(m, 0x50 | 0x1800 | 0x1A8 | 0x1D6C..=0x1D74) {
+        if fast && !walker_sees(m, m) {
             let v = hspan.map_or_else(|| h.read32(dea), |sp| be(sp, i));
             h.engine_method(m, v);
             n += 1;

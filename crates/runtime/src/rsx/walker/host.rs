@@ -2,7 +2,7 @@
 //! `cellGcm_rsx_process_fifo`, which runs a pass.
 
 use std::cell::Cell;
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::sync::atomic::{Ordering::Release, fence};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -17,19 +17,17 @@ use super::{nv4097_release_publishes_get, report_clock};
 use crate::hle::guest;
 use crate::lv2::cell::env_on;
 use crate::rsx::commands::{ffi as commands, has_effect, nv};
+use crate::rsx::draw::engine::ffi::{
+    self as engine, rsx_draw_engine_dispatch, rsx_draw_engine_enabled, rsx_draw_engine_frame_mark,
+    rsx_draw_engine_method, rsx_draw_engine_methods,
+};
+use crate::rsx::draw::geometry::ahead;
+use crate::spurs::task_signal;
 use crate::{clock, ftrace, timeline};
 
 unsafe extern "C" {
-    // The draw engine, `rsx_draw_engine.h`.
-    safe fn rsx_draw_engine_enabled() -> c_int;
-    fn rsx_draw_engine_dispatch() -> *mut c_void;
-    fn rsx_draw_engine_methods(method: u32, be: *const u8, count: u32, incrementing: c_int);
-    safe fn rsx_draw_engine_method(m: u32, v: u32);
-    safe fn rsx_draw_engine_frame_mark(us: u64);
-    // Guest memory, `ppu_loader.cpp`.
+    // Guest memory, `ppu/memory.rs`.
     safe fn vm_plain_span(ea: u32, n: u32, write: c_int) -> *const u8;
-    // The SPURS task sets, `spu_workload.c`.
-    safe fn spu_taskset_round_busy(taskset: &mut u32, task: &mut u32) -> c_int;
 }
 
 /// Bytes behind `put` past which a pass goes on after a flip. Far more than a frame's commands, so
@@ -139,7 +137,8 @@ impl Pass<'_> {
         let (m, v) = ZSTENCIL_CLEAR;
         commands::process(m, v);
         if rsx_draw_engine_enabled() != 0 {
-            rsx_draw_engine_method(m, v);
+            // SAFETY: this is the walker's thread.
+            unsafe { rsx_draw_engine_method(m, v) };
         }
     }
 }
@@ -167,7 +166,9 @@ impl Host for Pass<'_> {
     fn read32(&mut self, ea: u32) -> u32 {
         guest::r32(ea)
     }
+    /// `get` or a label: what the draws before it name is the title's again.
     fn write32(&mut self, ea: u32, v: u32) {
+        ahead::settle();
         guest::w32(ea, v);
     }
     fn plain_span(&mut self, ea: u32, n: u32) -> *const u8 {
@@ -205,6 +206,7 @@ impl Host for Pass<'_> {
     /// With a backlog the pass goes on past the flip: stopping at each would let the title's ring
     /// fill (Virtua Fighter 5's "Command Buffer Overflow", God of War HD at 1 KB a tick).
     fn flip(&mut self, w: u32, put: u32) -> bool {
+        ahead::settle();
         self.flip_resets();
         let get = REGS.getoff.get();
         self.w.flips += 1;
@@ -219,7 +221,8 @@ impl Host for Pass<'_> {
         timeline::event(b'f', w, put.wrapping_sub(get));
         if let Some((since, line)) = self.w.pace.flip(timeline::now_us()) {
             if rsx_draw_engine_enabled() != 0 {
-                rsx_draw_engine_frame_mark(since);
+                // SAFETY: this is the walker's thread.
+                unsafe { rsx_draw_engine_frame_mark(since) };
             }
             static ON: OnceLock<bool> = OnceLock::new();
             if let Some(line) = line.filter(|_| env_on(&ON, "RSX_FLIP_HIST")) {
@@ -245,6 +248,7 @@ impl Host for Pass<'_> {
         self.w.trail.dump(&Game, &REGS, off);
     }
     fn resync(&mut self, why: &str, put: u32) {
+        ahead::settle();
         gcm::resync(why, put);
     }
     /// `GCM_PARK_GRACE_MS`. God of War HD has taken more than the 50 between moving `put` and
@@ -259,9 +263,7 @@ impl Host for Pass<'_> {
             number("GCM_REPORT_SPU_HOLD_MS").map_or(0, |n| u64::try_from(n).unwrap_or(0))
         });
         ms != 0 && {
-            let (mut set, mut task) = (0, 0);
-            let busy = spu_taskset_round_busy(&mut set, &mut task);
-            let busy = (busy != 0).then_some((busy, set, task));
+            let busy = task_signal::busy();
             self.w.hold.on(ms, REGS.getoff.get(), clock::ms(), busy)
         }
     }
@@ -272,6 +274,10 @@ impl Host for Pass<'_> {
         ftrace::span(ftrace::SEMA, 0, off, v, t0, t1);
     }
     fn method_3d(&mut self, m: u32, v: u32, legacy_live: bool, end: u32) {
+        // The title sees each of these: a reference, a label, a notifier.
+        if matches!(m, nv::SET_REFERENCE | nv::NOTIFY) || nv4097_release_publishes_get(m) {
+            ahead::settle();
+        }
         // Its label lands in `process`; who sees it must see `get` past the command too.
         if nv4097_release_publishes_get(m) && !self.get_eq_put {
             guest::w32(Game.control() + 4, end);
@@ -285,7 +291,12 @@ impl Host for Pass<'_> {
         }
         match m {
             nv::SET_REFERENCE => reference(v, REGS.getoff.get()),
-            0x01A8 | 0x1800 => gcm::report_method(m, v),
+            0x01A8 => gcm::report_method(m, v),
+            0x1800 => {
+                gcm::report_method(m, v);
+                // SAFETY: this is the walker's thread.
+                unsafe { engine::report(v) };
+            }
             _ => {}
         }
     }
@@ -298,7 +309,8 @@ impl Host for Pass<'_> {
         unsafe { rsx_draw_engine_methods(method, be.as_ptr(), count, c_int::from(incrementing)) }
     }
     fn engine_method(&mut self, m: u32, v: u32) {
-        rsx_draw_engine_method(m, v);
+        // SAFETY: this is the walker's thread.
+        unsafe { rsx_draw_engine_method(m, v) };
     }
     fn method_2d(&mut self, subch: u32, m: u32, v: u32) {
         gcm::method_2d(subch, m, v);
@@ -310,15 +322,19 @@ impl Host for Pass<'_> {
         gcm::copy_method(m, v)
     }
     fn user_command(&mut self, v: u32) {
+        ahead::settle();
         gcm::user_command(v);
     }
     fn queue_user_command(&mut self, v: u32) {
+        ahead::settle();
         gcm::queue_user_command(v);
     }
     fn set_flip_command(&mut self, buffer: u32) {
+        ahead::settle();
         gcm::flip_now(buffer);
     }
     fn recycle(&mut self, put: u32, stopped_at_flip: bool) -> u32 {
+        ahead::settle();
         RING.recycle_for(&Game, &REGS, &mut self.w.overran, put, stopped_at_flip)
     }
     fn publish_ref(&mut self) {
@@ -380,6 +396,8 @@ pub extern "C" fn cellGcm_rsx_process_fifo() {
             get_eq_put,
         };
         drain(&REGS, local, &Settings::get(), &mut pass);
+        // Nothing is left to do meanwhile, and a replay changes guest memory between passes.
+        ahead::settle();
         IN_PASS.set(false);
     }
     if t0 != 0 {

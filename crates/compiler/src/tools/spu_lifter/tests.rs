@@ -185,3 +185,53 @@ fn a_halt_stays_out_of_regions() {
             .all(|f| !f.body.join("\n").contains("goto loc_00000004;"))
     );
 }
+
+/// In code that moves, the address a call comes back to is worked out before the call: the called
+/// code may be another module, which leaves its own place in the context. Other code has it as a
+/// constant.
+#[test]
+fn a_call_from_code_that_moves_keeps_its_return_address() {
+    // bisl $0,$5; bisld and bisle $0,$5 (interrupts off and on); brsl $0,+8; brasl $0,0x18; two
+    // functions of one instruction for them.
+    const CALLS: [(&str, u32); 5] = [
+        ("bisl", rr(0x1A9, 0, 5, 0)),
+        ("bisld", rr(0x1A9, 0, 5, 0) | 0x20 << 14),
+        ("bisle", rr(0x1A9, 0, 5, 0) | 0x10 << 14),
+        ("brsl", ri16(0x066, 2, 0)),
+        ("brasl", ri16(0x062, 0x18 / 4, 0)),
+    ];
+    let ret = rr(0x1A8, 0, 0, 0);
+    let program = CALLS.map(|c| c.1).into_iter().chain([ret, ret]);
+    let bytes: Vec<u8> = program.flat_map(u32::to_be_bytes).collect();
+    let insns = disassemble(&bytes, 0);
+    for moves in [false, true] {
+        let mut l = Lifter::new(false, "", moves);
+        l.lift_function(&insns, 0, 0x14, &[], None);
+        let body = body(&l, 0);
+        let calls: Vec<&str> = body
+            .lines()
+            .filter(|line| line.contains("spu_drain_call("))
+            .collect();
+        assert_eq!(calls.len(), CALLS.len(), "{body}");
+        for (line, (ret, (name, _))) in calls.iter().zip((4..).step_by(4).zip(CALLS)) {
+            if moves {
+                let at = format!(
+                    "const uint32_t _ret = ((0x{ret:X}u + ctx->ls_delta + (uint32_t)ctx->reloc_delta) & 0x3FFFFu);"
+                );
+                let kept = line.find(&at).unwrap_or_else(|| panic!("{name}: {line}"));
+                let call = line.find("ctx->host_depth++;").unwrap();
+                assert!(kept < call, "{name}: {line}");
+                assert!(
+                    line.contains("spu_drain_call(ctx, _ret);"),
+                    "{name}: {line}"
+                );
+            } else {
+                assert!(
+                    line.contains(&format!("spu_drain_call(ctx, 0x{ret:X});"))
+                        && !line.contains("_ret"),
+                    "{name}: {line}"
+                );
+            }
+        }
+    }
+}

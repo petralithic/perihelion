@@ -532,22 +532,11 @@ fn prx_call(c: &mut PpuContext, nid: u32, opd: u32) {
     }
 }
 
-/// Registers the generated C table and the Rust modules, and warns if nothing registered.
+/// Registers the generated C table and the Rust modules. What the title imports and neither has
+/// is reported when it loads ([`crate::hle::unregistered`]).
 pub fn init() {
     host::register_generated();
     crate::hle::register_all(|nid, e| register(nid, e.name, e.handler));
-    if TABLE.generic_count() == 0 {
-        eprintln!(
-            "\n[ps3] WARNING: no HLE handlers are registered.\n  \
-             ppu_hle_register_all() registered nothing, so every firmware\n  \
-             import will return 0 and the first indirect call through one lands on\n  \
-             the import stub's own instruction word (a bare address like 0x39800000\n  \
-             is `li r12,0`, not a function).\n  \
-             Generate the table and add it to the build:\n      \
-             ps3-tools gen-hle-nids --all --out src/gen/ppu_hle_nids.cpp\n  \
-             See docs/GETTING_STARTED.md.\n"
-        );
-    }
 }
 
 pub mod ffi;

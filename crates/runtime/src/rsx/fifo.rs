@@ -7,7 +7,7 @@
 //! [`plain_run`] walks those packets back to back inside one contiguous span of the ring and
 //! stops at the first word that needs the full decode, which then goes on as before.
 
-use super::dispatch::Rsx;
+use super::dispatch::{Rsx, diag_on};
 
 /// The FIFO's last-headers ring (`s_tr_off`, `s_tr_w`, `s_tr_i`, in `walker::drain::Regs`, read when
 /// a bad branch is reported), kept as the drain pass keeps it.
@@ -56,16 +56,58 @@ fn plain(w: u32) -> Option<(u32, u32, bool)> {
     let count = (w >> 18) & 0x7FF;
     let method = w & 0x1FFC;
     let incrementing = ty == 0;
-    // Semaphores (offset, acquire, release), which the drain pass may hold.
-    if count == 0 || matches!(method, 0x64 | 0x68 | 0x6C) {
-        return None;
+    let methods = if incrementing { count } else { 1 };
+    let whole = count != 0 && methods <= u32::from(AHEAD[(method >> 2) as usize].plain);
+    whole.then_some((method, count, incrementing))
+}
+
+/// What lies ahead of a method, so that a packet is one comparison however many methods it covers.
+#[derive(Clone, Copy)]
+struct Ahead {
+    /// The methods from it on that the draw engine takes whole, to the end of the 3D class's: 0 for
+    /// one that the walker sees, or a semaphore's (offset, acquire, release), which the drain pass
+    /// may hold.
+    plain: u16,
+    /// The methods from it to the next that [`Run`] counts.
+    uncounted: u16,
+}
+
+/// By method, in words.
+static AHEAD: [Ahead; 0x800] = {
+    let mut table = [Ahead {
+        plain: 0,
+        uncounted: 0,
+    }; 0x800];
+    let (mut plain, mut uncounted) = (0, u16::MAX / 2);
+    let mut i = table.len();
+    while i > 0 {
+        i -= 1;
+        let m = i as u32 * 4;
+        let counted = matches!(m, 0x1814 | 0x1824 | 0x1D94);
+        plain = if walker_sees(m, m) { 0 } else { plain + 1 };
+        uncounted = if counted { 0 } else { uncounted + 1 };
+        table[i].uncounted = uncounted;
+        if !matches!(m, 0x64 | 0x68 | 0x6C) {
+            table[i].plain = plain;
+        }
     }
-    // The C fast path's exclusions (PK_HAS): reference, report DMA, report, the
-    // semaphore/flip-wait block at 0x1D6C..=0x1D74, and nothing past the 3D class's methods.
-    let last = method + if incrementing { (count - 1) * 4 } else { 0 };
-    let has = |lo: u32, hi: u32| method <= hi && last >= lo;
-    let hit = has(0x50, 0x50) || has(0x1A8, 0x1A8) || has(0x1800, 0x1800) || has(0x1D6C, 0x1D74);
-    (last <= 0x1FFC && !hit).then_some((method, count, incrementing))
+    table
+};
+
+/// Whether one of the subchannel-0 methods `first` to `last` does something outside the draw
+/// engine, so the walker takes the packet word by word: the reference value, a notify, the contexts
+/// of notifies, labels and reports (0x180, 0x1A4 and 0x1A8, with the others between them, which are
+/// rare), a report, and the labels' offset and releases.
+pub const fn walker_sees(first: u32, last: u32) -> bool {
+    const fn has(at: (u32, u32), lo: u32, hi: u32) -> bool {
+        at.0 <= hi && at.1 >= lo
+    }
+    let at = (first, last);
+    has(at, 0x50, 0x50)
+        || has(at, 0x104, 0x104)
+        || has(at, 0x180, 0x1A8)
+        || has(at, 0x1800, 0x1800)
+        || has(at, 0x1D6C, 0x1D74)
 }
 
 /// Walks the plain method packets at the start of `span` (the ring from the walker's `get`,
@@ -85,6 +127,8 @@ pub unsafe fn plain_run(
 ) -> Run {
     let mut r = Run::default();
     let mut at = 0usize;
+    // Asked once a run, not once a packet.
+    let traced = diag_on();
     // The header through `first_chunk`: one bounds check and one load. Indexing its four
     // bytes apart (after `at + 4 <= len`, which LLVM cannot carry over a possibly wrapping
     // add) compiled to four compares and branches, four byte loads, three ORs and a REV.
@@ -113,14 +157,21 @@ pub unsafe fn plain_run(
         }
         if count != 0 {
             let words = span[data..end].as_chunks::<4>().0;
-            dispatch.methods(method, words, incrementing);
+            if traced {
+                dispatch.methods(method, words, incrementing);
+            } else {
+                dispatch.words(method, words, incrementing);
+            }
             r.methods += count;
-            // Each word of a non-incrementing packet writes its one method again.
-            let last = method + if incrementing { (count - 1) * 4 } else { 0 };
-            let per = if incrementing { 1 } else { count };
-            let has = |m| u32::from(method <= m && last >= m) * per;
-            r.draws += has(0x1814) + has(0x1824);
-            r.clears += has(0x1D94);
+            let methods = if incrementing { count } else { 1 };
+            if methods > u32::from(AHEAD[(method >> 2) as usize].uncounted) {
+                // Each word of a non-incrementing packet writes its one method again.
+                let last = method + (methods - 1) * 4;
+                let per = if incrementing { 1 } else { count };
+                let has = |m| u32::from(method <= m && last >= m) * per;
+                r.draws += has(0x1814) + has(0x1824);
+                r.clears += has(0x1D94);
+            }
         }
         r.last = at as u32;
         r.headers += 1;
@@ -133,6 +184,26 @@ pub unsafe fn plain_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table against the rule it stands for, for every packet that starts at a method.
+    #[test]
+    fn a_packet_is_plain_as_its_methods_say() {
+        for method in (0..0x2000u32).step_by(4) {
+            for count in 1..0x7FF {
+                let last = method + (count - 1) * 4;
+                let held = matches!(method, 0x64 | 0x68 | 0x6C);
+                let whole = |last| !held && last <= 0x1FFC && !walker_sees(method, last);
+                let word = count << 18 | method;
+                assert_eq!(plain(word).is_some(), whole(last), "{method:X} {count}");
+                let again = plain(2 << 29 | word).is_some();
+                assert_eq!(again, whole(method), "{method:X} again");
+                let counted = [0x1814, 0x1824, 0x1D94];
+                let any = counted.iter().any(|&m| method <= m && m <= last);
+                let ahead = AHEAD[(method >> 2) as usize].uncounted;
+                assert_eq!(count > u32::from(ahead), any, "{method:X} {count}");
+            }
+        }
+    }
     use crate::rsx::dispatch::tests::file;
 
     #[test]
@@ -151,9 +222,22 @@ mod tests {
         assert_eq!(plain((1 << 18) | 0x68), None, "semaphore acquire");
         assert_eq!(plain((4 << 18) | 0x1A0), None, "runs over the report DMA");
         assert_eq!(plain((1 << 18) | 0x1800), None, "report");
+        assert_eq!(plain((1 << 18) | 0x1A4), None, "which memory labels are in");
+        assert_eq!(plain((2 << 18) | 0x100), None, "runs over a notify");
         assert_eq!(plain((2 << 18) | 0x1D70), None, "flip-wait block");
         assert_eq!(plain((2 << 18) | 0x1FFC), None, "past 0x1FFC");
         assert_eq!(plain(0x4008_1814), Some((0x1814, 2, false)));
+    }
+
+    /// One left out never happens, and a title that waits for it stops.
+    #[test]
+    fn the_walker_sees_every_method_with_an_effect() {
+        for m in (0..0x2000).step_by(4) {
+            let effect = crate::rsx::commands::has_effect(m) || matches!(m, 0x1A8 | 0x1800);
+            let between = (0x184..0x1A4).contains(&m);
+            assert_eq!(walker_sees(m, m), effect || between, "0x{m:04X}");
+        }
+        assert!(walker_sees(0x40, 0x60) && !walker_sees(0x54, 0x100));
     }
 
     #[test]

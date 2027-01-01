@@ -30,9 +30,11 @@
 
 use super::stream::Stream;
 use super::{Open, env, host};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// A dialogue or streamed-sound entry's span in an open archive.
 #[derive(Clone, Default)]
@@ -331,6 +333,35 @@ pub fn dlg_category(key: &str, at: u64, space: i32) -> (i32, String, u64) {
 
 fn be(b: &[u8]) -> u64 {
     b.iter().fold(0, |v, &x| (v << 8) | u64::from(x))
+}
+
+/// Each archive's spans by host path, with the file's length and time when they were read.
+type Indexes = BTreeMap<String, (u64, SystemTime, Arc<[Span]>)>;
+static INDEXES: Mutex<Indexes> = Mutex::new(BTreeMap::new());
+
+/// [`psarc_index`] for a read-only open of `hpath`, read once for as long as the file is the same.
+///
+/// A title may open an archive for every part of it: Tools of Destruction copies its levels to the
+/// hard disk so, a megabyte an open, and each read the index and unpacked the line tables again.
+pub fn psarc_index_once(who: &str, hpath: &str, f: &Stream) -> Arc<[Span]> {
+    let stamp = f.stamp();
+    if let Some((len, time)) = stamp
+        && let Some((l, t, spans)) = lock(&INDEXES).get(hpath)
+        && (*l, *t) == (len, time)
+    {
+        return spans.clone();
+    }
+    let spans: Arc<[Span]> = psarc_index(who, f).into();
+    if let Some((len, time)) = stamp {
+        lock(&INDEXES).insert(hpath.to_owned(), (len, time, spans.clone()));
+    }
+    spans
+}
+
+/// Forgets the index of `hpath`, which is about to be written: a host may be late to change the
+/// file's time.
+pub fn psarc_forget(hpath: &str) {
+    lock(&INDEXES).remove(hpath);
 }
 
 /// Reads an archive's index at open: the spans of its dialogue and streamed-sound entries, and

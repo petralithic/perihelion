@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex as HostMutex, MutexGuard, PoisonError};
 
-use super::cell::{EAGAIN, EBUSY, ECANCELED, ESRCH, ETIMEDOUT, OK, deadline};
+use super::cell::{EBUSY, ECANCELED, ESRCH, ETIMEDOUT, OK, Turn, deadline};
 use crate::clock::Deadline;
 
 /// Queues alive at once.
@@ -73,6 +73,7 @@ impl Queue {
 }
 
 static TABLE: [Queue; MAX] = [const { Queue::new() }; MAX];
+static TURN: Turn = Turn::new();
 /// Each live queue's IPC key (0: none), apart from the queues so that a lookup, which the audio
 /// thread makes every block, reads one small array and takes no lock.
 static KEYS: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
@@ -100,20 +101,19 @@ pub fn create(key: u64, size: i32) -> Result<u32, i32> {
         .ok()
         .filter(|s| (1..=DEPTH).contains(s))
         .unwrap_or(DEPTH);
-    for (id, (q, k)) in (1..).zip(TABLE.iter().zip(&KEYS)) {
-        let mut s = q.lock();
+    TURN.give(MAX, |i| {
+        let mut s = TABLE[i].lock();
         if s.live {
-            continue;
+            return false;
         }
         s.live = true;
         s.cancelled = false;
         s.capacity = capacity;
         s.waiters = 0;
         s.events = VecDeque::with_capacity(capacity);
-        k.store(key, Ordering::Relaxed);
-        return Ok(id);
-    }
-    Err(EAGAIN)
+        KEYS[i].store(key, Ordering::Relaxed);
+        true
+    })
 }
 
 /// `sys_event_queue_destroy`: `EBUSY` while receivers wait, unless `force`, which returns every

@@ -1,12 +1,13 @@
 //! Block-compressed guest textures on a GPU that takes none: most Mali phones have no BC1-3,
 //! the form nearly every PS3 texture ships in, and the backend refuses to create one. This
-//! layer, under the proxy, creates an RGBA8 texture instead and unpacks each level as it is
-//! uploaded, on the backend's thread.
+//! layer, under the proxy, creates an ASTC 4x4 texture instead and converts each level as it is
+//! uploaded (`astc-blocks`), on the backend's thread. It takes twice BC1's memory and as much as
+//! BC2's and BC3's. Where the GPU has no ASTC either, and for 3D textures, it is RGBA8: eight
+//! and four times as much.
 //!
-//! The backend is asked once, by creating a 4x4 BC1 image; where it says yes nothing is
-//! wrapped. `RSX_NO_BC=1` takes the answer as no, to test this on a GPU that has BC.
-//!
-//! RGBA8 takes eight times BC1's memory and four times BC2's and BC3's.
+//! The backend is asked once, by creating a 4x4 image of each; where it takes BC1 nothing is
+//! wrapped. `RSX_NO_BC=1` takes that answer as no, to test this on a GPU that has BC, and
+//! `RSX_NO_ASTC=1` the other.
 
 use super::backend::{Backend, Enum};
 use super::handles::Fx;
@@ -21,6 +22,8 @@ const RGBA8: Enum = 3;
 const BC1: Enum = 4;
 const BC2: Enum = 5;
 const BC3: Enum = 6;
+/// `RSX_BE_FMT_ASTC_4X4`.
+const ASTC: Enum = 15;
 
 /// How a texture's uploads are packed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,11 +48,36 @@ impl Blocks {
     }
 
     const fn bytes(self) -> usize {
+        self.astc().block_bytes()
+    }
+
+    const fn astc(self) -> astc_blocks::From {
         match self {
-            Self::Bc1 => 8,
-            Self::Bc2 | Self::Bc3 => 16,
+            Self::Bc1 => astc_blocks::From::Bc1,
+            Self::Bc2 => astc_blocks::From::Bc2,
+            Self::Bc3 => astc_blocks::From::Bc3,
         }
     }
+}
+
+/// What a texture is here in place of its blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kept {
+    from: Blocks,
+    astc: bool,
+}
+
+/// Turns a `w` x `h` image, whose block rows are `row_bytes` apart, into tight rows of ASTC
+/// blocks. Blocks past the end of `src` are left out of the last row.
+fn convert(from: Blocks, src: &[u8], row_bytes: usize, w: usize, h: usize, out: &mut Vec<u8>) {
+    out.clear();
+    let (across, down) = (w.div_ceil(4), h.div_ceil(4));
+    for row in src.chunks(row_bytes.max(1)).take(down) {
+        let row = &row[..row.len().min(across * from.bytes())];
+        astc_blocks::convert(from.astc(), astc_blocks::Maps::Colours, row, out);
+    }
+    // The backend reads as much as the size asks for.
+    out.resize(across * down * astc_blocks::BLOCK, 0);
 }
 
 /// Unpacks a `w` x `h` image, whose block rows are `row_bytes` apart, into tight RGBA8 rows.
@@ -83,9 +111,11 @@ struct Layer {
     /// Where the C table `real` was copied from.
     real_at: usize,
     table: Backend,
+    /// Whether the GPU takes ASTC.
+    astc: bool,
     /// The textures created here, by the backend's handle. Calls come from one thread at a
     /// time (the worker, or the render thread after a sync), so the lock is never contended.
-    made: Mutex<HashMap<u32, Blocks, BuildHasherDefault<Fx>>>,
+    made: Mutex<HashMap<u32, Kept, BuildHasherDefault<Fx>>>,
 }
 
 // SAFETY: the C table is called by one thread at a time, as the proxy above guarantees; the
@@ -97,7 +127,7 @@ unsafe impl Send for Layer {}
 static LAYER: OnceLock<Layer> = OnceLock::new();
 
 thread_local! {
-    /// The unpacked level, kept between uploads.
+    /// The converted level, kept between uploads.
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -105,7 +135,7 @@ thread_local! {
 const KEEP: usize = 4 << 20;
 
 impl Layer {
-    fn kind(&self, texture: u32) -> Option<Blocks> {
+    fn kind(&self, texture: u32) -> Option<Kept> {
         self.made
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -113,7 +143,7 @@ impl Layer {
             .copied()
     }
 
-    fn note(&self, texture: u32, kind: Blocks) -> u32 {
+    fn note(&self, texture: u32, kind: Kept) -> u32 {
         if texture != 0 {
             self.made
                 .lock()
@@ -124,29 +154,35 @@ impl Layer {
     }
 }
 
-/// Unpacks a level at `data` and gives it to `up` with its new row size.
+/// Converts a level at `data` and gives it to `up` with its new row size and rows.
 ///
 /// # Safety
 ///
 /// `data` has `rows` block rows, `row_bytes` apart, the last at least one row of blocks long.
-unsafe fn with_unpacked(
-    kind: Blocks,
+unsafe fn with_converted(
+    kind: Kept,
     (w, h): (u32, u32),
     data: *const c_void,
     row_bytes: u32,
     rows: u32,
-    up: impl FnOnce(*const c_void, u32),
+    up: impl FnOnce(*const c_void, u32, u32),
 ) {
     if data.is_null() || w == 0 || h == 0 || rows == 0 {
         return;
     }
     let (w, h, row) = (w as usize, h as usize, row_bytes as usize);
-    let len = (rows as usize - 1) * row + row.min(w.div_ceil(4) * kind.bytes());
+    let len = (rows as usize - 1) * row + row.min(w.div_ceil(4) * kind.from.bytes());
     // SAFETY: the caller's contract.
     let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
     SCRATCH.with_borrow_mut(|out| {
-        unpack(kind, src, row, w, h, out);
-        up(out.as_ptr().cast(), w as u32 * 4);
+        let (row, rows) = if kind.astc {
+            convert(kind.from, src, row, w, h, out);
+            (w.div_ceil(4) * astc_blocks::BLOCK, h.div_ceil(4))
+        } else {
+            unpack(kind.from, src, row, w, h, out);
+            (w * 4, h)
+        };
+        up(out.as_ptr().cast(), row as u32, rows as u32);
         if out.capacity() > KEEP {
             *out = Vec::new();
         }
@@ -166,11 +202,18 @@ unsafe extern "C" fn create(
     let Some((l, f)) = LAYER.get().and_then(|l| Some((l, l.real.texture_create?))) else {
         return 0;
     };
-    let kind = Blocks::wanted(fmt, rsx_fmt);
-    let fmt = if kind.is_some() { RGBA8 } else { fmt };
-    // SAFETY: the backend's own function with the engine's arguments.
-    let t = unsafe { f(user, fmt, w, h, mips, faces, remap, rsx_fmt) };
-    kind.map_or(t, |k| l.note(t, k))
+    let make = |fmt| {
+        // SAFETY: the backend's own function with the engine's arguments.
+        unsafe { f(user, fmt, w, h, mips, faces, remap, rsx_fmt) }
+    };
+    let Some(from) = Blocks::wanted(fmt, rsx_fmt) else {
+        return make(fmt);
+    };
+    let astc = if l.astc { make(ASTC) } else { 0 };
+    if astc != 0 {
+        return l.note(astc, Kept { from, astc: true });
+    }
+    l.note(make(RGBA8), Kept { from, astc: false })
 }
 
 unsafe extern "C" fn create_3d(
@@ -193,7 +236,7 @@ unsafe extern "C" fn create_3d(
     let fmt = if kind.is_some() { RGBA8 } else { fmt };
     // SAFETY: as in `create`.
     let t = unsafe { f(user, fmt, w, h, d, mips, remap, rsx_fmt) };
-    kind.map_or(t, |k| l.note(t, k))
+    kind.map_or(t, |from| l.note(t, Kept { from, astc: false }))
 }
 
 #[allow(clippy::too_many_arguments)] // the C table's slot
@@ -215,8 +258,8 @@ unsafe extern "C" fn upload(
         // SAFETY: the engine passes `rows` rows of blocks; the backend copies what it is given
         // before it returns.
         Some(kind) => unsafe {
-            with_unpacked(kind, (w, h), data, row_bytes, rows, |p, row| {
-                f(user, texture, face, mip, w, h, p, row, h);
+            with_converted(kind, (w, h), data, row_bytes, rows, |p, row, rows| {
+                f(user, texture, face, mip, w, h, p, row, rows);
             });
         },
         // SAFETY: the engine's own arguments.
@@ -243,7 +286,7 @@ unsafe extern "C" fn upload_3d(
     match l.kind(texture) {
         // SAFETY: as in `upload`; a slice's rows follow from its height.
         Some(kind) => unsafe {
-            with_unpacked(kind, (w, h), data, row_bytes, h.div_ceil(4), |p, row| {
+            with_converted(kind, (w, h), data, row_bytes, h.div_ceil(4), |p, row, _| {
                 f(user, texture, z, mip, w, h, p, row);
             });
         },
@@ -264,17 +307,17 @@ unsafe extern "C" fn release(user: *mut c_void, texture: u32) {
     unsafe { f(user, texture) };
 }
 
-/// Whether the backend takes BC1, by asking it for a small one.
+/// Whether the backend takes a format, by asking it for a small image.
 ///
 /// # Safety
 ///
 /// `real` is a live backend, on the thread that may call it.
-unsafe fn has_bc(real: &Backend) -> bool {
+unsafe fn has(real: &Backend, fmt: Enum) -> bool {
     let (Some(create), Some(release)) = (real.texture_create, real.texture_release) else {
-        return true; // nothing to stand in for
+        return fmt == BC1; // nothing to stand in for
     };
     // SAFETY: the caller's contract.
-    let t = unsafe { create(real.user, BC1, 4, 4, 1, 1, 0, 0) };
+    let t = unsafe { create(real.user, fmt, 4, 4, 1, 1, 0, 0) };
     if t != 0 {
         // SAFETY: the handle just made.
         unsafe { release(real.user, t) };
@@ -298,15 +341,19 @@ pub unsafe fn wrap(real: *const Backend) -> *const Backend {
     }
     // SAFETY: the caller's contract.
     let table = unsafe { *real };
-    let off = std::env::var("RSX_NO_BC").is_ok_and(|e| e.starts_with('1'));
+    let off = |name| std::env::var(name).is_ok_and(|e| e.starts_with('1'));
     // SAFETY: the caller's contract.
-    if !off && unsafe { has_bc(&table) } {
+    let takes = |name, fmt| !off(name) && unsafe { has(&table, fmt) };
+    if takes("RSX_NO_BC", BC1) {
         return real;
     }
-    eprintln!("[rsx] this GPU takes no BC textures: they are unpacked to RGBA8");
+    let astc = takes("RSX_NO_ASTC", ASTC);
+    let into = if astc { "ASTC" } else { "RGBA8" };
+    eprintln!("[rsx] this GPU takes no BC textures: they become {into}");
     let l = LAYER.get_or_init(|| Layer {
         real: table,
         real_at: real as usize,
+        astc,
         table: Backend {
             texture_create: table.texture_create.map(|_| create as _),
             texture_upload: table.texture_upload.map(|_| upload as _),
@@ -377,6 +424,31 @@ mod tests {
         assert_eq!(out.len(), 256);
         assert_eq!(out[..4], [255; 4]);
         assert_eq!(out[252..], [0; 4]);
+    }
+
+    #[test]
+    fn blocks_are_converted_by_rows_and_the_rest_is_filled() {
+        // 6x5 again, its rows 24 bytes apart, and nothing after the first block of the second.
+        let mut src = [solid(0xF800), solid(0x07E0), [9; 8], solid(0x001F)].concat();
+        let mut out = Vec::new();
+        convert(Blocks::Bc1, &src, 24, 6, 5, &mut out);
+        assert_eq!(out.len(), 4 * 16);
+        let block = |b: &[u8]| {
+            let mut out = Vec::new();
+            astc_blocks::convert(
+                astc_blocks::From::Bc1,
+                astc_blocks::Maps::Colours,
+                b,
+                &mut out,
+            );
+            out
+        };
+        assert_eq!(out[16..32], block(&solid(0x07E0)));
+        assert_eq!(out[32..48], block(&solid(0x001F)));
+        assert_eq!(out[48..], [0; 16]);
+        src.clear();
+        convert(Blocks::Bc3, &src, 0, 4, 4, &mut out);
+        assert_eq!(out, [0; 16]);
     }
 
     #[test]

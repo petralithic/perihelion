@@ -21,6 +21,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// Payloads above this live in a heap block.
 pub const BIG: usize = 256 << 10;
@@ -141,6 +142,7 @@ impl Shared {
                 r_seen: 0,
                 unpub: 0,
                 pub_cmds: PUB_CMDS,
+                before: None,
                 room_waits: 0,
                 room_us: 0,
             },
@@ -192,7 +194,13 @@ pub struct Blob {
 }
 
 impl Blob {
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
     /// The payload's size in bytes.
+    #[must_use]
     pub const fn len(self) -> u32 {
         self.len
     }
@@ -234,6 +242,9 @@ pub struct Producer<'a> {
     unpub: u32,
     /// Publish after this many commands ([`PUB_CMDS`]; `APH_PX_PUB_CMDS` on Android).
     pub_cmds: u32,
+    /// Called before each publish: another queue whose entries the consumer waits for at records
+    /// of this one publishes there first.
+    pub before: Option<fn()>,
     /// Waits for room, and their microseconds (counted when the caller asks).
     pub room_waits: u64,
     pub room_us: u64,
@@ -251,6 +262,9 @@ impl Producer<'_> {
 
     /// Hand everything written so far to the consumer.
     pub fn publish(&mut self) {
+        if let Some(f) = self.before {
+            f();
+        }
         self.unpub = 0;
         if self.sh.w.load(Relaxed) == self.wl {
             return;
@@ -425,6 +439,39 @@ impl Producer<'_> {
         self.wait(|sh| sh.r.load(SeqCst) == wl && sh.idle.load(SeqCst));
     }
 
+    /// Whether the consumer has yet to finish something written.
+    #[inline]
+    pub fn busy(&mut self) -> bool {
+        if self.r_seen != self.wl {
+            self.r_seen = self.sh.r.load(Acquire);
+        }
+        self.r_seen != self.wl
+    }
+
+    /// Bytes free, at least.
+    pub fn room(&mut self) -> u64 {
+        if self.wl - self.r_seen > self.sh.size / 2 {
+            self.r_seen = self.sh.r.load(Acquire);
+        }
+        self.sh.size - (self.wl - self.r_seen)
+    }
+
+    /// Publish and wait until the consumer is through with everything, spinning up to `spin` pauses
+    /// before it sleeps. Unlike [`Self::sync`] the consumer may still be awake.
+    #[cold]
+    pub fn drained(&mut self, spin: u32) {
+        self.publish();
+        for _ in 0..spin {
+            if !self.busy() {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let wl = self.wl;
+        self.wait(|sh| sh.r.load(SeqCst) == wl);
+        self.r_seen = wl;
+    }
+
     /// Wait while more than `max` presents are queued.
     #[cold]
     pub fn throttle(&self, max: i32) {
@@ -468,6 +515,12 @@ impl Rec {
         }
     }
 }
+
+/// How long an idle consumer naps before it looks again: the most a producer that begins to wait for it
+/// loses. 60 us saved half as much, 300 and 600 no more. Windows' timers are too coarse for it.
+const NAP: Duration = Duration::from_micros(150);
+/// Naps with nothing new before it sleeps until it is woken.
+const NAPS: u32 = 3;
 
 /// The worker's half.
 pub struct Consumer<'a> {
@@ -525,15 +578,26 @@ impl Consumer<'_> {
         self.sh.wake_producer();
     }
 
-    /// Nothing to replay: publish the position, spin up to `spin` pauses for more, then
-    /// sleep until there is. False once told to quit with the ring empty.
+    /// Nothing to replay: publish the position, then nap up to [`NAPS`] times, or on Windows spin up to
+    /// `spin` pauses, for more; then sleep until there is. False once told to quit with the ring empty.
+    ///
+    /// A consumer faster than the producer runs out many times a frame. Asleep, it costs the producer a
+    /// lock and a wake at its next batch, and itself a wait for that lock; a nap ends by itself with more
+    /// batches there, and the producer never knew.
     #[cold]
     pub fn idle(&mut self, spin: u32) -> bool {
         if self.r_pub != self.r {
             self.publish();
         }
-        for _ in 0..spin {
-            std::hint::spin_loop();
+        for _ in 0..if cfg!(windows) { spin } else { NAPS } {
+            if cfg!(windows) {
+                std::hint::spin_loop();
+            } else if self.sh.waiting.load(SeqCst) || self.sh.quit.load(SeqCst) {
+                // One that waits for the ring to be empty waits for `idle` below, too.
+                break;
+            } else {
+                std::thread::sleep(NAP);
+            }
             if self.sh.w.load(Acquire) != self.r {
                 return true;
             }
@@ -572,6 +636,72 @@ mod tests {
             c.advance(rec);
         }
         c.publish();
+    }
+
+    /// A consumer that naps is in nobody's way: each sync ends, and nothing is lost or replayed twice.
+    #[test]
+    fn a_nap_loses_nothing_and_ends_for_a_sync() {
+        let sh = Shared::new(64 << 10).unwrap();
+        let (mut p, mut c) = sh.split();
+        std::thread::scope(|s| {
+            let all = s.spawn(move || {
+                let mut out = Vec::new();
+                while {
+                    drain(&mut c, &mut out);
+                    c.idle(0)
+                } {}
+                out
+            });
+            for i in 0..200u32 {
+                p.push_with(10 + i, [&i.to_ne_bytes()], |[b]| b, false);
+                p.publish();
+                // Before, during and after its naps.
+                std::thread::sleep(Duration::from_micros(u64::from(i % 8) * 90));
+                if i % 5 == 0 {
+                    p.sync();
+                }
+            }
+            p.quit_and_wake();
+            assert!(all.join().unwrap().iter().map(|r| r.0).eq(10..210));
+        });
+    }
+
+    /// `drained` comes back once the consumer is through with the last record, not when it has
+    /// taken it.
+    #[test]
+    fn drained_waits_for_the_last_record_to_be_done() {
+        use std::sync::atomic::AtomicU32;
+        let sh = Shared::new(64 << 10).unwrap();
+        let (mut p, mut c) = sh.split();
+        let done = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                loop {
+                    let Some(r) = c.peek() else {
+                        if c.idle(100) {
+                            continue;
+                        }
+                        return;
+                    };
+                    if r.op != OP_PAD {
+                        std::thread::sleep(Duration::from_micros(50));
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    c.advance(r);
+                }
+            });
+            let mut n = 0;
+            for round in 0..200u32 {
+                for _ in 0..round % 7 {
+                    p.push(100, round, false);
+                    n += 1;
+                }
+                p.drained(if round % 2 == 0 { 0 } else { 10_000 });
+                assert!(!p.busy());
+                assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), n);
+            }
+            p.quit_and_wake();
+        });
     }
 
     #[test]
@@ -686,7 +816,7 @@ mod tests {
             }
             p.publish();
             s.spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20));
                 let rec = c.peek().unwrap();
                 c.advance(rec);
                 c.presented();

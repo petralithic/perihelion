@@ -2,7 +2,7 @@
 //!
 //! Handlers receive pointer arguments as raw 32-bit guest addresses (the HLE adapter passes the
 //! PPC registers through), and guest memory is big-endian. Every access goes through the port's
-//! out-of-line accessors (`vm_read32`, `vm_write32`, ... in `ppu_loader.cpp`), which check the
+//! out-of-line accessors (`vm_read32`, `vm_write32`, ... in `ppu/memory.rs`), which check the
 //! address and keep the write watch and reservations right, as the C libraries' inline ones did.
 //! A test build swaps them for a per-thread buffer, so the libraries run with no C linked.
 

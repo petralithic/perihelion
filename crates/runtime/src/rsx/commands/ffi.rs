@@ -136,28 +136,16 @@ fn stats_line() {
 
 #[cfg(not(test))]
 mod host {
-    use std::ffi::c_ulong;
-
-    unsafe extern "C" {
-        static g_eng_tex_uploads: c_ulong;
-        static g_eng_tex_upload_bytes: c_ulong;
-    }
-
     /// Flips the title has asked for.
     pub fn flips() -> u32 {
         crate::rsx::gcm::flips_so_far()
     }
 
     /// The draw engine's texture uploads: how many, how many bytes.
-    #[allow(clippy::useless_conversion, reason = "32 bits on Windows")]
     pub fn uploads() -> (u64, u64) {
-        // SAFETY: the draw engine's `volatile` counters; the walker's thread writes them.
-        unsafe {
-            (
-                (&raw const g_eng_tex_uploads).read_volatile().into(),
-                (&raw const g_eng_tex_upload_bytes).read_volatile().into(),
-            )
-        }
+        use crate::rsx::draw::textures::ffi::{UPLOAD_BYTES, UPLOADS};
+        use std::sync::atomic::Ordering::Relaxed;
+        (UPLOADS.load(Relaxed), UPLOAD_BYTES.load(Relaxed))
     }
 }
 

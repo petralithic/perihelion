@@ -10,6 +10,7 @@ const BLEND_ENABLE: u32 = 0x0310;
 const BLEND_SFACTOR: u32 = 0x0314;
 const BLEND_DFACTOR: u32 = 0x0318;
 const BLEND_EQUATION: u32 = 0x0320;
+const SURFACE_COLOR_TARGET: u32 = 0x0220;
 const COLOR_MASK: u32 = 0x0324;
 const STENCIL_TEST_ENABLE: u32 = 0x0328;
 const STENCIL_MASK: u32 = 0x032C;
@@ -101,7 +102,7 @@ pub struct RenderState {
     pub poly_bias: f32,
 }
 
-/// The C side asserts the same offsets (`rsx_draw_engine.c`).
+/// The C side asserts the same offsets (`crates/ctests/tests/rsx_layouts.rs`).
 const _: () = {
     use std::mem::offset_of;
     assert!(size_of::<RenderState>() == 152);
@@ -169,6 +170,10 @@ impl RenderState {
             poly_scale: 0.0,
             poly_bias: 0.0,
         };
+        // No target: a pass for depth alone, whatever the mask says. The engine binds A all the same.
+        if r(SURFACE_COLOR_TARGET) == 0 {
+            (s.color_mask, s.color_mask_mrt) = (0, 0);
+        }
         if s.alpha_test_enable != 0 {
             // The RSX takes 0 to 7 for 0x200 to 0x207. A Crack in Time's refraction quads have
             // the test on with 0, NEVER: read as ALWAYS, each was an opaque block.
@@ -322,6 +327,21 @@ mod tests {
         }
         assert_eq!(f(8), 8);
         assert_eq!(decode(&[(ALPHA_FUNC, 0)]).alpha_func, FUNC_ALWAYS);
+    }
+
+    #[test]
+    fn a_pass_without_a_colour_target_writes_no_colour() {
+        let masks = |target| {
+            let s = decode(&[
+                (SURFACE_COLOR_TARGET, target),
+                (COLOR_MASK, 0x0101_0101),
+                (COLOR_MASK_MRT, 0xFFF0),
+            ]);
+            (s.color_mask, s.color_mask_mrt)
+        };
+        assert_eq!(masks(0), (0, 0));
+        assert_eq!(masks(1), (0x0101_0101, 0xFFF0));
+        assert_ne!(decode(&[]).color_mask, 0, "A until a title says");
     }
 
     #[test]

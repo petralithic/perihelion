@@ -5,22 +5,21 @@
 //! 256 KB local store. It lays the thread's image into the local store, sets the registers a new
 //! thread starts with, runs the program until the SPU stops and says what that stop meant.
 //!
-//! The dispatcher, the channels a running program reads and the interpreter are still C
-//! (`runtime/spu/spu_channels.c`, `spu_interp.c`). A test build links none of it: there a
-//! program is a Rust function (`engine` below).
+//! In a test build a program is a Rust function (`engine` below).
 
 use std::ffi::c_int;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use super::channel::Channel;
 use super::ls::LS_SIZE;
-use super::mfc::ctx::{Channel, SpuCtx};
+use super::mfc::ctx::SpuCtx;
 use crate::hle::guest;
 
 const LS_MASK: u32 = LS_SIZE as u32 - 1;
 const STATUS_STOPPED: u32 = 0;
 const STATUS_RUNNING: u32 = 1;
-const STATUS_STOPPED_BY_STOP: u32 = 2;
+use super::run::STOPPED_BY_STOP as STATUS_STOPPED_BY_STOP;
 /// `stop 0x102`: `sys_spu_thread_exit`, the thread's status in the outbound mailbox.
 const STOP_THREAD_EXIT: u32 = 0x102;
 /// `stop 0x101`: `sys_spu_thread_group_exit`, the group's status in the outbound mailbox.
@@ -29,7 +28,7 @@ const STOP_GROUP_EXIT: u32 = 0x101;
 const MAILBOX_DEPTH: usize = 4;
 
 /// A lifted SPU function.
-pub type SpuFn = unsafe extern "C" fn(*mut SpuCtx);
+pub use super::run::SpuFn;
 
 /// `spu_context_init`: zeroes the context, points `ls` at its own store, sets the id.
 pub fn reset(ctx: &mut SpuCtx, spu_id: u32) {
@@ -125,10 +124,10 @@ impl Context {
         self.0.as_ptr()
     }
 
-    /// The 256 KB local store.
+    /// The 256 KB local store: the context's own, or a raw SPU's window.
     #[must_use]
     pub const fn ls(&self) -> *mut u8 {
-        // SAFETY: a live context; `ls` is only ever its own store.
+        // SAFETY: a live context; `ls` always names a whole store.
         unsafe { (*self.ptr()).ls }
     }
 
@@ -209,9 +208,22 @@ impl Context {
             != 0
     }
 
-    fn wake(&self) {
-        // SAFETY: a live context. The wake orders itself after the write it announces.
-        unsafe { engine::spu_ch_wake(self.ptr().cast()) };
+    pub(crate) fn wake(&self) {
+        super::wait::wake(self.ptr().addr());
+    }
+
+    /// Zeroes everything but the fields in `keep`, given in order as offset and size.
+    ///
+    /// # Safety
+    /// No program runs on the context. Other threads touch only what is kept.
+    unsafe fn zero_but(&self, keep: &[(usize, usize)]) {
+        let ctx = self.ptr().cast::<u8>();
+        let mut at = 0;
+        for &(start, size) in keep.iter().chain(&[(size_of::<SpuCtx>(), 0)]) {
+            // SAFETY: the caller's contract; every field is valid as zeroes.
+            unsafe { ctx.add(at).write_bytes(0, start - at) };
+            at = start + size;
+        }
     }
 
     /// Zeroes everything but the local store.
@@ -220,16 +232,75 @@ impl Context {
     /// No program runs on the context.
     unsafe fn clear_registers(&self) {
         let ctx = self.ptr();
-        // SAFETY: the caller's contract; every field is valid as zeroes.
+        // SAFETY: the caller's contract.
         unsafe {
-            let start = std::mem::offset_of!(SpuCtx, ls_store);
-            let end = start + LS_SIZE;
-            ctx.cast::<u8>().write_bytes(0, start);
-            ctx.cast::<u8>()
-                .add(end)
-                .write_bytes(0, size_of::<SpuCtx>() - end);
+            self.zero_but(&[(std::mem::offset_of!(SpuCtx, ls_store), LS_SIZE)]);
             (*ctx).ls = (&raw mut (*ctx).ls_store).cast();
             (*ctx).status = STATUS_STOPPED;
+        }
+    }
+
+    /// Makes this the context of a raw SPU that nothing has used: its local store is the window
+    /// `ls`, and everything else is 0.
+    ///
+    /// # Safety
+    /// No program runs on the context and no other thread uses it. `ls` is the start of 256 KB
+    /// that last as long as the context.
+    pub(crate) unsafe fn reset_as(&self, ls: *mut u8, id: u32, group: u32) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.zero_but(&[]);
+            self.name_as(ls, id, group);
+        }
+    }
+
+    /// As [`Self::reset_as`] for a program that starts again. What other threads may be using
+    /// stays: the mailboxes and signal registers with what is in them.
+    ///
+    /// # Safety
+    /// No program runs on the context, and `ls` is as in [`Self::reset_as`].
+    pub(crate) unsafe fn restart_as(&self, ls: *mut u8, id: u32, group: u32) {
+        macro_rules! field {
+            ($($f:ident)*) => {
+                [$((std::mem::offset_of!(SpuCtx, $f), {
+                    const fn size<T>(_: *const T) -> usize {
+                        size_of::<T>()
+                    }
+                    size(&raw const (*self.ptr()).$f)
+                })),*]
+            };
+        }
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.zero_but(&field!(ch_out_mbox ch_in_mbox ch_out_intr_mbox ch_sig_notify));
+            self.name_as(ls, id, group);
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::restart_as`].
+    unsafe fn name_as(&self, ls: *mut u8, id: u32, group: u32) {
+        let ctx = self.ptr();
+        // SAFETY: the caller's contract.
+        unsafe {
+            (*ctx).ls = ls;
+            (*ctx).spu_id = id;
+            (*ctx).spu_group_id = group;
+            (*ctx).status = STATUS_STOPPED;
+        }
+    }
+
+    /// Forgets how the last run ended, for a program that goes on from there.
+    ///
+    /// # Safety
+    /// No program runs on the context.
+    pub(crate) unsafe fn clear_stop(&self) {
+        let ctx = self.ptr();
+        // SAFETY: the caller's contract.
+        unsafe {
+            (*ctx).status = STATUS_STOPPED;
+            (*ctx).stop_code = 0;
+            AtomicI32::from_ptr(&raw mut (*ctx).stop_request).store(0, Ordering::SeqCst);
         }
     }
 
@@ -253,7 +324,7 @@ impl Context {
             let image = if s.image_id > 0 {
                 s.image_id
             } else {
-                engine::spu_image_of_function((*ctx).pc)
+                engine::image_at((*ctx).pc).unwrap_or(0)
             };
             (*ctx).image_id = image.max(0);
             // Each argument in the preferred doubleword. r1 stays 0: an image's own start-up
@@ -291,7 +362,7 @@ impl Context {
     ///
     /// # Safety
     /// No program runs on the context.
-    unsafe fn deploy(&self, segments: &[Segment]) {
+    pub(crate) unsafe fn deploy(&self, segments: &[Segment]) {
         // SAFETY: the caller's contract: nothing else uses the store.
         deploy(unsafe { &mut *self.ls().cast::<[u8; LS_SIZE]>() }, segments);
     }
@@ -303,21 +374,30 @@ impl Context {
     pub unsafe fn run(&self, how: Engine) -> Ran {
         let ctx = self.ptr();
         // SAFETY (every block below): the caller's contract.
-        unsafe { (*ctx).status = STATUS_RUNNING };
-        unsafe { engine::run(ctx, how) };
+        unsafe { self.execute(how) };
         let (status, code) = unsafe { ((*ctx).status, (*ctx).stop_code) };
         let word = unsafe { Channel::pop(&raw mut (*ctx).ch_out_mbox) };
         let interrupt = unsafe { Channel::pop(&raw mut (*ctx).ch_out_intr_mbox) };
-        // The run has ended: leave the observer set, then release the private engine, before a
-        // restart resets the context or its last owner frees it.
-        unsafe {
-            engine::spu_coh_unregister(ctx);
-            engine::spu_mfc_release(ctx);
-        }
         Ran {
             outcome: outcome(status, code, word),
             code,
             word: word.filter(|_| interrupt.is_none()),
+        }
+    }
+
+    /// Runs the program on this thread until it stops, and leaves its mailboxes alone. The context
+    /// says how it stopped.
+    ///
+    /// # Safety
+    /// As [`Self::run`].
+    pub(crate) unsafe fn execute(&self, how: Engine) {
+        let ctx = self.ptr();
+        // SAFETY: the caller's contract. After the run the context leaves the observer set and
+        // releases its private engine, before a restart resets it or its last owner frees it.
+        unsafe {
+            (*ctx).status = STATUS_RUNNING;
+            engine::run(ctx, how);
+            engine::spu_coh_unregister(ctx);
         }
     }
 }
@@ -359,36 +439,47 @@ const fn outcome(status: u32, stop_code: u32, mbox: Option<u32>) -> Outcome {
 /// Whether there is lifted code for a program whose entry point is `entry`.
 #[must_use]
 pub fn available(entry: u32) -> bool {
-    // SAFETY: a registry query.
-    unsafe { engine::spu_have_function(entry & LS_MASK) != 0 }
+    engine::image_at(entry & LS_MASK).is_some()
 }
 
 /// Makes an SPU that reads an empty mailbox or signal register sleep, for the whole process: a
 /// program that lives between the PPU's commands needs it.
 pub fn block_on_empty_channels() {
-    engine::block_on_empty_channels();
+    super::io::block_on_empty();
+}
+
+/// Whether this build's lifted SPU code addresses the context's own local store directly
+/// (`SPU_LS_IN_CONTEXT`). It can't run a raw SPU, whose local store is elsewhere.
+#[must_use]
+pub fn needs_own_store() -> bool {
+    engine::needs_own_store()
 }
 
 #[cfg(not(test))]
 mod engine {
-    use super::{AtomicI32, Engine, Ordering, SpuCtx, SpuFn, c_int};
+    use super::{Engine, SpuCtx};
+
+    use crate::spu::interp;
+    use crate::spu::run::{spu_indirect_branch, spu_run_with_halt};
 
     unsafe extern "C" {
-        // spu_channels.c, spu_coherency.c, spu_interp.c.
-        pub fn spu_have_function(addr: u32) -> c_int;
-        pub fn spu_image_of_function(addr: u32) -> c_int;
         pub fn spu_coh_unregister(ctx: *mut SpuCtx);
-        pub fn spu_mfc_release(ctx: *mut SpuCtx);
-        pub fn spu_ch_wake(ctx: *mut std::ffi::c_void);
-        fn spu_indirect_branch(ctx: *mut SpuCtx);
-        fn spu_run_with_halt(entry: SpuFn, ctx: *mut SpuCtx) -> c_int;
-        fn spu_interp_run(ctx: *mut SpuCtx, entry: u32) -> u32;
-        static g_spu_force_ch_block: AtomicI32;
     }
 
-    pub fn block_on_empty_channels() {
-        // SAFETY: a C int, which `AtomicI32` has the layout of.
-        unsafe { &g_spu_force_ch_block }.store(1, Ordering::Relaxed);
+    pub use crate::spu::code::image_at;
+
+    pub fn needs_own_store() -> bool {
+        crate::spu::code::needs_own_store()
+    }
+
+    /// The interpreter as a program, so that it ends where [`spu_run_with_halt`] can end one:
+    /// a stop from outside leaves through its landing pad.
+    ///
+    /// # Safety
+    /// As [`super::Context::run`].
+    unsafe extern "C-unwind" fn interpret(ctx: *mut SpuCtx) {
+        // SAFETY: the caller's contract.
+        unsafe { interp::run(ctx, (*ctx).pc, None) };
     }
 
     /// # Safety
@@ -404,7 +495,7 @@ mod engine {
                     spu_run_with_halt(f, ctx);
                 }
                 Engine::Interpret => {
-                    spu_interp_run(ctx, (*ctx).pc);
+                    spu_run_with_halt(interpret, ctx);
                 }
             }
         }
@@ -429,16 +520,13 @@ pub(crate) mod engine {
             .and_then(|p| p.get(&entry).copied())
     }
 
-    pub unsafe fn spu_have_function(addr: u32) -> c_int {
-        c_int::from(find(addr).is_some())
-    }
-    pub unsafe fn spu_image_of_function(addr: u32) -> c_int {
-        find(addr).map_or(0, |p| p.0)
+    pub fn image_at(addr: u32) -> Option<c_int> {
+        find(addr).map(|p| p.0)
     }
     pub const unsafe fn spu_coh_unregister(_: *mut SpuCtx) {}
-    pub const unsafe fn spu_mfc_release(_: *mut SpuCtx) {}
-    pub const unsafe fn spu_ch_wake(_: *mut std::ffi::c_void) {}
-    pub const fn block_on_empty_channels() {}
+    pub const fn needs_own_store() -> bool {
+        false
+    }
 
     pub unsafe fn run(ctx: *mut SpuCtx, how: Engine) {
         // SAFETY: the tests' programs take a live context.

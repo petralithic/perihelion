@@ -30,6 +30,20 @@ pub const MAX_TEXTURES: usize = 16;
 /// `RSX_BE_MAX_COLOR_TARGETS`.
 pub const MAX_COLOR_TARGETS: usize = 4;
 
+/// What the draw engine says about visibility (`RSX_BE_VISIBILITY_*`).
+pub mod visibility {
+    /// The count of visible pixels begins again.
+    pub const CLEAR: u32 = 0;
+    /// The draws from here on are counted, or with 0 not.
+    pub const COUNT: u32 = 1;
+    /// The count so far is this report's, whose numbers go up from 1.
+    pub const REPORT: u32 = 2;
+    /// The draws from here on are made only when this report's count isn't 0. With 0 they all are.
+    pub const WAIT: u32 = 3;
+    /// A draw that should have been counted could not be: the count since the last clear is not known.
+    pub const LOST: u32 = 4;
+}
+
 macro_rules! table {
     ($($(#[$m:meta])* $name:ident: $ty:ty,)*) => {
         /// `rsx_draw_backend`. Every function is optional here; the engine treats the ones the
@@ -71,9 +85,7 @@ table! {
     set_scissor: Option<unsafe extern "C" fn(User, u32, u32, u32, u32)>,
     set_stencil_ref: Option<unsafe extern "C" fn(User, u32)>,
     set_depth_bounds: Option<unsafe extern "C" fn(User, f32, f32)>,
-    /// Android only: the slot Aphelion's ps3recomp-android.patch adds (draws shade once per 2x2
-    /// pixels, as a 4x surface does on the RSX).
-    #[cfg(target_os = "android")]
+    /// Draws shade once per 2x2 pixels, as a 4x surface does on the RSX.
     set_half_rate: Option<unsafe extern "C" fn(User, u32)>,
     draw: Option<unsafe extern "C" fn(User, Enum, *const c_void, u32, u32, *const u32, u32)>,
     clear_color: Option<unsafe extern "C" fn(User, u32, *const f32)>,
@@ -102,14 +114,24 @@ table! {
     draw_cached_ranges: Option<unsafe extern "C" fn(User, u32, u32, u32, *const u32, u32)>,
     geom_failed: Option<unsafe extern "C" fn(User, u32) -> c_int>,
     geom_reset: Option<unsafe extern "C" fn(User)>,
+    /// `what` of [`visibility`], in order with the draws.
+    visibility: Option<unsafe extern "C" fn(User, u32, u32)>,
+
+    /// `draw_cached_vi16` of a list the backend keeps under the name that comes last, for the frame
+    /// whose number is the name's upper half: its bytes come once, and null after that. Gives
+    /// where they lie, in the host's order, until a name of another frame comes; null when they are
+    /// not there. With geometry 0 nothing is drawn.
+    draw_cached_kept16:
+        Option<unsafe extern "C" fn(User, u32, u32, u32, *const u8, u32, c_int, u32) -> *const u8>,
+
+    /// The game's own renderer puts its picture and depth in a colour and a depth target, as large as
+    /// said from their first corner, before the draws that come next ([`crate::rsx::own_scene`]).
+    put_scene: Option<unsafe extern "C" fn(User, u32, u32, u32, u32)>,
 }
 
-// 55 pointer-sized slots on 64-bit hosts (the `int` padded to one), as crates/mesh counts them;
-// 56 on Android, with the patch's set_half_rate.
-#[cfg(all(target_pointer_width = "64", not(target_os = "android")))]
-const _: () = assert!(size_of::<Backend>() == 55 * 8);
-#[cfg(all(target_pointer_width = "64", target_os = "android"))]
-const _: () = assert!(size_of::<Backend>() == 56 * 8);
+// 59 pointer-sized slots on 64-bit hosts (the `int` padded to one), as crates/mesh counts them.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Backend>() == 59 * 8);
 
 impl Backend {
     /// A table with every slot empty.
@@ -142,7 +164,6 @@ impl Backend {
         set_scissor: None,
         set_stencil_ref: None,
         set_depth_bounds: None,
-        #[cfg(target_os = "android")]
         set_half_rate: None,
         draw: None,
         clear_color: None,
@@ -171,5 +192,8 @@ impl Backend {
         draw_cached_ranges: None,
         geom_failed: None,
         geom_reset: None,
+        visibility: None,
+        draw_cached_kept16: None,
+        put_scene: None,
     };
 }

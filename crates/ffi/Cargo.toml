@@ -10,5 +10,8 @@ description = "The C interface of the parts of ps3recomp's runtime that have mov
 # ps3recomp/CMakeLists.txt links the static library into ps3recomp_runtime.
 crate-type = ["rlib", "staticlib"]
 
+[features]
+glslang = ["perihelion-runtime/glslang"]
+
 [dependencies]
 perihelion-runtime = { path = "../runtime" }

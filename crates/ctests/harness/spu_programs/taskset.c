@@ -26,16 +26,16 @@ static ev_queue g_taskset_evq;     /* taskset completion event queue */
 #define RESULT_EA (MAIN + 0x1C0)            /* SPU task output slot */
 #define EV_SOURCE_SPU_GROUP 0x7ULL
 
-u128 spu_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
-uint32_t spu_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
-/* Lifted MFC parameter writes go through this spu_wrch, not inline into ctx. */
-int g_spu_chhist_wr = 1;
-void spu_wrch(spu_context* ctx, uint32_t channel, u128 value) {
+u128 program_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
+uint32_t program_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
+/* Lifted MFC parameter writes go through program_wrch, not inline into ctx. */
+int g_program_chhist_wr = 1;
+void program_wrch(spu_context* ctx, uint32_t channel, u128 value) {
     if (channel == SPU_WrOutIntrMbox) { evq_push(&g_taskset_evq, EV_SOURCE_SPU_GROUP, value._u32[0]); return; }
-    mfc_channel_write(&g_mfc, ctx, channel, value._u32[0]);
+    spu_wrch(ctx, channel, value);
 }
-void spu_indirect_branch(spu_context* ctx) { (void)ctx; fprintf(stderr, "FAIL: unexpected indirect branch\n"); }
-void spu_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr; (void)fn; }
+void program_indirect_branch(spu_context* ctx) { (void)ctx; fprintf(stderr, "FAIL: unexpected indirect branch\n"); }
+void program_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr; (void)fn; }
 
 static uint32_t be32(const uint8_t* p) {
     return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|(uint32_t)p[3];
@@ -43,8 +43,8 @@ static uint32_t be32(const uint8_t* p) {
 static void wbe32(uint8_t* p, uint32_t v) { p[0]=v>>24; p[1]=v>>16; p[2]=v>>8; p[3]=v; }
 
 /* stop/halt hooks required by current lifter output */
-void spu_stop(spu_context* ctx) { (void)ctx; }
-void spu_halt(spu_context* ctx) { (void)ctx; }
+void program_stop(spu_context* ctx) { (void)ctx; }
+void program_halt(spu_context* ctx) { (void)ctx; }
 
 int main(void) {
     const uint32_t kWork[3] = { 0x1111AAAA, 0x2222BBBB, 0x3333CCCC };
@@ -54,8 +54,7 @@ int main(void) {
         memset(&g_mem[WORK_EA], 0, 16);
         wbe32(&g_mem[WORK_EA], kWork[i]);
         spu_context ctx; spu_context_init(&ctx, 0);
-        mfc_engine_init(&g_mfc);
-        spu_func_00000000(&ctx);
+            spu_func_00000000(&ctx);
         uint32_t result = be32(&g_mem[RESULT_EA]);
         ev_t e;
         int event = evq_receive(&g_taskset_evq, &e) == 0

@@ -158,9 +158,8 @@ fn prefetch(p: *const u8) {
     let _ = p;
 }
 
-/// The cheap per-use change check of a cached texture's guest bytes (the draw engine's
-/// `eng_texture_sparse_hash`): the first 64 bytes of every 2 KB, then the last 64. A rewrite
-/// of the whole texture (a video frame, a UI redraw, a streamed replacement) changes it at
+/// The cheap per-use change check of a cached texture's guest bytes: the first 64 bytes of every
+/// 2 KB, then the last 64. A rewrite of the whole texture (a video frame, a UI redraw, a streamed replacement) changes it at
 /// once; a small write between the sampled blocks is left to the full hash, which the engine
 /// still runs every few frames. Each block's eight words go through four FNV-style lanes (two
 /// words a lane, so the multiplies don't wait on each other) and the next blocks are fetched

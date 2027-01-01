@@ -119,13 +119,13 @@ extern "C" {
 #endif
 /* A bit per 128-byte line that a PPU thread has ever reserved (lwarx/ldarx),
  * set before the reservation is published and never cleared. The breakers
- * (ppu_loader.cpp) read it after their fence and walk the registered
+ * (crates/runtime ppu/memory.rs) read it after their fence and walk the registered
  * contexts only when it is set: a store into a line no PPU thread has
  * reserved -- an SPU commit, a soft store into a job command -- skips a walk
  * that reads every thread's reservation from another core. Same
  * store-buffering argument as reserve_addr itself: mark, publish, fence, load
  * on one side; store, fence, read the bit on the other. Defined in
- * ppu_loader.cpp; the lifter's ppu_resv_publish marks it too. */
+ * crates/runtime ppu/memory.rs; the lifter's ppu_resv_publish marks it too. */
 #define PPU_RESV_LINE_BYTES (1u << 22)   /* 4 GiB of 128-byte lines, a bit each */
 extern uint8_t ppu_resv_line_g[PPU_RESV_LINE_BYTES];
 static inline void ppu_resv_line_mark(uint32_t ea)
@@ -139,7 +139,7 @@ static inline int ppu_resv_line_marked(uint32_t ea)
     return (__atomic_load_n(&ppu_resv_line_g[ea >> 10], __ATOMIC_RELAXED) >> ((ea >> 7) & 7u)) & 1;
 }
 
-/* PPU <-> SPU lock-line coherence (runtime/spu/spu_coherency.c). A PPU store to
+/* PPU <-> SPU lock-line coherence (crates/runtime spu/coherency.rs). A PPU store to
  * a 128-byte line an SPU has reserved with GETLLAR has to serialize through the
  * SPU lock-line lock -- otherwise it can land inside a PUTLLC's compare and be
  * written straight back over -- and has to raise SPU_EVENT_LR, which is how an
@@ -295,7 +295,7 @@ static inline uint32_t ppu_lwarx(ppu_context* ctx, uint32_t addr)
 {
     /* Publish the reservation, fence, then read (big-endian, so swap): a
      * store between the read and a later publish would escape the breakers'
-     * walk (ppu_loader.cpp, ppu_resv_store_fence). */
+     * walk (crates/runtime ppu/memory.rs, ppu_resv_store_fence). */
     ppu_resv_line_mark(addr);
     __atomic_store_n(&ctx->reserve_addr, (uint64_t)addr, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);

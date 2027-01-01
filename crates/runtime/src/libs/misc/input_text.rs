@@ -343,6 +343,15 @@ pub fn cellOskDialogSetLayoutMode(mode: u32) -> i32 {
     CELL_OK
 }
 
+/// Which panels the player may switch between: 1 the ten-key one, 2 the full keyboard, 3 both
+/// (PSL1GHT's `osk.h`). The host's own keyboard is used, so it changes nothing.
+pub const fn cellOskDialogSetKeyLayoutOption(option: u32) -> i32 {
+    if option == 0 || option > 3 {
+        return OSK_INVALID;
+    }
+    CELL_OK
+}
+
 pub const fn cellOskDialogSetSeparateWindowOption(_option: u32) -> i32 {
     CELL_OK
 }

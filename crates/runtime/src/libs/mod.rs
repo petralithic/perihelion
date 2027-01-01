@@ -16,10 +16,13 @@
 
 pub mod audio;
 pub mod codec;
+pub mod fiber;
 pub mod font;
+pub mod hardware;
 pub mod input;
 pub mod misc;
 pub mod network;
+pub mod sync;
 pub mod system;
 pub mod video;
 

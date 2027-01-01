@@ -2,7 +2,7 @@
  * ps3recomp - HLSL -> SPIR-V for the Vulkan backend
  *
  * The RSX decompilers emit HLSL, which glslang lowers. Without glslang the
- * module compiles to a stub that reports itself unavailable, and the
+ * translator reports itself unavailable, and the
  * Vulkan backend stays on its fixed-function path.
  *
  * Binding contract, which the Vulkan backend relies on (all in set 0). Vulkan
@@ -45,7 +45,7 @@ extern "C" {
 /* A compute shader (rsx_hlsl_to_spirv only: ray tracing effects, Perihelion rt-vk). */
 #define RSX_SHADER_STAGE_SPIRV_COMPUTE 2
 
-/* 1 when built with glslang, 0 when the stub is in. */
+/* 1 when built with glslang, 0 without it. */
 int rsx_hlsl_to_spirv_available(void);
 
 /* Translate one HLSL shader whose entry point is `main` into SPIR-V 1.0 for a
@@ -56,33 +56,16 @@ int rsx_hlsl_to_spirv_available(void);
  *   out_words : receives the word count.
  *   log       : receives a diagnostic on failure (may be NULL).
  * Returns 0 on success, -1 on failure (bad input, a front-end error, an
- * output buffer too small, or the stub). */
+ * output buffer too small, or no glslang). */
 int rsx_hlsl_to_spirv(const char* hlsl, int stage,
                       u32* words, u32 max_words, u32* out_words,
                       char* log, u32 log_size);
 
-/* The cache alone, never a translation. 0 and the words when the
- * text was translated before; 1 when it would need glslang (or no cache). */
-int rsx_hlsl_to_spirv_cached(const char* hlsl, int stage,
-                             u32* words, u32 max_words, u32* out_words);
-
-/* The translation cache (rsx_shader_spirv.cpp). A request is answered from
- * memory, else from PS3RECOMP_SPIRV_CACHE's directory, else by glslang. */
-typedef struct RsxSpirvCacheStats {
-    u32 memory_hits;
-    u32 disk_hits;
-    u32 translations;   /* glslang runs that succeeded */
-} RsxSpirvCacheStats;
-
-void rsx_hlsl_to_spirv_cache_stats(RsxSpirvCacheStats* out);
-
-/* Empties the memory cache, zeroes the counters and reads
- * PS3RECOMP_SPIRV_CACHE again on the next request. Disk files stay. */
+/* The translation cache (Perihelion crates/runtime/src/rsx/shader_cache.rs, as are all calls here).
+ * A request is answered from RSX_SHADER_CACHE's file, or from
+ * memory without one, else by glslang. */
+/* Forgets all of it in memory, the counts included, and opens the file again on the next request. */
 void rsx_hlsl_to_spirv_cache_reset(void);
-
-/* Aphelion: the boot-time open its Prepare-shaders path calls. v0.19 opens the
- * cache lazily on the first request, so this is a no-op kept for the caller. */
-void rsx_hlsl_to_spirv_cache_open(void);
 
 #ifdef __cplusplus
 }

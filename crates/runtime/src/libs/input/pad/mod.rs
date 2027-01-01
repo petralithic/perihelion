@@ -21,7 +21,9 @@ pub use host::{Host, Snapshot, Touch};
 pub use script::Config;
 
 use crate::hle::{CELL_OK, err, guest};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// `CELL_PAD_CTRL_*`: the game's buttons, DIGITAL1 in the low byte and DIGITAL2 in the high.
@@ -171,6 +173,8 @@ pub struct Pad {
     shoulder_gone: u64,
     ui_hold: bool,
     aspect: f32,
+    /// Buttons the touch controls hold for as long as a stick is pushed: past the toggles.
+    touch_held: u16,
     file: script::PadFile,
     script: script::Script,
     script_t0: u64,
@@ -211,6 +215,7 @@ impl Pad {
             shoulder_gone: 0,
             ui_hold: false,
             aspect: 0.0,
+            touch_held: 0,
             file: script::PadFile::default(),
             script: script::Script::default(),
             script_t0: 0,
@@ -302,6 +307,8 @@ fn remap(h: &dyn Host) -> &'static remap::Remap {
 static QUICKSELECT: AtomicBool = AtomicBool::new(false);
 /// Ratchet is on hoverboots ([`set_hoverboots`], from the game).
 static HOVERBOOTS: AtomicBool = AtomicBool::new(false);
+/// [`right_stick`].
+static RIGHT_STICK: AtomicU16 = AtomicU16::new(u16::from_le_bytes([128, 128]));
 /// Port 0 has bumpers and triggers swapped (Settings > Controls).
 static SHOULDER_SWAP: AtomicBool = AtomicBool::new(false);
 /// [`layout`].
@@ -338,6 +345,12 @@ pub fn quickselect() -> bool {
 /// Ratchet is on hoverboots.
 pub fn hoverboots() -> bool {
     HOVERBOOTS.load(Ordering::Relaxed)
+}
+
+/// Port 0's right stick at the last poll, as the game gets it: x and y, 128 at rest.
+pub fn right_stick() -> (u8, u8) {
+    let [x, y] = RIGHT_STICK.load(Ordering::Relaxed).to_le_bytes();
+    (x, y)
 }
 
 /// The game: Ratchet got on or off the hoverboots (their layout moves Fire).
@@ -528,6 +541,8 @@ impl Pad {
         self.hold_toggles(h, &o, ign);
         self.note_human(h, now);
         self.ui_capture(h, now);
+        let [rx, ry, ..] = self.ports[0].analog;
+        RIGHT_STICK.store(u16::from_le_bytes([rx, ry]), Ordering::Relaxed);
         for i in 0..ports::HOST {
             let on = self.ports[i].connected || i == 0;
             if on != self.reported[i] {
@@ -652,6 +667,8 @@ impl Pad {
                 && s.kind == host::kind::PS5
                 && o.ds_plus != 0
                 && o.ds_triggers != 0
+                // Its rhythm of presses would turn a toggled fire on and off.
+                && o.r1_toggle == 0
                 && h.weapon_events()
             {
                 match h.weapon_fire(s.axes[5], now) {
@@ -741,6 +758,10 @@ impl Pad {
             if s.state == 0 {
                 s.state = if h.capturing() { 2 } else { 1 };
                 s.since = now;
+            } else if s.state == 1 && h.capturing() {
+                // Select and another button opened something (photo mode): neither a tap nor a
+                // hold any more.
+                s.state = 2;
             } else if s.state == 1 && now - s.since >= SELECT_HOLD_MS {
                 s.state = 2;
                 h.request_menu();
@@ -757,6 +778,7 @@ impl Pad {
     /// On-screen touch controls drive port 0 while no gamepad is attached.
     fn touch(&mut self, h: &dyn Host, gamepad: bool) {
         h.touch_set_gamepad(gamepad);
+        self.touch_held = 0;
         if config().ignore_real || !h.touch_active() {
             // Hidden: a finger held through it starts over afterwards.
             h.touch_reset();
@@ -777,6 +799,7 @@ impl Pad {
         }
         let p = &mut self.ports[0];
         p.buttons = t.buttons;
+        self.touch_held = t.held;
         let [lx, ly, rx, ry] = t.sticks;
         p.analog = [rx, ry, lx, ly];
         for (k, &bit) in PRESS_BITS.iter().enumerate() {
@@ -785,12 +808,14 @@ impl Pad {
     }
 
     /// Held buttons as toggles, on port 0's finished state. They latch only in play: a hooked
-    /// camera active, the window focused, Settings closed, START, SELECT and TRIANGLE up.
+    /// camera active, the window focused, Settings closed, START, SELECT and TRIANGLE up. On the
+    /// hoverboots L2, R2 and L1 accelerate and brake, so they hold whatever their setting says.
     fn hold_toggles(&mut self, h: &dyn Host, o: &crate::host_options::HostOptions, ign: bool) {
         let modes = u32::from(o.aim_toggle != 0)
             | u32::from(o.r2_toggle != 0) << 1
             | u32::from(o.l1_toggle != 0) << 2
             | u32::from(o.r1_toggle != 0) << 3;
+        let modes = if hoverboots() { modes & 0b1000 } else { modes };
         let p = &mut self.ports[0];
         let in_play = modes != 0 && {
             let focused = ign || !h.video() || h.keyboard_focus();
@@ -801,6 +826,7 @@ impl Pad {
         };
         let mut s = crate::hold::Shoulders {
             buttons: p.buttons,
+            held: self.touch_held,
             pressure: [
                 p.press[PRESS_L2],
                 p.press[PRESS_R2],

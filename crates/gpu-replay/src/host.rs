@@ -96,39 +96,6 @@ pub extern "C" fn aph_stick_byte(_keys: f32, _mouse: f32) -> c_int {
     128
 }
 
-fn guest() -> *mut u8 {
-    // SAFETY: set once before any C code runs.
-    unsafe { super::vm_base }
-}
-
-/// `uint8_t* vm_plain_span(uint32_t ea, uint32_t n, int write)`: every byte of the guest
-/// space is plain memory here.
+/// The lifted game's table of imports: none.
 #[unsafe(no_mangle)]
-pub extern "C" fn vm_plain_span(ea: u32, n: u32, _write: c_int) -> *mut u8 {
-    if n == 0 || u64::from(ea) + u64::from(n) > 1 << 32 || guest().is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: inside the 4 GiB mapping.
-    unsafe { guest().add(ea as usize) }
-}
-
-/// `int vm_plain_copy(uint32_t dst, uint32_t src, uint32_t n)`: a memmove in guest space.
-#[unsafe(no_mangle)]
-pub extern "C" fn vm_plain_copy(dst: u32, src: u32, n: u32) -> c_int {
-    if n == 0 {
-        return 1;
-    }
-    let end = |a: u32| u64::from(a) + u64::from(n) > 1 << 32;
-    if end(dst) || end(src) || guest().is_null() {
-        return 0;
-    }
-    // SAFETY: both ranges inside the 4 GiB mapping; `copy` allows overlap.
-    unsafe {
-        std::ptr::copy(
-            guest().add(src as usize),
-            guest().add(dst as usize),
-            n as usize,
-        )
-    };
-    1
-}
+pub extern "C" fn ppu_hle_register_all() {}

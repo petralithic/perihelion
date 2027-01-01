@@ -13,22 +13,26 @@
 //!
 //! The game says once a frame whether the passes are wanted; they run for the first draw that
 //! reads `rsx_fx_half` after that, and later draws in the frame reuse the result. The Vulkan
-//! backend (`rsx_vulkan_backend.c`, `vk_fh_*`) only records them; what runs when is decided
+//! backend (`vulkan::engine::half`) only records them; what runs when is decided
 //! here.
 
-use std::ffi::{CString, c_char};
-use std::sync::Mutex;
+use std::ffi::{CStr, CString};
+use std::sync::{Mutex, OnceLock};
 
-/// What a draw that reads `rsx_fx_half` does ([`plan`]): nothing (the passes aren't wanted;
-/// the program reads the dummy then and mustn't use it).
-pub const NONE: u32 = 0;
-/// Bind the result of the passes already run this frame.
-pub const BIND: u32 = 1;
-/// Run the passes, then bind their result.
-pub const RUN: u32 = 2;
+/// What a draw that reads `rsx_fx_half` does ([`plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Nothing: the passes aren't wanted. The program reads a stand-in then and mustn't use it.
+    None,
+    /// Binds the result of the passes already run this frame.
+    Bind,
+    /// Runs the passes, then binds their result.
+    Run,
+}
+
+static PROGRAMS: OnceLock<[CString; 2]> = OnceLock::new();
 
 struct State {
-    programs: Option<[CString; 2]>,
     wanted: bool,
     /// Frames set, and the frame the passes last ran in.
     frame: u64,
@@ -36,7 +40,6 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    programs: None,
     wanted: false,
     frame: 0,
     ran: u64::MAX,
@@ -51,11 +54,8 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// Sets the two programs. The first call wins: the backend builds its pipelines from them on
 /// the first draw that reads `rsx_fx_half` and keeps them, and their text stays put.
 pub fn set_programs(down: &str, pass: &str) {
-    let mut s = state();
-    if s.programs.is_none()
-        && let (Ok(a), Ok(b)) = (CString::new(down), CString::new(pass))
-    {
-        s.programs = Some([a, b]);
+    if let (Ok(a), Ok(b)) = (CString::new(down), CString::new(pass)) {
+        let _ = PROGRAMS.set([a, b]);
     }
 }
 
@@ -72,29 +72,24 @@ pub fn reads(hlsl: &str) -> bool {
     hlsl.contains("rsx_fx_half")
 }
 
-/// For a draw that reads the result: [`NONE`] when the passes aren't wanted, [`RUN`] once a
-/// frame, [`BIND`] after.
-pub fn plan() -> u32 {
+/// For a draw that reads the result: [`Plan::Run`] once a frame the passes are wanted in, [`Plan::Bind`]
+/// after.
+pub fn plan() -> Plan {
     let mut s = state();
-    if !s.wanted || s.programs.is_none() {
-        return NONE;
+    if !s.wanted || PROGRAMS.get().is_none() {
+        return Plan::None;
     }
     if s.ran == s.frame {
-        return BIND;
+        return Plan::Bind;
     }
     s.ran = s.frame;
-    RUN
+    Plan::Run
 }
 
-/// The program `which` (0 the downsample, 1 the second pass), NUL-terminated, valid for the
-/// program's life once set (the strings are never replaced); null when not set.
+/// The downsample and the second pass, once they are set.
 #[must_use]
-pub fn program(which: u32) -> *const c_char {
-    let s = state();
-    s.programs
-        .as_ref()
-        .and_then(|p| p.get(which as usize))
-        .map_or(std::ptr::null(), |c| c.as_ptr())
+pub fn programs() -> Option<[&'static CStr; 2]> {
+    PROGRAMS.get().map(|p| p.each_ref().map(CString::as_c_str))
 }
 
 #[cfg(test)]
@@ -106,20 +101,17 @@ mod tests {
         assert!(reads("Texture2D rsx_fx_half : register(t61);"));
         assert!(!reads("Texture2D rsx_scene_color : register(t61);"));
         set_frame(true);
-        assert_eq!(plan(), NONE, "no programs yet");
-        assert!(program(0).is_null());
+        assert_eq!(plan(), Plan::None, "no programs yet");
+        assert!(programs().is_none());
         set_programs("a", "b");
         set_programs("c", "d");
-        // SAFETY: set above, never replaced.
-        let a = unsafe { std::ffi::CStr::from_ptr(program(0)) };
-        assert_eq!(a.to_str(), Ok("a"));
-        assert!(program(2).is_null());
+        assert_eq!(programs(), Some([c"a", c"b"]));
         set_frame(true);
-        assert_eq!(plan(), RUN);
-        assert_eq!(plan(), BIND);
+        assert_eq!(plan(), Plan::Run);
+        assert_eq!(plan(), Plan::Bind);
         set_frame(true);
-        assert_eq!(plan(), RUN);
+        assert_eq!(plan(), Plan::Run);
         set_frame(false);
-        assert_eq!(plan(), NONE);
+        assert_eq!(plan(), Plan::None);
     }
 }

@@ -6,14 +6,15 @@ use std::marker::PhantomData;
 
 use crate::rsx::be_proxy::backend::{Backend, Enum, MAX_COLOR_TARGETS, MAX_TEXTURES};
 use crate::rsx::dispatch::Rsx;
+use crate::rsx::draw::held;
 use crate::rsx::draw::render_state::RenderState;
 
-/// `ENG_INVALID`: no slot.
-pub const NONE: u32 = u32::MAX;
+/// No slot.
+const NONE: u32 = u32::MAX;
 /// `RSX_BE_FLUSH_GUEST_REFERENCE`.
 const FLUSH_GUEST_REFERENCE: u32 = 1;
 
-/// What `eng_surface` starts with. The offsets are asserted in C too.
+/// What a [`Colour`](crate::rsx::draw::held::Colour) starts with.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Surface {
@@ -30,7 +31,7 @@ pub struct Surface {
 }
 const _: () = assert!(std::mem::offset_of!(Surface, serial) == 32);
 
-/// What `eng_zdepth` starts with.
+/// What a [`Depth`](crate::rsx::draw::held::Depth) starts with.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Depth {
@@ -39,37 +40,54 @@ pub struct Depth {
     pub w: u32,
     pub h: u32,
     pub handle: u32,
-    pub(super) snapshot: [u32; 9],
-    /// The order of its last depth write or clear.
-    pub serial: u64,
-    pub pitch: u32,
-    pub(super) bounds: [u32; 6],
     /// The area the last pass drew.
     pub used_w: u32,
     pub used_h: u32,
+    pub pitch: u32,
+    /// The order of its last depth write or clear.
+    pub serial: u64,
 }
 const _: () = assert!(
     std::mem::offset_of!(Depth, handle) == 16
-        && std::mem::offset_of!(Depth, serial) == 56
-        && std::mem::offset_of!(Depth, used_w) == 92
+        && std::mem::offset_of!(Depth, used_w) == 20
+        && std::mem::offset_of!(Depth, pitch) == 28
+        && std::mem::offset_of!(Depth, serial) == 32
 );
 
-/// A table in C whose rows start with a `T`.
-#[repr(C)]
+/// A table whose rows start with a `T`.
 pub struct Rows<'a, T> {
     base: *const u8,
-    stride: u32,
+    stride: usize,
     len: u32,
     of: PhantomData<&'a T>,
 }
 
+impl<'a> Rows<'a, Surface> {
+    #[must_use]
+    pub const fn colour(rows: &'a [held::Colour]) -> Self {
+        Self::starting(rows)
+    }
+}
+
+impl<'a> Rows<'a, Depth> {
+    #[must_use]
+    pub const fn depth(rows: &'a [held::Depth]) -> Self {
+        Self::starting(rows)
+    }
+}
+
 impl<'a, T> Rows<'a, T> {
     #[cfg(test)]
-    #[allow(clippy::cast_possible_truncation, reason = "a few rows")]
     pub const fn new(rows: &'a [T]) -> Self {
+        Self::starting(rows)
+    }
+
+    /// Each `R` starts with a `T`.
+    #[allow(clippy::cast_possible_truncation, reason = "a few thousand rows")]
+    const fn starting<R>(rows: &'a [R]) -> Self {
         Self {
             base: rows.as_ptr().cast(),
-            stride: size_of::<T>() as u32,
+            stride: size_of::<R>(),
             len: rows.len() as u32,
             of: PhantomData,
         }
@@ -77,9 +95,8 @@ impl<'a, T> Rows<'a, T> {
 
     #[must_use]
     pub fn get(&self, i: u32) -> Option<&'a T> {
-        // SAFETY: `View`'s contract: `len` rows of `stride` bytes, each starting with a `T`.
-        (i < self.len)
-            .then(|| unsafe { &*self.base.add(i as usize * self.stride as usize).cast::<T>() })
+        // SAFETY: `starting`'s rows, `len` of `stride` bytes, each starting with a `T`.
+        (i < self.len).then(|| unsafe { &*self.base.add(i as usize * self.stride).cast::<T>() })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, &'a T)> {
@@ -87,9 +104,7 @@ impl<'a, T> Rows<'a, T> {
     }
 }
 
-/// `rsx_diag_view`. The engine makes one for a call: the tables and the registers are live and
-/// still while it lasts.
-#[repr(C)]
+/// The engine makes one for a call.
 pub struct View<'a> {
     pub be: &'a Backend,
     pub rsx: &'a Rsx,
@@ -100,8 +115,7 @@ pub struct View<'a> {
     pub guest_draws: u32,
 }
 
-/// `rsx_diag_draw`: a draw about to go to the backend.
-#[repr(C)]
+/// A draw about to go to the backend.
 pub struct Draw<'a> {
     pub targets: Targets,
     pub rs: &'a RenderState,
@@ -118,8 +132,7 @@ pub struct Draw<'a> {
     pub from_gpu: u32,
 }
 
-/// `rsx_diag_targets`: a draw's or a clear's targets, as slots.
-#[repr(C)]
+/// A draw's or a clear's targets, as slots.
 #[derive(Clone, Copy, Debug)]
 pub struct Targets {
     color: [u32; MAX_COLOR_TARGETS],
@@ -128,15 +141,17 @@ pub struct Targets {
 }
 
 impl Targets {
-    #[cfg(test)]
-    pub fn new(color: &[u32], depth: Option<u32>) -> Self {
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, reason = "a few thousand slots")]
+    pub fn new(color: &[usize], depth: Option<usize>) -> Self {
         let mut slots = [NONE; MAX_COLOR_TARGETS];
-        slots[..color.len()].copy_from_slice(color);
+        for (to, &slot) in slots.iter_mut().zip(color) {
+            *to = slot as u32;
+        }
         Self {
             color: slots,
-            #[allow(clippy::cast_possible_truncation, reason = "at most four")]
             n: color.len() as u32,
-            depth: depth.unwrap_or(NONE),
+            depth: depth.map_or(NONE, |z| z as u32),
         }
     }
 
@@ -153,7 +168,13 @@ impl Targets {
 
 /// The set bits of `mask`, lowest first, that are texture units.
 pub fn units(mask: u32) -> impl Iterator<Item = u32> {
-    (0..16).filter(move |u| mask >> u & 1 != 0)
+    // From one set bit to the next: every draw goes through its units more than once.
+    let mut left = mask & 0xFFFF;
+    std::iter::from_fn(move || {
+        let u = left.trailing_zeros();
+        left &= left.wrapping_sub(1);
+        (u < 16).then_some(u)
+    })
 }
 
 impl View<'_> {

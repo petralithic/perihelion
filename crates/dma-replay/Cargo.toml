@@ -11,9 +11,6 @@ publish = false
 perihelion-runtime = { path = "../runtime" }
 libc = "0.2.191"
 
-[build-dependencies]
-cc = "1.2"
-
 [[bench]]
 name = "dma"
 harness = false

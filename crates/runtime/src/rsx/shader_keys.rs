@@ -26,11 +26,13 @@
 //! constants left out of the hash: the game patches those per draw, and the shader text
 //! reads them from a constant buffer instead.
 //!
-//! The renderer (ps3recomp's `rsx_vulkan_backend.c`) supplies everything that touches the
-//! GPU through [`Ops`]. Nothing here holds the game's bytes beyond the run: found programs
+//! The renderer (`vulkan::pipelines::keys`) supplies everything that touches the
+//! GPU through [`Renderer`]. Nothing here holds the game's bytes beyond the run: found programs
 //! live in memory until their pair is translated.
 
-use std::collections::{HashMap, VecDeque};
+use crate::rsx::shader_cache::Id;
+use rustc_hash::FxHashMap as HashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -52,7 +54,7 @@ pub const VP_MAX_BYTES: usize = 544 * 16;
 /// The longest fragment program the draw engine reads (`ENG_FP_MAX_BYTES`).
 pub const FP_MAX_BYTES: usize = 0x10000;
 
-/// The program list's record header (`vk_prog_hdr`): key, vertex and fragment SPIR-V hashes,
+/// The program list's record header (`vulkan::lists::programs`): key, vertex and fragment SPIR-V hashes,
 /// their word counts, then `rsx_prog_inputs`.
 const PROG_HDR_FIXED: usize = 32;
 /// Within `rsx_prog_inputs`: version, fixed, vp_bytes, fp_bytes (u32 each).
@@ -291,7 +293,7 @@ impl List {
 
     /// For each pair, the variants (indices) built from it.
     pub fn pair_variants(&self) -> Vec<Vec<u32>> {
-        let mut by: HashMap<(u64, u64, u32, u32), Vec<u32>> = HashMap::new();
+        let mut by: HashMap<(u64, u64, u32, u32), Vec<u32>> = HashMap::default();
         for (i, p) in self.pairs.iter().enumerate() {
             by.entry((p.vs_hash, p.fs_hash, p.vs_words, p.fs_words))
                 .or_default()
@@ -312,10 +314,10 @@ impl List {
     /// bytes are kept, only their hashes.
     pub fn build(program_lists: &[&[u8]], pipeline_lists: &[&[u8]]) -> Result<List, String> {
         let mut l = List::default();
-        let mut vps: HashMap<(u64, u32), u32> = HashMap::new();
-        let mut fps: HashMap<(u64, u32), u32> = HashMap::new();
-        let mut pairs: HashMap<(u32, u32, Vec<u8>), ()> = HashMap::new();
-        let mut texts: HashMap<(u64, u64, u32, u32), ()> = HashMap::new();
+        let mut vps: HashMap<(u64, u32), u32> = HashMap::default();
+        let mut fps: HashMap<(u64, u32), u32> = HashMap::default();
+        let mut pairs: HashMap<(u32, u32, Vec<u8>), ()> = HashMap::default();
+        let mut texts: HashMap<(u64, u64, u32, u32), ()> = HashMap::default();
         for pl in program_lists {
             let mut r = Rd { b: pl, p: 0 };
             if r.take(8)? != PROGRAM_LIST_MAGIC {
@@ -408,7 +410,7 @@ impl List {
                 l.pairs.push(p);
             }
         }
-        let mut seen: HashMap<Vec<u8>, ()> = HashMap::new();
+        let mut seen: HashMap<Vec<u8>, ()> = HashMap::default();
         for pl in pipeline_lists {
             let mut r = Rd { b: pl, p: 0 };
             if r.take(8)? != PIPELINE_LIST_MAGIC {
@@ -461,8 +463,8 @@ impl Index {
     pub fn new(l: &List) -> Index {
         let mut ix = Index {
             bloom: vec![0; 1 << (BLOOM_BITS - 6)],
-            vp: HashMap::new(),
-            fp: HashMap::new(),
+            vp: HashMap::default(),
+            fp: HashMap::default(),
             vp_max: 0,
         };
         for (i, p) in l.vps.iter().enumerate() {
@@ -650,62 +652,22 @@ pub fn ready_pairs(l: &List, found: &Found) -> Vec<u32> {
 
 // ---- the run: registration, the scan thread, the compile workers and the kept pipelines ----
 
-/// What the renderer supplies (`rsx_skeys_ops`, `rsx_shader_keys.h`). Valid for the run.
-#[repr(C)]
-pub struct Ops {
-    pub version: u32,
-    /// `sizeof(rsx_prog_inputs)` and `sizeof(vk_vdesc)`: a list made for other ones is not used.
-    pub inputs_bytes: u32,
-    pub vdesc_bytes: u32,
-    pub guest_base: *mut u8,
-    /// The guest ranges the RSX reads, as (ea, bytes) pairs; returns the count.
-    pub regions: Option<unsafe extern "C" fn(pairs: *mut u32, max: u32) -> u32>,
-    /// Generates a pair's shader text at this run's settings and translates it (into the
-    /// SPIR-V cache): the SPIR-V hashes and word counts and two shader modules. 0 when done.
-    pub translate: Option<
-        unsafe extern "C" fn(
-            inputs: *const u8,
-            vp: *const u8,
-            fp: *const u8,
-            hash: *mut u64,
-            words: *mut u32,
-            modules: *mut u64,
-        ) -> i32,
-    >,
-    /// A listed variant with its programs replaced, into `out` (`vdesc_bytes`): its key, or 0
-    /// when it is not to be built here (invalid, or the start's pre-warm keeps it).
-    pub variant: Option<
-        unsafe extern "C" fn(
-            vdesc: *const u8,
-            hash: *const u64,
-            words: *const u32,
-            out: *mut u8,
-        ) -> u64,
-    >,
-    /// Builds a variant from [`Ops::variant`]'s output with the modules: the pipeline, or 0.
-    pub build: Option<unsafe extern "C" fn(vdesc: *const u8, modules: *const u64) -> u64>,
-    pub destroy_pipeline: Option<unsafe extern "C" fn(pipe: u64)>,
-    pub destroy_modules: Option<unsafe extern "C" fn(modules: *const u64)>,
-    /// Nonzero while a draw waits for a pipeline: the workers hold off.
-    pub busy: Option<unsafe extern "C" fn() -> i32>,
-}
-
-/// `RSX_SKEYS_OPS_VERSION`.
-pub const OPS_VERSION: u32 = 1;
-
-#[derive(Clone, Copy)]
-struct OpsCopy {
-    inputs_bytes: u32,
-    vdesc_bytes: u32,
-    guest_base: usize,
-    regions: unsafe extern "C" fn(*mut u32, u32) -> u32,
-    translate:
-        unsafe extern "C" fn(*const u8, *const u8, *const u8, *mut u64, *mut u32, *mut u64) -> i32,
-    variant: unsafe extern "C" fn(*const u8, *const u64, *const u32, *mut u8) -> u64,
-    build: unsafe extern "C" fn(*const u8, *const u64) -> u64,
-    destroy_pipeline: unsafe extern "C" fn(u64),
-    destroy_modules: unsafe extern "C" fn(*const u64),
-    busy: unsafe extern "C" fn() -> i32,
+/// What the renderer supplies, from any thread, until [`stop`] returns.
+pub trait Renderer: Send + Sync {
+    /// The guest ranges the RSX reads, as (address, bytes) pairs; how many.
+    fn regions(&self, pairs: &mut [u32; 64]) -> usize;
+    /// A pair's shader text at this run's settings, translated into the SPIR-V cache, and a module
+    /// of each program. The programs are as long as the inputs say, or empty for a pair without.
+    fn translate(&self, inputs: &[u8], vp: &[u8], fp: &[u8]) -> Option<([Id; 2], [u64; 2])>;
+    /// A listed variant with its programs replaced, and its key. `None` when it isn't to be built
+    /// here: it is invalid, or the start's pre-warm keeps it.
+    fn variant(&self, listed: &[u8], programs: [Id; 2]) -> Option<(u64, Vec<u8>)>;
+    /// The pipeline of a variant from [`Self::variant`] with [`Self::translate`]'s modules.
+    fn build(&self, variant: &[u8], modules: [u64; 2]) -> Option<u64>;
+    fn destroy_pipeline(&self, pipeline: u64);
+    fn destroy_modules(&self, modules: [u64; 2]);
+    /// A draw waits for a pipeline: the workers hold off.
+    fn busy(&self) -> bool;
 }
 
 /// The kept pipelines by variant key.
@@ -741,7 +703,8 @@ struct Stats {
 type Job = (u32, Vec<u8>, Vec<u8>);
 
 struct Run {
-    ops: OpsCopy,
+    renderer: Box<dyn Renderer>,
+    guest_base: usize,
     list: Arc<List>,
     variants: Vec<Vec<u32>>,
     t0: Instant,
@@ -851,73 +814,38 @@ fn log(run: &Run, msg: std::fmt::Arguments) {
     );
 }
 
-/// Starts the scan and the workers. Called once the renderer is up.
+/// Starts the scan and the workers, once the renderer is up. `inputs_bytes` and `vdesc_bytes` are
+/// its records' sizes: a list made for others is not used.
 ///
 /// # Safety
 ///
-/// `ops` points to an [`Ops`] whose functions and `guest_base` stay valid until [`stop`]
-/// returns.
-pub unsafe fn start(ops: *const Ops) {
-    // SAFETY: the caller passes a valid Ops (or null).
-    let Some(o) = (unsafe { ops.as_ref() }) else {
-        return;
-    };
+/// `guest_base` is the guest's memory, mapped until [`stop`] returns.
+pub unsafe fn start(
+    renderer: Box<dyn Renderer>,
+    inputs_bytes: u32,
+    vdesc_bytes: u32,
+    guest_base: *mut u8,
+) {
     let Some(list) = the_list() else { return };
-    let (
-        OPS_VERSION,
-        Some(regions),
-        Some(translate),
-        Some(variant),
-        Some(build),
-        Some(destroy_pipeline),
-        Some(destroy_modules),
-        Some(busy),
-    ) = (
-        o.version,
-        o.regions,
-        o.translate,
-        o.variant,
-        o.build,
-        o.destroy_pipeline,
-        o.destroy_modules,
-        o.busy,
-    )
-    else {
-        eprintln!("[shader keys] the renderer's interface is another version; not used");
-        return;
-    };
-    if list.inputs_bytes != o.inputs_bytes
-        || list.vdesc_bytes != o.vdesc_bytes
-        || o.guest_base.is_null()
-    {
+    if list.inputs_bytes != inputs_bytes || list.vdesc_bytes != vdesc_bytes {
         eprintln!(
-            "[shader keys] the list was made for other records ({}/{} bytes, this renderer {}/{}); not used",
-            list.inputs_bytes, list.vdesc_bytes, o.inputs_bytes, o.vdesc_bytes
+            "[shader keys] the list was made for other records ({}/{} bytes, this renderer \
+             {inputs_bytes}/{vdesc_bytes}); not used",
+            list.inputs_bytes, list.vdesc_bytes
         );
         return;
     }
-    let ops = OpsCopy {
-        inputs_bytes: o.inputs_bytes,
-        vdesc_bytes: o.vdesc_bytes,
-        guest_base: o.guest_base as usize,
-        regions,
-        translate,
-        variant,
-        build,
-        destroy_pipeline,
-        destroy_modules,
-        busy,
-    };
-    start_with(ops, list);
+    start_with(renderer, guest_base as usize, list);
 }
 
-fn start_with(ops: OpsCopy, list: Arc<List>) {
+fn start_with(renderer: Box<dyn Renderer>, guest_base: usize, list: Arc<List>) {
     let mut g = RUN.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_some() {
         return;
     }
     let run = Arc::new(Run {
-        ops,
+        renderer,
+        guest_base,
         variants: list.pair_variants(),
         list,
         t0: Instant::now(),
@@ -926,7 +854,7 @@ fn start_with(ops: OpsCopy, list: Arc<List>) {
         last_kick: AtomicU64::new(0),
         wake: (Mutex::new(()), Condvar::new()),
         jobs: (Mutex::new(VecDeque::new()), Condvar::new()),
-        table: Mutex::new(HashMap::new()),
+        table: Mutex::new(HashMap::default()),
         stats: Stats::default(),
         verbose: std::env::var_os("RSX_SHADER_KEYS_LOG").is_some_and(|v| v == "1"),
         active: AtomicU32::new(0),
@@ -1005,8 +933,7 @@ pub fn stop() {
         .values_mut()
     {
         if let Slot::Ready(p) = *s {
-            // SAFETY: a pipeline from Ops::build no draw took; the renderer is still up.
-            unsafe { (run.ops.destroy_pipeline)(p) };
+            run.renderer.destroy_pipeline(p);
             *s = Slot::Taken;
             left += 1;
         }
@@ -1052,6 +979,27 @@ pub fn kick() {
             run.wake.1.notify_one();
         }
     }
+}
+
+/// Bytes the game has read from its files ([`read_from_disc`]).
+static DISC: AtomicU64 = AtomicU64::new(0);
+/// This much read since the last scan is a level or an area coming in, not music streaming.
+const AREA: u64 = 16 << 20;
+/// The scan reads hundreds of megabytes, so it rests longer and longer while nothing new turns
+/// up: a list has programs of other levels, and most play never finds them all.
+const REST: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(64));
+/// How often a resting scan looks at [`DISC`].
+const LOOK: Duration = Duration::from_secs(2);
+
+/// The game read `bytes` of its files: with enough of them, new programs may be in memory.
+/// Cheap; any thread.
+pub fn read_from_disc(bytes: u64) {
+    DISC.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// How long to rest after a scan that rested `was`.
+fn rest(was: Duration, news: bool) -> Duration {
+    if news { REST.0 } else { (was * 2).min(REST.1) }
 }
 
 /// What [`take`] found.
@@ -1113,7 +1061,7 @@ fn ranges(run: &Run) -> Vec<(usize, usize)> {
         .chain(std::iter::once(MAIN))
         .map(|(ea, len)| {
             // From a page boundary, so every block starts 8-byte aligned ([`block_sum`]).
-            let a = run.ops.guest_base + ea as usize;
+            let a = run.guest_base + ea as usize;
             (a & !0xFFF, a + len as usize)
         })
         .collect();
@@ -1130,8 +1078,7 @@ fn ranges(run: &Run) -> Vec<(usize, usize)> {
 
 fn regions(run: &Run) -> Vec<(u32, u32)> {
     let mut pairs = [0u32; 64];
-    // SAFETY: room for 32 pairs, as passed.
-    let n = unsafe { (run.ops.regions)(pairs.as_mut_ptr(), 32) }.min(32) as usize;
+    let n = run.renderer.regions(&mut pairs).min(32);
     pairs[..2 * n]
         .as_chunks::<2>()
         .0
@@ -1238,7 +1185,7 @@ fn scan_once(
                 new += scan_block(&run.list, ix, found, &buf[..m], next - lo);
                 if run.verbose {
                     for (k, i, off) in found.hits.drain(..) {
-                        let ea = lo + off - run.ops.guest_base;
+                        let ea = lo + off - run.guest_base;
                         let what = match k {
                             b'u' => "vertex program (upload)",
                             b'v' => "vertex program (whole)",
@@ -1260,19 +1207,27 @@ fn scan_thread(run: &Arc<Run>) {
     let ix = Index::new(&run.list);
     let mut found = Found::new(&run.list);
     let mut queued = vec![false; run.list.pairs.len()];
-    let mut interval = Duration::from_secs(1);
+    let mut interval = REST.0;
     let mut last: Option<Instant> = None;
-    let mut sums = HashMap::new();
+    let mut disc = DISC.load(Ordering::Relaxed);
+    let mut sums = HashMap::default();
     loop {
+        let rested = Instant::now();
+        while let Some(left) = interval.checked_sub(rested.elapsed())
+            && DISC.load(Ordering::Relaxed).wrapping_sub(disc) < AREA
         {
             let g = run.wake.0.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = run
+            let (g, timed) = run
                 .wake
                 .1
-                .wait_timeout_while(g, interval, |_| {
+                .wait_timeout_while(g, left.min(LOOK), |_| {
                     !run.stop.load(Ordering::Acquire) && !run.kick.load(Ordering::Acquire)
                 })
                 .unwrap_or_else(|e| e.into_inner());
+            drop(g);
+            if !timed.timed_out() {
+                break;
+            }
         }
         if run.stop.load(Ordering::Acquire) {
             return;
@@ -1288,13 +1243,15 @@ fn scan_thread(run: &Arc<Run>) {
         }
         let kicked = run.kick.swap(false, Ordering::AcqRel);
         let w0 = Instant::now();
-        // SAFETY: a plain query of the renderer's counters.
-        while (since_kick(run) < 500 || unsafe { (run.ops.busy)() } != 0)
+        while (since_kick(run) < 500 || run.renderer.busy())
             && w0.elapsed() < Duration::from_secs(5)
             && !run.stop.load(Ordering::Relaxed)
         {
             std::thread::sleep(Duration::from_millis(50));
         }
+        let read = DISC.load(Ordering::Relaxed);
+        let area = read.wrapping_sub(disc) >= AREA;
+        disc = read;
         let t = Instant::now();
         let (new, bytes, scanned) = scan_once(run, &ix, &mut found, &mut sums);
         last = Some(Instant::now());
@@ -1353,13 +1310,7 @@ fn scan_thread(run: &Arc<Run>) {
             log(run, format_args!("every listed pair found; the scan stops"));
             return;
         }
-        // Back off while nothing new turns up, to 4 s (a level streams its later areas in
-        // a few seconds ahead); a kick or a find brings it back to a second.
-        interval = if new > 0 || kicked {
-            Duration::from_secs(1)
-        } else {
-            (interval * 2).min(Duration::from_secs(4))
-        };
+        interval = rest(interval, new > 0 || kicked || area);
     }
 }
 
@@ -1383,10 +1334,7 @@ fn since_kick(run: &Run) -> u64 {
 /// is translating its text then): the driver compiles one pipeline at a time, and a draw
 /// behind a worker's compile is the hitch this is meant to remove.
 fn wait_quiet(run: &Run) {
-    // SAFETY: a plain query of the renderer's counters.
-    while (unsafe { (run.ops.busy)() } != 0 || since_kick(run) < 200)
-        && !run.stop.load(Ordering::Relaxed)
-    {
+    while (run.renderer.busy() || since_kick(run) < 200) && !run.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -1394,7 +1342,6 @@ fn wait_quiet(run: &Run) {
 fn worker(run: &Arc<Run>, i: u32) {
     let name = std::ffi::CString::new(format!("shader compile keys {i}")).unwrap_or_default();
     crate::thread::thread_started(&name);
-    let mut vbuf = vec![0u8; run.ops.vdesc_bytes as usize];
     loop {
         let job = {
             let mut q = run.jobs.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1413,72 +1360,40 @@ fn worker(run: &Arc<Run>, i: u32) {
         crate::thread::compile_class(crate::prewarm::ffi::held() || draw_waits(run));
         let (p, vp, fp) = job;
         let pair = &run.list.pairs[p as usize];
-        debug_assert_eq!(pair.inputs.len(), run.ops.inputs_bytes as usize);
         // At the recorded settings the text is the recorded one: when the start's pre-warm
         // already keeps every variant under its recorded name (a warm profile), there is
         // nothing to do. Another resolution names WPOS programs differently: translated.
-        let (rh, rw) = ([pair.vs_hash, pair.fs_hash], [pair.vs_words, pair.fs_words]);
-        if run.variants[p as usize].iter().all(|&d| {
-            // SAFETY: a listed vdesc and a buffer of vdesc_bytes.
-            let key = unsafe {
-                (run.ops.variant)(
-                    run.list.vdesc(d as usize).as_ptr(),
-                    rh.as_ptr(),
-                    rw.as_ptr(),
-                    vbuf.as_mut_ptr(),
-                )
-            };
-            key == 0
-        }) {
+        let recorded = [
+            Id::new(pair.vs_hash, pair.vs_words),
+            Id::new(pair.fs_hash, pair.fs_words),
+        ];
+        let r = &run.renderer;
+        let listed = |d: u32| run.list.vdesc(d as usize);
+        let variants = &run.variants[p as usize];
+        if variants
+            .iter()
+            .all(|&d| r.variant(listed(d), recorded).is_none())
+        {
             run.stats.prewarmed.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         wait_quiet(run);
         let t = Instant::now();
-        let (mut hash, mut words, mut mods) = ([0u64; 2], [0u32; 2], [0u64; 2]);
-        let ptr = |v: &Vec<u8>| {
-            if v.is_empty() {
-                std::ptr::null()
-            } else {
-                v.as_ptr()
-            }
-        };
-        // SAFETY: inputs is inputs_bytes long (checked at start), the programs are their listed
-        // lengths, and the outputs have room for two each.
-        let rc = unsafe {
-            (run.ops.translate)(
-                pair.inputs.as_ptr(),
-                ptr(&vp),
-                ptr(&fp),
-                hash.as_mut_ptr(),
-                words.as_mut_ptr(),
-                mods.as_mut_ptr(),
-            )
-        };
-        if rc != 0 {
+        let Some((programs, modules)) = r.translate(&pair.inputs, &vp, &fp) else {
             run.stats.failed.fetch_add(1, Ordering::Relaxed);
             continue;
-        }
+        };
         run.stats.translated.fetch_add(1, Ordering::Relaxed);
         let tr = t.elapsed();
         let mut built = 0;
-        for &d in &run.variants[p as usize] {
+        for &d in variants {
             if run.stop.load(Ordering::Relaxed) {
                 break;
             }
             wait_quiet(run);
-            // SAFETY: a listed vdesc and a buffer of vdesc_bytes.
-            let key = unsafe {
-                (run.ops.variant)(
-                    run.list.vdesc(d as usize).as_ptr(),
-                    hash.as_ptr(),
-                    words.as_ptr(),
-                    vbuf.as_mut_ptr(),
-                )
-            };
-            if key == 0 {
+            let Some((key, v)) = r.variant(listed(d), programs) else {
                 continue;
-            }
+            };
             {
                 let mut t = run.table.lock().unwrap_or_else(|e| e.into_inner());
                 match t.get(&key) {
@@ -1501,10 +1416,9 @@ fn worker(run: &Arc<Run>, i: u32) {
                     Some(_) => continue,
                 }
             }
-            // SAFETY: the vdesc Ops::variant wrote and this pair's modules.
-            let pipe = unsafe { (run.ops.build)(vbuf.as_ptr(), mods.as_ptr()) };
+            let pipe = r.build(&v, modules);
             let mut t = run.table.lock().unwrap_or_else(|e| e.into_inner());
-            if pipe != 0 {
+            if let Some(pipe) = pipe {
                 t.insert(key, Slot::Ready(pipe));
                 built += 1;
                 run.stats.built.fetch_add(1, Ordering::Relaxed);
@@ -1512,8 +1426,7 @@ fn worker(run: &Arc<Run>, i: u32) {
                 t.remove(&key);
             }
         }
-        // SAFETY: the modules translate made; no build uses them any more.
-        unsafe { (run.ops.destroy_modules)(mods.as_ptr()) };
+        r.destroy_modules(modules);
         if run.verbose {
             log(
                 run,
@@ -1747,65 +1660,50 @@ mod tests {
     }
 
     // A fake renderer for the run: pipelines are numbers.
-    static FAKE_BUILT: AtomicU32 = AtomicU32::new(0);
-    unsafe extern "C" fn f_regions(_: *mut u32, _: u32) -> u32 {
-        0
-    }
-    unsafe extern "C" fn f_translate(
-        _: *const u8,
-        _: *const u8,
-        _: *const u8,
-        h: *mut u64,
-        w: *mut u32,
-        m: *mut u64,
-    ) -> i32 {
-        unsafe {
-            *h = 7;
-            *h.add(1) = 8;
-            *w = 1;
-            *w.add(1) = 1;
-            *m = 1;
-            *m.add(1) = 2;
+    struct Fake;
+
+    impl Renderer for Fake {
+        fn regions(&self, _: &mut [u32; 64]) -> usize {
+            0
         }
-        0
+        fn translate(&self, _: &[u8], _: &[u8], _: &[u8]) -> Option<([Id; 2], [u64; 2])> {
+            Some(([Id::new(7, 1), Id::new(8, 1)], [1, 2]))
+        }
+        fn variant(&self, v: &[u8], _: [Id; 2]) -> Option<(u64, Vec<u8>)> {
+            Some((1000 + u64::from(v[24]), v.to_vec()))
+        }
+        fn build(&self, v: &[u8], modules: [u64; 2]) -> Option<u64> {
+            assert_eq!(modules, [1, 2]);
+            Some(5000 + u64::from(v[24]))
+        }
+        fn destroy_pipeline(&self, _: u64) {}
+        fn destroy_modules(&self, _: [u64; 2]) {}
+        fn busy(&self) -> bool {
+            false
+        }
     }
-    unsafe extern "C" fn f_variant(
-        v: *const u8,
-        _: *const u64,
-        _: *const u32,
-        out: *mut u8,
-    ) -> u64 {
-        unsafe { std::ptr::copy_nonoverlapping(v, out, 64) };
-        1000 + u64::from(unsafe { *v.add(24) })
-    }
-    unsafe extern "C" fn f_build(v: *const u8, _: *const u64) -> u64 {
-        FAKE_BUILT.fetch_add(1, Ordering::Relaxed);
-        5000 + u64::from(unsafe { *v.add(24) })
-    }
-    unsafe extern "C" fn f_destroy(_: u64) {}
-    unsafe extern "C" fn f_destroy_m(_: *const u64) {}
-    unsafe extern "C" fn f_busy() -> i32 {
-        0
+
+    #[test]
+    fn a_scan_that_finds_nothing_rests_longer_each_time() {
+        let mut at = REST.0;
+        let mut scans = 0;
+        let mut secs = 0;
+        while secs < 600 {
+            at = rest(at, false);
+            secs += at.as_secs();
+            scans += 1;
+        }
+        assert!(scans <= 15, "{scans} scans in ten idle minutes");
+        assert_eq!(rest(at, true), REST.0, "news brings it back");
     }
 
     #[test]
     fn workers_keep_pipelines_for_the_draws() {
         let (l, ..) = sample();
-        let ops = OpsCopy {
-            inputs_bytes: 304,
-            vdesc_bytes: 64,
-            guest_base: 0,
-            regions: f_regions,
-            translate: f_translate,
-            variant: f_variant,
-            build: f_build,
-            destroy_pipeline: f_destroy,
-            destroy_modules: f_destroy_m,
-            busy: f_busy,
-        };
         let list = Arc::new(l);
         let run = Arc::new(Run {
-            ops,
+            renderer: Box::new(Fake),
+            guest_base: 0,
             variants: list.pair_variants(),
             list,
             t0: Instant::now(),
@@ -1814,7 +1712,7 @@ mod tests {
             last_kick: AtomicU64::new(0),
             wake: (Mutex::new(()), Condvar::new()),
             jobs: (Mutex::new(VecDeque::new()), Condvar::new()),
-            table: Mutex::new(HashMap::new()),
+            table: Mutex::new(HashMap::default()),
             stats: Stats::default(),
             verbose: false,
             active: AtomicU32::new(0),

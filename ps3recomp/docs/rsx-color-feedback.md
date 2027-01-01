@@ -61,7 +61,7 @@ Metal dropped-record diagnostic and reject the consuming draw when detected
 at binding. The native validation uses its separately accepted completion
 checks; this focused change does not import those unrelated interfaces.
 
-The CPU fixture is included in Linux and macOS CI. It includes the engine
+The CPU fixture went with the C engine and is in Git history. It included the engine
 source to test the descriptor helper and uses only synthetic data. Build it
 with the same translation/fetch dependencies as the existing draw-engine
 test, without separately compiling `rsx_draw_engine.c`. The offscreen Metal

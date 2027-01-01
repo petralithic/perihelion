@@ -2,7 +2,7 @@
 //! extraction from a PPU executable (`tools/extract_spu_images.py`) and wrapping raw SPU code
 //! in a minimal SPU ELF (`tools/wrap_spu_elf.py`), byte for byte as the Python did.
 //!
-//! An image's size is the extent the runtime fingerprints (`spu_workload.c`): every segment,
+//! An image's size is the extent the runtime fingerprints (`spu/images.rs`): every segment,
 //! the section headers and every section with file content.
 
 use std::fs;

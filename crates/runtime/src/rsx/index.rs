@@ -121,62 +121,6 @@ pub fn bounds16(src: &[u8], restart: Option<u32>) -> Option<(u16, u16)> {
     (!(check && found)).then_some((lo, hi))
 }
 
-/// Entries in a [`BoundsMemo`] (a power of two): a busy frame has 3,000 draws, and 256 entries
-/// pushed each other out (160 more instructions a draw, of 30,200).
-const MEMO_SETS: usize = 2048;
-
-/// A kept answer: the buffer (address, length, restart value), the write epoch it was read at
-/// and its bounds.
-type BoundsEntry = ((usize, usize, Option<u32>), u32, (u16, u16));
-
-/// [`bounds16`]'s answers by index buffer (address, length and restart value), kept while no
-/// write reaches the indices: a mesh's index buffer is drawn every frame, mostly unchanged, so
-/// most draws read the span from here instead of every index again. Direct-mapped; an answer
-/// of `None` is not kept.
-pub struct BoundsMemo {
-    e: Box<[Option<BoundsEntry>]>,
-}
-
-impl Default for BoundsMemo {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BoundsMemo {
-    /// An empty memo.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            e: vec![None; MEMO_SETS].into(),
-        }
-    }
-
-    /// [`bounds16`] of `src`, from the memo when the entry for this buffer is there and
-    /// `unwritten(epoch)` says nothing wrote `src` since the write epoch it was read at; `now`
-    /// is the current epoch, which a fresh answer is kept under (taken before the read, so a
-    /// write during it is seen next time).
-    pub fn get(
-        &mut self,
-        src: &[u8],
-        restart: Option<u32>,
-        now: u32,
-        unwritten: impl FnOnce(u32) -> bool,
-    ) -> Option<(u16, u16)> {
-        let key = (src.as_ptr() as usize, src.len(), restart);
-        let set = ((key.0 >> 1) ^ (key.1.wrapping_mul(0x9E37_79B1))) & (MEMO_SETS - 1);
-        if let Some((k, epoch, r)) = self.e[set]
-            && k == key
-            && unwritten(epoch)
-        {
-            return Some(r);
-        }
-        let r = bounds16(src, restart);
-        self.e[set] = r.map(|r| (key, now, r));
-        r
-    }
-}
-
 /// Copies the big-endian 16-bit indices in `src` into `dst` in the host's order (little-endian
 /// on every host this runs on): `min(src.len(), dst.len()) / 2` of them.
 #[inline(always)]
@@ -190,22 +134,6 @@ pub fn swap16(dst: &mut [u8], src: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn bounds_memo() {
-        let mut m = super::BoundsMemo::new();
-        let mut b = [0u8, 5, 0, 2, 0, 9, 0, 7];
-        assert_eq!(m.get(&b, None, 1, |_| panic!("no entry yet")), Some((2, 9)));
-        // Kept: answered without reading, at the epoch it was read at.
-        assert_eq!(m.get(&b, None, 2, |e| e == 1), Some((2, 9)));
-        // Another restart value or length is another buffer.
-        assert_eq!(m.get(&b, Some(9), 2, |_| true), None);
-        assert_eq!(m.get(&b[..4], None, 2, |_| true), Some((2, 5)));
-        // Written since: read again.
-        b[1] = 1;
-        assert_eq!(m.get(&b, None, 3, |_| false), Some((1, 9)));
-        assert_eq!(m.get(&b, None, 3, |e| e == 3), Some((1, 9)));
-    }
-
     use super::*;
 
     /// A xorshift stream from `seed`.

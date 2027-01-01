@@ -1,6 +1,6 @@
 # Credits and sources
 
-Perihelion is GPL-3.0-or-later, so code from these GPL-3, MIT and Apache-2.0 projects can come in. Keep each file's original notice and add a row when code from a new project lands. Never copy from GPL-2.0-only projects such as RPCS3 (read them for behavior only).
+Perihelion is GPL-3.0-or-later (only `crates/upscale-link`, which programs under any licence may use, is MIT or Apache-2.0), so code from these GPL-3, MIT and Apache-2.0 projects can come in. Keep each file's original notice and add a row when code from a new project lands. Never copy from GPL-2.0-only projects such as RPCS3 (read them for behavior only).
 
 | Project | License | What we use or study |
 | --- | --- | --- |

@@ -33,7 +33,7 @@ struct Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let mut t = lock(&TABLE);
-        for s in t.iter_mut() {
+        for s in &mut t.slots {
             *s = Slot::Free;
         }
         drop(t);
@@ -232,6 +232,32 @@ fn error_codes_seeks_times_and_the_fd_table() {
     assert_eq!(f.open("/dev_hdd1/fs_errors.bin", O_RDONLY), Ok(fds[0]));
 }
 
+/// A second close of a number comes late, when another file is open: it was that file's, once.
+#[test]
+fn a_second_close_leaves_the_next_file_open() {
+    let mut f = fixture("twice");
+    std::fs::write(f.host("a.bin"), "first").unwrap();
+    std::fs::write(f.host("b.bin"), "second").unwrap();
+    let a = f.open("/dev_hdd1/a.bin", O_RDONLY).unwrap();
+    f.close(a);
+    let b = f.open("/dev_hdd1/b.bin", O_RDONLY).unwrap();
+    assert_ne!(a, b);
+    f.close(a);
+    assert_eq!(f.read(b, BUF, 6), (0, 6));
+    f.close(b);
+    // Every number comes round, and only then the first again.
+    let mut seen = Vec::new();
+    for _ in 3..FS_MAX {
+        let fd = f.open("/dev_hdd1/a.bin", O_RDONLY).unwrap();
+        f.close(fd);
+        seen.push(fd);
+    }
+    assert_eq!(seen.last(), Some(&b));
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), FS_MAX - 3);
+}
+
 /// FIOS writes a 512-byte header into a new cache.idx and reads straight on; the MSVC CRT
 /// once returned stale buffer bytes and the header never reached the file (ICO's black
 /// screen).
@@ -401,8 +427,8 @@ fn imports_are_registered_by_their_nids() {
         assert_eq!(nid(name), nid_, "{name}'s NID is the hash of its name");
         assert!(find(nid_).is_some(), "{name} registered");
     }
-    // Every name the C registered, and the literal NIDs.
-    assert_eq!(regs.len(), 28);
+    // Every name the C registered, cellFsSdataOpen, and the literal NIDs.
+    assert_eq!(regs.len(), 29);
     for n in [
         0xDB86_9F20,
         0x9F95_1810,
@@ -562,7 +588,7 @@ fn open_flags_follow_posix() {
     let mut c = mk(&[fdw.into(), 2]);
     ftruncate(&mut c);
     assert_eq!(rc(&c), 0);
-    assert_eq!(f.size(fd), 2);
+    assert_eq!(f.size(fdw), 2);
     f.put(PATH2, "/dev_hdd1/a/b/c/");
     mkdir(&mut mk(&[PATH2.into()]));
     assert!(f.host("a/b/c").is_dir());
@@ -641,7 +667,8 @@ fn rename_moves_a_file_to_a_folder_not_there_yet() {
 #[test]
 fn guest_paths_map_to_the_root() {
     let f = fixture("paths");
-    let root = f.dir.to_str().unwrap().to_owned();
+    // Host paths have forward slashes, on Windows too.
+    let root = f.dir.to_str().unwrap().replace('\\', "/");
     for (g, want) in [
         (
             "/dev_bdvd/PS3_GAME/USRDIR/x.psarc",
@@ -652,7 +679,6 @@ fn guest_paths_map_to_the_root() {
         ("/dev_bdvd", ""),
         ("/host_root", ""),
         ("/other/c", "other/c"),
-        ("rel", "rel"),
     ] {
         assert_eq!(host_path(g), format!("{root}/{want}"), "{g}");
     }
@@ -740,6 +766,20 @@ fn psarc_index_and_dialogue_lines() {
         (stream_off, stream_off + stream_len, 2, 1, true)
     );
     assert_eq!(sp.key, "/built/levels/space_sector_1|us");
+    // The same file is read once, a changed or rewritten one again.
+    let path = f.host("level.psarc").to_str().unwrap().to_owned();
+    let index = |path: &str| {
+        let s = Stream::new(std::fs::File::open(path).unwrap(), false);
+        dualsense::psarc_index_once("level.psarc", path, &s)
+    };
+    let first = index(&path);
+    assert_eq!(first.len(), 1);
+    assert!(Arc::ptr_eq(&first, &index(&path)));
+    dualsense::psarc_forget(&path);
+    let again = index(&path);
+    assert!(!Arc::ptr_eq(&first, &again));
+    std::fs::write(&path, &a[..a.len() - 1]).unwrap();
+    assert!(!Arc::ptr_eq(&again, &index(&path)));
     // The first line starts at 0: a radio call ("_r") in space goes to the controller.
     let (cat, line, next) = dualsense::dlg_category(&sp.key, 0x10, 1);
     assert_eq!(
@@ -754,6 +794,31 @@ fn psarc_index_and_dialogue_lines() {
         "/built/levels/a|fr"
     );
     assert_eq!(dualsense::dlg_key("/x/built/levels/a/other.dat"), "");
+}
+
+/// The level is the one whose streams open, not the one whose archive is read ahead.
+#[test]
+fn the_level_hook_hears_the_level_being_played() {
+    static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn hook(p: *const std::ffi::c_char) {
+        // SAFETY: the hook's contract.
+        let p = unsafe { std::ffi::CStr::from_ptr(p) };
+        lock(&HEARD).push(p.to_str().unwrap().to_owned());
+    }
+    let mut f = fixture("level");
+    ffi::ppu_fs_on_level_open(Some(hook));
+    let at = |level: &str, file: &str| format!("/dev_hdd1/packed/levels/{level}/{file}.psarc");
+    for (level, file) in [
+        ("zolar_forest", "level_cached"),
+        ("zolar_forest", "level_uncached"),
+        ("space_sector_1", "level_cached"),
+    ] {
+        let p = f.host(&format!("packed/levels/{level}/{file}.psarc"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+        f.open(&at(level, file), O_RDONLY).unwrap();
+    }
+    assert_eq!(*lock(&HEARD), [at("zolar_forest", "level_uncached")]);
 }
 
 /// Reads smaller than the read-ahead and larger ones, interleaved with seeks, return the
@@ -979,4 +1044,21 @@ fn parity() {
         }
     }
     std::fs::write(out, t).unwrap();
+}
+
+#[test]
+fn encrypted_sdata_is_refused_and_plain_files_open() {
+    let f = fixture("sdata");
+    std::fs::create_dir_all(f.dir.join("dev_hdd1")).unwrap();
+    for (name, data) in [("a.sdat", &b"NPD\0rest"[..]), ("b.sdat", b"plain")] {
+        std::fs::write(host_path(&format!("/dev_hdd1/{name}")), data).unwrap();
+    }
+    for (name, want) in [("a", 0x8001_0029), ("b", 0), ("c", 0x8001_0006)] {
+        f.mem[PATH as usize..][..32].fill(0);
+        let path = format!("/dev_hdd1/{name}.sdat");
+        f.mem[PATH as usize..][..path.len()].copy_from_slice(path.as_bytes());
+        let mut c = mk(&[PATH.into(), 0, FDP.into(), 0, 0]);
+        sdata_open(&mut c);
+        assert_eq!(rc(&c), want, "{name}");
+    }
 }

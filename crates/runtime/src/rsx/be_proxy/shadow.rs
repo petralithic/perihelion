@@ -1,6 +1,7 @@
 //! What the worker already holds, on the render thread: a bind that repeats it is not queued.
 
 use super::backend::{MAX_COLOR_TARGETS, MAX_TEXTURES, SamplerDesc};
+use crate::rsx::draw::diag::view;
 
 /// One texture unit of a bind, as it goes into the ring: only the units in the mask.
 #[repr(C)]
@@ -49,6 +50,7 @@ pub struct ShadowState {
     viewport: Option<[f32; 4]>,
     scissor: Option<[u32; 4]>,
     stencil_ref: Option<u32>,
+    half_rate: Option<u32>,
     bias: Option<[f32; 2]>,
     /// By bits, as the old code compared it.
     blend: Option<[u32; 4]>,
@@ -65,6 +67,11 @@ fn changed<T: PartialEq + Copy>(slot: &mut Option<T>, v: T) -> bool {
     true
 }
 
+/// The set bits of `mask`, lowest first.
+pub fn bits(mask: u32) -> impl Iterator<Item = usize> {
+    view::units(mask).map(|i| i as usize)
+}
+
 impl ShadowState {
     pub fn targets(&mut self, generation: u32, t: Targets) -> bool {
         changed(&mut self.targets, (generation, t))
@@ -74,35 +81,32 @@ impl ShadowState {
         changed(&mut self.pipeline, (generation, p))
     }
 
-    /// `units` are the units of `mask`, lowest first. Without samplers (`has_s` false) only
-    /// the textures are compared, and the units carry the empty sampler.
+    /// `unit` gives each of the units of `mask`. Without samplers (`has_s` false) only the textures
+    /// are compared, and the units carry the empty sampler.
+    #[inline]
     pub fn textures(
         &mut self,
         vertex: bool,
         generation: u32,
         mask: u32,
-        units: &[Unit],
         has_s: bool,
+        unit: impl Fn(usize) -> Unit,
     ) -> bool {
         let set = &mut self.tex[usize::from(vertex)];
-        let bits = || {
-            (0..32)
-                .filter(move |i| mask >> i & 1 != 0)
-                .map(|i| i as usize)
+        let same = |i| {
+            let u = unit(i);
+            set.t[i] == u.t && (!has_s || set.s[i] == u.s)
         };
-        if set.generation == generation
-            && set.mask == mask
-            && bits()
-                .zip(units)
-                .all(|(i, u)| set.t[i] == u.t && (!has_s || set.s[i] == u.s))
-        {
+        if set.generation == generation && set.mask == mask && bits(mask).all(same) {
             return false;
         }
         set.generation = generation;
         set.mask = mask;
-        for (i, u) in bits().zip(units) {
-            set.t[i] = u.t;
-            set.s[i] = u.s;
+        for i in bits(mask) {
+            Unit {
+                t: set.t[i],
+                s: set.s[i],
+            } = unit(i);
         }
         true
     }
@@ -117,6 +121,10 @@ impl ShadowState {
 
     pub fn stencil_ref(&mut self, v: u32) -> bool {
         changed(&mut self.stencil_ref, v)
+    }
+
+    pub fn half_rate(&mut self, on: u32) -> bool {
+        changed(&mut self.half_rate, on)
     }
 
     pub fn depth_bias(&mut self, units: f32, factor: f32) -> bool {
@@ -173,37 +181,23 @@ mod tests {
             },
         };
         let b = Unit { t: 6, ..a };
-        assert!(s.textures(false, 1, 0b101, &[a, b], true));
-        assert!(!s.textures(false, 1, 0b101, &[a, b], true));
-        assert!(
-            s.textures(true, 1, 0b101, &[a, b], true),
-            "vertex units are their own set"
-        );
-        let a2 = Unit {
-            s: SamplerDesc { border: 2, ..a.s },
-            ..a
+        // Unit 1 is not in the mask.
+        let of = |low, high| move |i| [low, Unit { t: 9, ..a }, high][i];
+        assert!(s.textures(false, 1, 0b101, true, of(a, b)));
+        assert!(!s.textures(false, 1, 0b101, true, of(a, b)));
+        let own = "vertex units are their own set";
+        assert!(s.textures(true, 1, 0b101, true, of(a, b)), "{own}");
+        let border = SamplerDesc { border: 2, ..a.s };
+        let a2 = Unit { s: border, ..a };
+        let every = "every sampler field counts";
+        assert!(s.textures(false, 1, 0b101, true, of(a2, b)), "{every}");
+        let bare = Unit {
+            s: SamplerDesc::default(),
+            ..a2
         };
-        assert!(
-            s.textures(false, 1, 0b101, &[a2, b], true),
-            "every sampler field counts"
-        );
-        assert!(!s.textures(
-            false,
-            1,
-            0b101,
-            &[
-                Unit {
-                    s: SamplerDesc::default(),
-                    ..a2
-                },
-                b
-            ],
-            false
-        ));
-        assert!(s.textures(false, 1, 0b001, &[a2], true), "another mask");
-        assert!(
-            s.textures(false, 2, 0b001, &[a2], true),
-            "another generation"
-        );
+        assert!(!s.textures(false, 1, 0b101, false, of(bare, b)));
+        assert!(s.textures(false, 1, 0b001, true, of(a2, b)), "another mask");
+        let generation = "another generation";
+        assert!(s.textures(false, 2, 0b001, true, of(a2, b)), "{generation}");
     }
 }

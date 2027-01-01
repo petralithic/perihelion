@@ -1,0 +1,15 @@
+[package]
+name = "perihelion-check"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "Every static check of a change in one command: format, clippy for each platform, C syntax"
+
+[[bin]]
+name = "check"
+path = "src/main.rs"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }

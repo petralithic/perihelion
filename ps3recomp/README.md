@@ -89,7 +89,6 @@ ps3recomp/
 │   │   └── ppu_memory.h      # Memory access macros (loads, stores, byte-swap)
 │   ├── spu/                  # SPU execution context
 │   │   ├── spu_context.h     # 128×128-bit register file, 256KB local store, image_id
-│   │   ├── spu_channels.c    # Channel ops + per-image function-table dispatch
 │   │   ├── spu_helpers.h     # SPU intrinsics (incl. float conversions)
 │   │   ├── spu_dma.h         # DMA (MFC) transfer engine
 │   │   └── tests/            # Self-contained SPU runtime tests

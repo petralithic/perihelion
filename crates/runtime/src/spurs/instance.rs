@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use super::sys::{self, Entry, Watch};
 use super::{
     CORE_ALIGN, CORE_BUSY, CORE_INVAL, CORE_NOMEM, CORE_NULL, CORE_PERM, CORE_SRCH, CORE_STAT,
-    POLICY_BUSY, first, guest, lock,
+    POLICY_BUSY, first, guest, lock, policy,
 };
+use crate::spu::images::{self, Image};
 use crate::spu::spurs_admit::{Admit, Kick, Pass, Rule};
 use crate::spu::spurs_sched::{self as sched, ClaimCtx, MAX_INST, MAX_SLOTS, Options, Refused};
 
@@ -467,7 +468,7 @@ pub fn cellSpursFinalize(spurs: u32) -> i32 {
         // BUSY changes neither admission nor the attached queues.
         return refused(r);
     }
-    sys::spurs_policy_release_instance(spurs);
+    policy::release_instance(spurs);
     retire(spurs);
     cancel_attached_queues(spurs);
     lock(&INSTS)[i].ea = 0;
@@ -866,7 +867,7 @@ pub fn cellSpursRemoveWorkload(spurs: u32, wid: u32) -> i32 {
         if unsafe { sched::active(i, wid as usize) } != 0 {
             return POLICY_BUSY; // #711: a policy module runs
         }
-        if sys::spurs_policy_release_workload(si.ea, wid) != 0 {
+        if !policy::release_workload(si.ea, wid) {
             return CORE_BUSY;
         }
         let old = std::mem::take(&mut lock(&WORKLOADS)[wid as usize]);
@@ -926,24 +927,16 @@ fn resolve(wid: u32, w: &mut Workload) -> Option<(Entry, c_int)> {
         Pm::Missing => return None,
         Pm::Untried => {}
     }
-    let (fp, found) = sys::find_image(guest::ptr(w.pm), w.size_pm);
-    if let Some((f, id)) = found {
-        w.module = Pm::Found(f, id);
+    // SAFETY: the workload's module, which the game leaves alone while it has the workload.
+    let module = unsafe { guest::slice(w.pm, w.size_pm) };
+    let (fp, found) = images::find(module);
+    if let Some(Image { entry, id }) = found {
+        w.module = Pm::Found(entry, id);
         println!("[cellSpurs] wid={wid} PM resolved (fp=0x{fp:016X} image={id})");
-        return Some((f, id));
+        return Some((entry, id));
     }
     w.module = Pm::Missing;
-    println!(
-        "[cellSpurs] wid={wid} PM NOT LIFTED (fp=0x{fp:016X} size={}) -- workload will not run",
-        w.size_pm
-    );
-    // SPU_DUMP_MISS=<dir>: the module exactly as fingerprinted.
-    if let Some(dir) = std::env::var_os("SPU_DUMP_MISS").filter(|d| !d.is_empty()) {
-        let path = std::path::Path::new(&dir).join(format!("spujob_{fp:016X}_{}.bin", w.size_pm));
-        if std::fs::write(&path, guest::bytes(w.pm, w.size_pm)).is_ok() {
-            println!("[cellSpurs] wid={wid} PM dumped to {}", path.display());
-        }
-    }
+    images::missing("SPURS policy module", fp, module, w.pm);
     None
 }
 
@@ -1053,16 +1046,19 @@ impl sched::Host for Kernel {
         let s = inst(i).slots[sn];
         let polls = s.entry.map_or(0, |(f, id)| {
             crate::spu::dispatch::begin_policy_run();
-            sys::run_policy_module(
-                f,
-                id,
-                guest::ptr(s.pm),
-                s.pm_size,
-                s.data,
-                s.wid,
-                s.ea,
-                inst(i).lane(sn),
-            );
+            let module = policy::Module {
+                entry: f,
+                image_id: id,
+                ea: s.pm,
+                size: s.pm_size,
+                data: s.data,
+            };
+            let at = policy::At {
+                spurs: s.ea,
+                wid: s.wid,
+                lane: inst(i).lane(sn),
+            };
+            policy::run(&module, at);
             crate::spu::dispatch::policy_polls()
         });
         lock(&INSTS)[i].slots[sn].busy = false;
@@ -1363,7 +1359,7 @@ pub extern "C" fn spurs_hle_write_snr(tid: u32, num: u32, val: u32) -> c_int {
     1
 }
 
-fn snr(spurs: u32, spu: u32, num: u32) -> Option<u32> {
+pub(super) fn snr(spurs: u32, spu: u32, num: u32) -> Option<u32> {
     let t = lock(&SNRS);
     let e = t.iter().find(|e| e.spurs == spurs)?;
     *e.val.get(spu as usize)?.get(num as usize)?
@@ -1373,22 +1369,6 @@ fn snr(spurs: u32, spu: u32, num: u32) -> Option<u32> {
 fn clear_snrs(spurs: u32) {
     if let Some(e) = lock(&SNRS).iter_mut().find(|e| e.spurs == spurs) {
         e.val = [[None; 2]; 8];
-    }
-}
-
-/// The SNR value a virtual SPU was given: 1 and `*out` when there is one.
-///
-/// # Safety
-/// `out` is valid for a write.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spurs_hle_get_snr(spurs: u32, spu: u32, num: u32, out: *mut u32) -> c_int {
-    match snr(spurs, spu, num) {
-        Some(v) if !out.is_null() => {
-            // SAFETY: the caller's contract.
-            unsafe { *out = v };
-            1
-        }
-        _ => 0,
     }
 }
 
@@ -1592,10 +1572,7 @@ mod tests {
         let tid = spu_tid(0x4_0000, 3);
         assert_eq!(tid & 0xFFFF_F0FF, 0x7E00_0003);
         assert_eq!(spurs_hle_write_snr(tid, 0, 0x55), 1);
-        let mut v = 0;
-        // SAFETY: a local out-parameter.
-        assert_eq!(unsafe { spurs_hle_get_snr(0x4_0000, 3, 0, &raw mut v) }, 1);
-        assert_eq!(v, 0x55);
+        assert_eq!(snr(0x4_0000, 3, 0), Some(0x55));
         assert_eq!(spurs_hle_write_snr(0x1234, 0, 1), 0);
     }
 

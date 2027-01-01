@@ -177,13 +177,38 @@ impl Image {
             .map(Segment::end)
             .fold(addr, u64::max)
     }
+
+    /// How far the runtime's structures ([`structures`]) move up to be clear of the segments.
+    fn structures_shift(&self) -> u32 {
+        let size = STRUCTURES.end - STRUCTURES.start;
+        let mut at = STRUCTURES.start;
+        loop {
+            let past = self.past(at, at + size);
+            if past == at {
+                return (at - STRUCTURES.start) as u32;
+            }
+            at = past.next_multiple_of(0x1_0000);
+        }
+    }
 }
+
+/// Where the libraries put what a title's callback reads: past the executables seen so far, and
+/// below what lv2 hands out.
+const STRUCTURES: std::ops::Range<u64> = 0x024E_0000..0x0253_0000;
 
 static LOADED: Mutex<Option<Image>> = Mutex::new(None);
 
 /// The loaded image, if there is one.
 pub fn loaded() -> MutexGuard<'static, Option<Image>> {
     LOADED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The guest address of the library structure meant for `at`, which is in [`STRUCTURES`]: that
+/// address, or as far above it as a larger executable needs.
+#[must_use]
+pub fn structures(at: u32) -> u32 {
+    debug_assert!(STRUCTURES.contains(&u64::from(at)));
+    at + loaded().as_ref().map_or(0, Image::structures_shift)
 }
 
 /// The end of the guest space the accessors allow.
@@ -376,6 +401,24 @@ mod tests {
         assert_eq!(i.past(0, 0x1001), 0x2000);
         assert_eq!(i.past(0x1900, 0x1901), 0x2800);
         assert_eq!(i.past(0x2800, 0x9000), 0x2800);
+        assert_eq!(i.structures_shift(), 0);
         assert!(i.overlaps(0x27FF, 0x2800) && !i.overlaps(0x2800, 0x2801));
+    }
+
+    #[test]
+    fn structures_move_past_a_large_image() {
+        let load = |at, size| (PT_LOAD, 0x400, at, 0, size);
+        for (segments, shift) in [
+            (vec![load(0x1_0000, 0x24D_0000)], 0),
+            (vec![load(0x1_0000, 0x24D_0001)], 0x1_0000),
+            // The move past one segment runs into the next.
+            (
+                vec![load(0x240_0000, 0x20_0000), load(0x262_0000, 4)],
+                0x15_0000,
+            ),
+        ] {
+            let i = Image::parse(&elf(&segments, b""), 1 << 32).unwrap();
+            assert_eq!(i.structures_shift(), shift);
+        }
     }
 }

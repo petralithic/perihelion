@@ -2,7 +2,6 @@
 //! screen alone, or the message dialog, the FPS counter, the trophy notice and the notice at the
 //! top over the game, or the Settings menu ([`super::draw`]).
 
-use std::ffi::c_int;
 use std::time::Instant;
 
 use super::{TOUCH_UI, draw, is_open, note_scale, options, sdl, text};
@@ -42,7 +41,7 @@ pub fn build(d: &mut Draw<'_>, sw: i32, sh: i32) {
     crate::host_overlays::draw_prewarm(d, sw, sh, now, touch);
     crate::host_overlays::draw_touch_icons(d, sw, sh);
     if crate::host_saves::active() {
-        crate::host_saves::draw(d, sw, sh, now);
+        crate::host_saves::draw(d, sw, sh, now, touch);
         note_scale();
         return;
     }
@@ -76,77 +75,26 @@ pub fn build(d: &mut Draw<'_>, sw: i32, sh: i32) {
     crate::host_overlays::draw_note(d, sw, now);
 }
 
-/// `int rsx_host_ui_font_for(rsx_ui_font* f, int sw, int sh)`: the font for an `sw` x `sh`
-/// target.
-///
-/// # Safety
-/// As `host_font::ph_font_build`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_host_ui_font_for(f: *mut Font, sw: c_int, sh: c_int) -> c_int {
+/// Makes `f` the font for an `sw` x `sh` target. Whether it changed.
+#[allow(clippy::cast_precision_loss, reason = "a screen's size")]
+pub fn fit(f: &mut Font, sw: i32, sh: i32) -> bool {
     if !sdl::present() {
-        return 0;
+        return false;
     }
-    // SAFETY: as the caller promises.
-    let new = unsafe { crate::host_font::ph_font_build(f, ui_px(sh)) };
-    // SAFETY: as the caller promises.
-    let Some(f) = (unsafe { f.as_mut() }).filter(|_| is_open() || text::wanted()) else {
+    let new = f.fit(ui_px(sh));
+    if !is_open() && !text::wanted() {
         return new;
-    };
-    #[allow(clippy::cast_precision_loss, reason = "a screen's size")]
-    let size = draw::letter_size((sw as f32, sh as f32), TOUCH_UI);
-    new | c_int::from(text::install(f, size))
-}
-
-/// `void rsx_host_ui_atlas_size(const rsx_ui_font* f, int* w, int* h)`: [`atlas_size`].
-///
-/// # Safety
-/// `f` points at a font; `w` and `h` are null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_host_ui_atlas_size(f: *const Font, w: *mut c_int, h: *mut c_int) {
-    // SAFETY: as the caller promises.
-    let Some(f) = (unsafe { f.as_ref() }) else {
-        return;
-    };
-    let (aw, ah) = if sdl::present() {
-        atlas_size(f)
-    } else {
-        (f.atlas_w, f.atlas_h)
-    };
-    // SAFETY: as the caller promises.
-    unsafe {
-        if let Some(p) = w.as_mut() {
-            *p = aw;
-        }
-        if let Some(p) = h.as_mut() {
-            *p = ah;
-        }
     }
+    text::install(f, draw::letter_size((sw as f32, sh as f32), TOUCH_UI)) || new
 }
 
-/// `int rsx_host_ui_build(const rsx_ui_font* f, int sw, int sh, rsx_ui_vtx* out, int cap)`:
-/// [`build`]; how many vertices it wrote.
-///
-/// # Safety
-/// `f` is null or a built font; `out` is null or `cap` writable vertices.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_host_ui_build(
-    f: *const Font,
-    sw: c_int,
-    sh: c_int,
-    out: *mut Vtx,
-    cap: c_int,
-) -> c_int {
-    // SAFETY: as the caller promises.
-    let Some(font) = (unsafe { f.as_ref() }) else {
-        return 0;
-    };
-    if font.pixels.is_null() || sw <= 0 || sh <= 0 || out.is_null() || cap <= 0 || !sdl::present() {
+/// [`build`] with `font`, from [`fit`] for the same target; how many vertices of `v` it wrote.
+#[allow(clippy::cast_precision_loss, reason = "atlas sizes")]
+pub fn vertices(font: &Font, sw: i32, sh: i32, v: &mut [Vtx]) -> usize {
+    if font.pixels.is_empty() || sw <= 0 || sh <= 0 || !sdl::present() {
         return 0;
     }
     let (aw, ah) = atlas_size(font);
-    // SAFETY: `out` holds `cap` vertices.
-    let v = unsafe { std::slice::from_raw_parts_mut(out, usize::try_from(cap).unwrap_or(0)) };
-    #[allow(clippy::cast_precision_loss, reason = "atlas sizes")]
     let mut d = Draw {
         v,
         n: 0,
@@ -155,5 +103,5 @@ pub unsafe extern "C" fn rsx_host_ui_build(
         ah: ah as f32,
     };
     build(&mut d, sw, sh);
-    c_int::try_from(d.n).unwrap_or(cap)
+    d.n
 }

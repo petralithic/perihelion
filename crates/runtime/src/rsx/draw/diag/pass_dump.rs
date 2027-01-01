@@ -352,15 +352,20 @@ fn draw_line(v: &View, draw: &Draw, pass: u32, number: u32) -> String {
 /// A pass's first draw.
 fn describe(s: &mut String, v: &View, draw: &Draw) {
     let (sf, vp, rs) = (v.rsx.surface(), v.rsx.viewport(), draw.rs);
+    let window = v.rsx.window_offset();
     let _ = write!(
         s,
-        " rt_sel {} cfmt {} zfmt {} clip {}x{} | pipe {} dt {} dw {} df {} cmask {:08X} blend {} \
+        " rt_sel {} cfmt {} zfmt {} clip {},{} {}x{} window {},{} | pipe {} dt {} dw {} df {} cmask {:08X} blend {} \
          {:X}/{:X} stencil {} vpz {}+{} |",
         sf.color_target,
         sf.color_format,
         sf.depth_format,
+        sf.clip_x,
+        sf.clip_y,
         sf.clip_w,
         sf.clip_h,
+        window[0],
+        window[1],
         draw.pipeline,
         rs.depth_test,
         rs.depth_write,

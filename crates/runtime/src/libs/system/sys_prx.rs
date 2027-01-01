@@ -9,6 +9,8 @@ use crate::hle::{CELL_OK, Ctx, err, guest};
 use std::cmp::Ordering;
 use std::io::Write;
 
+pub mod modules;
+
 const CELL_EFAULT: i32 = err(0x8001_000D);
 const UNKNOWN_MODULE: i32 = err(0x8001_112E);
 /// No limit: a string up to the end of guest memory.
@@ -158,6 +160,47 @@ pub fn sys_process_exit(code: i32) {
     ffi::sys_process_exit(code);
 }
 
+/// What a `sys_game_process_exitspawn` asks for, for the log.
+fn spawn_request(path: u32, argv: u32, data_size: u32, priority: i32, flags: u64) -> String {
+    let text = |at| String::from_utf8_lossy(&guest::cstr(at, 1024)).into_owned();
+    let path = if path == 0 {
+        "(null)".into()
+    } else {
+        text(path)
+    };
+    // A list of strings, ended by a null pointer.
+    let arguments: Vec<String> = (0..64)
+        .take_while(|_| argv != 0)
+        .map(|i| guest::r32(argv + 4 * i))
+        .take_while(|&at| at != 0)
+        .map(text)
+        .collect();
+    format!(
+        "'{path}' {arguments:?}, {data_size} bytes of data, priority {priority}, flags 0x{flags:X}"
+    )
+}
+
+/// `sys_game_process_exitspawn(path, argv, envp, data, data size, priority, flags)`: ends the
+/// game and starts the program at `path` in its place. On a console it does not come back.
+///
+/// Only the first half happens: another program is never started, so the log says which one
+/// the game wanted. A game that has more than one program can put its own handler over this.
+pub fn sys_game_process_exitspawn(
+    path: u32,
+    argv: u32,
+    _envp: u32,
+    _data: u32,
+    data_size: u32,
+    priority: i32,
+    flags: u64,
+) {
+    eprintln!(
+        "[sysPrxForUser] sys_game_process_exitspawn: ending the game, but not starting {}",
+        spawn_request(path, argv, data_size, priority, flags)
+    );
+    sys_process_exit(0);
+}
+
 /// Another program is never started.
 pub const fn sys_prx_exitspawn_with_level() -> i32 {
     CELL_OK
@@ -274,6 +317,22 @@ mod tests {
         assert_eq!(run(32), (7, b"n=12345\0\xAA".to_vec()));
         assert_eq!(run(4), (3, b"n=1\0\xAA\xAA\xAA\xAA\xAA".to_vec()));
         assert_eq!(run(0), (0, vec![0xAA; 9]));
+    }
+
+    #[test]
+    fn a_spawn_request_names_the_program_and_its_arguments() {
+        memory(b"/dev_bdvd/other.self\0", b"-level\0two\0");
+        let argv = 0x3000;
+        guest::w32(argv, B);
+        guest::w32(argv + 4, B + 7);
+        assert_eq!(
+            spawn_request(A, argv, 16, 1001, 0x20),
+            r#"'/dev_bdvd/other.self' ["-level", "two"], 16 bytes of data, priority 1001, flags 0x20"#
+        );
+        assert_eq!(
+            spawn_request(0, 0, 0, 0, 0),
+            "'(null)' [], 0 bytes of data, priority 0, flags 0x0"
+        );
     }
 
     /// The C cleared 256 bytes, over the locals after libsre's 64.

@@ -1,20 +1,16 @@
 /*
  * SPU channel and atomic-command semantics that guest code relies on
- * (runtime/spu/spu_channels.c):
+ * (crates/runtime spu::io, spu::lockline):
  *
- *   - a producer's spu_ch_wake is ordered after a reader that has tested its
- *     predicate but not yet gone to sleep, so a blocking read is never left to
- *     the 10 ms re-poll;
+ *   - a word written to a mailbox wakes the reader that sleeps for it, so a
+ *     blocking read is never left to the 10 ms re-poll;
  *   - SPU_RdEventStat returns the events that are pending AND enabled;
  *   - SPU_WrSRR0 keeps a word-aligned local-store address;
  *   - GETLLAR / PUTLLC / PUTLLUC move the 128-byte line to and from a 128-byte
  *     aligned local-store address, whatever the low bits of MFC_LSA say.
  *
- * spu_channels.c is compiled in rather than linked, as in
- * test_spu_decrementer.c, whose build line this test shares; tools/
- * test_spu_channel_semantics.py runs it. Pass a handoff count as the first
- * argument to run the blocking-read handoff more times (default 2000) and
- * print how many were left to the re-poll.
+ * Pass a handoff count as the first argument to run the blocking-read handoff
+ * more times (default 2000) and print how many were left to the re-poll.
  *
  * Exit code: 0 if all passed, 1 if any failed.
  */
@@ -29,9 +25,10 @@
 
 static uint8_t g_guest_mem[1u << 20];
 uint8_t* vm_base = g_guest_mem;
-uint32_t ppu_vm_size = 0;
 
-#include "../spu_channels.c"
+#include "../spu_context.h"
+#include "../spu_dma.h"
+#include "../spu_helpers.h"
 
 static int g_pass, g_fail;
 #define CHECK(cond) do {                                                    \
@@ -51,38 +48,6 @@ static uint64_t now_ns(void)
 /* ---------------------------------------------------------------------------
  * Blocking reads and the wake that ends them
  * -----------------------------------------------------------------------*/
-static int g_prod_done;
-
-static void* wake_producer(void* arg)
-{
-    (void)arg;
-    spu_channel_write(&g_spu.ch_in_mbox, 0x5A5A5A5Au);
-    spu_ch_wake(&g_spu);
-    __atomic_store_n(&g_prod_done, 1, __ATOMIC_SEQ_CST);
-    return NULL;
-}
-
-/* A reader counts itself asleep, tests its predicate and sleeps under
- * ch_wait_lock. Holding that lock with the count raised stands in for a reader
- * that has just found the mailbox empty: the producer's wake has to come after
- * the reader is asleep (and so can see it), which means it cannot complete
- * while the lock is held. (A wake with nobody counted asleep returns at once.) */
-static void test_wake_is_ordered_after_the_waiter(void)
-{
-    pthread_t t;
-    g_prod_done = 0;
-    spu_ch_sleep_enter(&g_spu);
-    AcquireSRWLockExclusive((SRWLOCK*)&g_spu.ch_wait_lock);
-    pthread_create(&t, NULL, wake_producer, NULL);
-    Sleep(100);
-    CHECK(!__atomic_load_n(&g_prod_done, __ATOMIC_SEQ_CST));
-    ReleaseSRWLockExclusive((SRWLOCK*)&g_spu.ch_wait_lock);
-    pthread_join(t, NULL);
-    spu_ch_sleep_leave(&g_spu);
-    CHECK(__atomic_load_n(&g_prod_done, __ATOMIC_SEQ_CST));
-    (void)spu_channel_read(&g_spu.ch_in_mbox);
-}
-
 /* Ping-pong a mailbox word through a reader that blocks in rdch, writing at
  * the moment the reader is about to find the mailbox empty. Returns how many
  * handoffs took longer than the 10 ms re-poll could explain. */
@@ -166,7 +131,7 @@ static void test_srr0_is_a_word_local_store_address(void)
 static void atomic_cmd(spu_context* c, uint32_t ea, uint32_t lsa, uint32_t cmd)
 {
     c->mfc_eah = 0; c->mfc_eal = ea; c->mfc_lsa = lsa;
-    (void)spu_mfc_atomic(c, cmd);
+    spu_wrch(c, MFC_Cmd, spu_splat_u32(cmd));
 }
 
 static void test_atomic_commands_use_an_aligned_lsa(void)
@@ -217,9 +182,8 @@ int main(int argc, char** argv)
 
     spu_context_init(&g_spu, 0);
     g_spu.image_id = -1;
-    g_spu_force_ch_block = 1;           /* blocking reads, as for a raw SPU */
+    setenv("SPU_CH_BLOCK", "1", 1);     /* blocking reads, as for a raw SPU */
 
-    test_wake_is_ordered_after_the_waiter();
     test_blocking_read_handoff(handoffs);
     test_event_status_is_pending_and_enabled();
     test_srr0_is_a_word_local_store_address();
@@ -238,17 +202,14 @@ void ps3_ww_report_inline(uint32_t a, uint64_t v, int w)
 {
     (void)a; (void)v; (void)w;
 }
-unsigned long long ps3_ms_now(void)                    { return now_ns() / 1000000u; }
 uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
 int      g_resv_store_active = 0;
-uint32_t g_barrier_sync_watch = 0;
 
 void (*g_spurs_kernel_hook)(uint32_t) = 0;
 uint32_t g_ydkj_spurs_ctx_ea = 0;
 uint32_t g_ydkj_real_spurs_ea = 0;
 uint32_t g_ydkj_real_taskset_ea = 0;
 uint32_t g_ydkj_real_taskid = 0;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
 void ydkj_wake_all_event_flags(void)                   { }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d)
 {

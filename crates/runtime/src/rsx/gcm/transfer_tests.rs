@@ -25,6 +25,7 @@ struct Test {
     read: Vec<Rect>,
     written: Vec<Rect>,
     copies: Vec<(u32, u32)>,
+    changed: Vec<(u32, u32)>,
     /// The bound tiles are the process's.
     _tiles: std::sync::MutexGuard<'static, ()>,
 }
@@ -67,6 +68,9 @@ impl World for Test {
     fn copies(&mut self, _: u32, offset: u32, len: u32) {
         self.copies.push((offset, len));
     }
+    fn changed(&mut self, _: u32, offset: u32, len: u32) {
+        self.changed.push((offset, len));
+    }
 }
 
 /// Every 32-bit word of local memory's first megabyte names itself. IO pages 0 and 1 are guest
@@ -83,6 +87,7 @@ fn world() -> (Engines, Test) {
         read: vec![],
         written: vec![],
         copies: vec![],
+        changed: vec![],
         _tiles: tiling::tests::table(),
     };
     for i in 0..PAGE / 4 {
@@ -286,6 +291,27 @@ fn a_copy_and_a_scaled_copy_tell_the_spus() {
     assert_eq!(t.get(LOCAL + TO + 4), pixel(2, 0));
 }
 
+/// Of whatever format: the draws that follow sample them.
+#[test]
+fn the_draw_engine_is_told_what_was_written() {
+    let (e, mut t) = world();
+    blit(&e, &mut t, 8, 1, 0);
+    assert_eq!(t.changed, [], "nothing draws");
+    t.engine = true;
+    blit(&e, &mut t, 8, 1, 0);
+    assert_eq!(t.changed, [(TO, 7 * PITCH + 32)]);
+    // A pixel.
+    e.method(&mut t, 5, 0x0304, 2 << 16 | 5);
+    e.method(&mut t, 5, 0x0400, 7);
+    assert_eq!(t.changed[1..], [(TO + 2 * PITCH + 20, 4)]);
+    // The whole of a swizzled picture, 8 by 8.
+    e.method(&mut t, 4, 0x0300, 3 << 24 | 3 << 16 | 0xA);
+    e.method(&mut t, 4, 0x0304, TO + PAGE / 2);
+    e.method(&mut t, 6, 0x0198, SWIZZLE);
+    e.method(&mut t, 6, 0x040C, 0);
+    assert_eq!(t.changed[2..], [(TO + PAGE / 2, 256)]);
+}
+
 /// The draw engine was not asked for the pixels of a copy that runs from the last line up.
 #[test]
 fn a_copy_with_a_negative_pitch_reads_the_targets_too() {
@@ -303,6 +329,7 @@ fn a_copy_with_a_negative_pitch_reads_the_targets_too() {
         e.copy_method(&mut t, m, v);
     }
     assert_eq!(t.copies, [(FROM, 3 * PITCH + 16)]);
+    assert_eq!(t.changed, [(TO, 3 * PITCH + 16)]);
     for y in 0..4 {
         assert_eq!(t.get(LOCAL + TO + y * PITCH), pixel(0, 3 - y));
     }

@@ -24,14 +24,13 @@ Related pieces:
   ([SPU_INTERPRETER_LIFTED_HANDOFF.md](SPU_INTERPRETER_LIFTED_HANDOFF.md)).
 - `ps3-tools spu-lifter --merge-chunks` (PR #386): each run of chunks between call targets becomes one C
   function with gotos instead of chunks linked by trampolines.
-- `SPU_INTERP_STATS=<seconds>` (PR #394) is read in `runtime/spu/spu_interp.c`
-  (`getenv`, about line 454). While set, the interpreter reports how much SPU
+- `SPU_INTERP_STATS=<seconds>` (PR #394) is read in
+  `crates/runtime/src/spu/interp/report.rs`. While set, the interpreter reports how much SPU
   code runs interpreted, by image and 1 KB page of local store.
-- SPURS workload registration: `spu_workload_register()` and
-  `spu_workload_register_img()` in `runtime/spu/spu_workload.c` take a content
-  fingerprint and a lifted entry function; `cellSpurs` calls
-  `spu_workload_dispatch()` to run the matching image. `ps3-tools build-spu-workloads`
-  generates the registration table.
+- SPURS workload registration: `spu_workload_register_img()` in
+  `crates/runtime/src/spu/images.rs` takes a content fingerprint and a lifted entry
+  function; tasks, policy modules and jobs are looked up there when a title starts them.
+  `ps3-tools build-spu-workloads` generates the registration table.
 
 Targets the ABI in `runtime/spu/spu_context.h` (`u128 gpr[128]`, 256 KB
 local store, channels, MFC staging) and the `u128` union in
@@ -79,17 +78,12 @@ mechanism rather than a replacement.
 
 ## TODO — to actually run SPU code
 
-### 1. Runtime glue — **done** (`runtime/spu/spu_channels.c`)
+### 1. Runtime glue — **done** (`crates/runtime`, `spu`)
 
 Implements the externs the lifter declares:
-- `spu_wrch` / `spu_rdch` / `spu_rchcnt` route MFC channels (`MFC_LSA`,
-  `MFC_EAL/EAH`, `MFC_Size`, `MFC_TagID`, `MFC_Cmd`, `MFC_WrTagMask`,
-  `MFC_WrTagUpdate`, `MFC_RdTagStat`, `MFC_RdAtomicStat`, ...) through
-  `mfc_channel_write`/`mfc_channel_read` from `spu_dma.h`, and mailbox /
-  signal / event / decrementer / SRR0 channels through the
-  `spu_channel_*` helpers + `spu_context` fields.
-- A small `spu_context* → mfc_engine` registry holds per-SPU DMA state
-  (the engine isn't embedded in `spu_context`).
+- `spu_wrch` / `spu_rdch` / `spu_rchcnt` are Rust (`crates/runtime`,
+  `spu::io`): MFC, mailbox, signal, event, decrementer and SRR0 channels.
+  The MFC engine's state is part of `spu_context`.
 - `spu_indirect_branch` resolves `ctx->pc` via a flat address-keyed
   registry of `spu_func_*`. The lifter now emits a `spu_recomp_register()`
   that populates the registry from `spu_function_table[]` — call it once
@@ -104,7 +98,7 @@ mailbox via `wrch`, returns via `bi $r0`; test main pre-fills inbound
 mailbox then reads it via `rdch`):
 
 ```
-gcc -std=c11 -O2 spu_recomp.c runtime/spu/spu_channels.c test_main.c
+clang -std=gnu17 -O2 spu_recomp.c test_main.c libperihelion_ffi.a
 ```
 
 All seven checks pass (link saved correctly, `wrch` populates
@@ -303,8 +297,7 @@ spu_trace_pc(ctx, 0x<PC>);
 spu_trace_rt(ctx, <rt>);   // only for instructions that write rt
 ```
 
-Runtime helpers live in `runtime/spu/spu_channels.c`:
-- `spu_trace_init(path)` — `NULL`/empty → stderr; otherwise write to file.
+Runtime helpers live in `crates/runtime`, `spu::trace` (`SPU_TRACE=1`, `SPU_TRACE_FILE=<path>`):
 - `spu_trace_pc(ctx, pc)` — one line per executed instruction: `<PC-5hex>`.
 - `spu_trace_rt(ctx, rt)` — destination post-state: `  r<rt> <hi64> <lo64>`.
 
@@ -357,8 +350,6 @@ test assembles each program; its C harness, with the channel functions the lifte
 | `dma` | full MFC GET round trip through the parameter channels |
 | `bringup`, `event` | a PUT to main memory, then completion by mailbox or by event |
 | `taskset` | one task body run once per work item |
-| `adapter` | `spu_run_lifted_job` and the argument in r3 |
-| `workload` | fingerprint, registration, image loading and dispatch in `spu_workload.c` |
 | `torture` | halfword branches, `ila` continuations, a 100,000-turn loop over a computed branch |
 
 The original DMA failure was the §3 endianness gap surfacing: on an LE

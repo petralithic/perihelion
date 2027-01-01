@@ -122,6 +122,8 @@ mod host {
 #[cfg(windows)]
 mod host {
     //! Waitable timers, one of each kind kept per thread.
+    use std::time::Instant;
+
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
@@ -138,8 +140,9 @@ mod host {
             })
         }
 
-        fn sleep(&self, us: u64) {
-            let due = -i64::try_from(us.saturating_mul(10)).unwrap_or(i64::MAX);
+        fn sleep(&self, t: super::Duration) {
+            // In 100 ns, rounded up.
+            let due = -i64::try_from(t.as_nanos().div_ceil(100)).unwrap_or(i64::MAX);
             // SAFETY: a live handle (or null, which fails) and a due time of our own.
             let set = !self.0.is_null()
                 && unsafe {
@@ -149,7 +152,7 @@ mod host {
                 // SAFETY: as above.
                 unsafe { WaitForSingleObject(self.0, INFINITE) };
             } else {
-                std::thread::sleep(super::Duration::from_micros(us));
+                std::thread::sleep(t);
             }
         }
     }
@@ -163,15 +166,23 @@ mod host {
         }
     }
 
+    /// To the end: a timer now and then goes off a little early, which no PS3 sleep does.
     pub fn sleep(us: u64) {
         thread_local! {
             static COARSE: Timer = Timer::new(0);
             static FINE: Timer = Timer::new(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION);
         }
-        if us >= 1000 {
-            COARSE.with(|t| t.sleep(us));
-        } else {
-            FINE.with(|t| t.sleep(us));
+        let (start, asked) = (Instant::now(), super::Duration::from_micros(us));
+        let mut left = asked;
+        while !left.is_zero() {
+            // What an early one leaves is short, and the coarse timer would make it a millisecond.
+            let timer = if left.as_micros() >= 1000 {
+                &COARSE
+            } else {
+                &FINE
+            };
+            timer.with(|t| t.sleep(left));
+            left = asked.saturating_sub(start.elapsed());
         }
     }
 }
@@ -452,7 +463,7 @@ pub mod ffi {
         let c = unsafe { &*ctx };
         let t = Duration::from_secs(u64::from(c.arg32(0)));
         let mark = clock::sleep_mark(t);
-        std::thread::sleep(t);
+        super::host::sleep(u64::from(c.arg32(0)) * 1_000_000);
         clock::sleep_out(mark);
         ret(OK)
     }

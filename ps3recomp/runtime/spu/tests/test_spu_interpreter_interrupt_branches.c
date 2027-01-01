@@ -2,12 +2,12 @@
  * Literal target/link/interrupt expectations exercise encoded instructions.
  * E/D=11 is reserved and deliberately has no invented expectation. */
 #include "../spu_helpers.h"
-#include "../spu_interp.h"
+#include "spu_interp.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-uint8_t* vm_base; uint32_t ppu_vm_size;
+uint8_t* vm_base;
 extern void spu_begin_image(int);
 extern void spu_register_function(uint32_t,void(*)(spu_context*));
 static spu_context ctx;
@@ -29,7 +29,7 @@ static void run(uint32_t opcode,uint32_t cond,int initial,uint32_t target,int wa
  ctx.gpr[8]=spu_splat_u32(0x4004);
  if(target==0x4004 && (opcode>>21)>=0x1a8)ctx.gpr[ra]=spu_splat_u32(mode==2?0x4004:0x4007);
  u128 before[128];memcpy(before,ctx.gpr,sizeof(before));word(0x4000,opcode);word(0x4004,0x35000400); /* bi r8 terminates a microstep fallthrough without changing state */
- seen_target=seen_enable=-1;g_spu_trampoline_fn=0;
+ seen_target=seen_enable=-1;SPU_TRAMP_OF(&ctx)=0;
  if(mode==0)spu_interp_run_until(&ctx,0x4000,alias && (opcode>>21)==0x1a9 ? 0x4004 : target);
  else if(mode==1)spu_indirect_branch(&ctx); /* known opcode: real SMC microstep */
 #ifdef BRANCH_LIFTED
@@ -86,12 +86,9 @@ int main(void){spu_begin_image(77);spu_register_function(0x240,callee);cases(0);
  printf("PASS: %u encoded interrupt branch cases\n",checks);return 0;}
 void ppu_resv_break_store(uint64_t ea){(void)ea;abort();}
 void ps3_ww_report_inline(uint32_t a,uint64_t v,int w){(void)a;(void)v;(void)w;abort();}
-unsigned long long ps3_ms_now(void){abort();}
 uint32_t g_ww_lo=0xFFFFFFFFu,g_ww_hi;int g_resv_store_active;
 
-uint32_t g_barrier_sync_watch;
 uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
 void ydkj_wake_all_event_flags(void) { abort(); }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d) {
     (void)c; (void)a; (void)b; (void)d; abort();

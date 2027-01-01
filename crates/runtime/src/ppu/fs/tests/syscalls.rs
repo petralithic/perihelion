@@ -37,6 +37,28 @@ fn fd_call(num: u32, fd: u32, more: &[u64]) -> i32 {
     call(num, &mut mk(&[&[fd.into()], more].concat())).cast_signed()
 }
 
+/// The library's own two calls said it had worked.
+#[test]
+fn a_close_of_nothing_is_an_error() {
+    let mut f = fixture("close-bad-fd");
+    let fd = f.sys_open("a", WCT).unwrap();
+    let said = |close: fn(&mut Ctx), fd: u32| {
+        let mut c = mk(&[fd.into()]);
+        close(&mut c);
+        c.gpr[3] as i32
+    };
+    // Nor is a file closed as a folder.
+    assert_eq!(said(closedir, fd), EBADF);
+    assert_eq!((said(close, fd), said(close, fd)), (0, EBADF));
+    for bad in [0, 2, 256, u32::MAX] {
+        assert_eq!(
+            (said(close, bad), said(closedir, bad)),
+            (EBADF, EBADF),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn a_write_that_went_nowhere_is_an_error() {
     let mut f = fixture("sys-bad-fd");
@@ -281,14 +303,16 @@ fn a_read_sees_what_another_descriptor_wrote() {
 fn a_close_never_takes_the_file_from_a_read() {
     let mut f = fixture("sys-race");
     fs::write(f.host("a"), vec![7u8; 1 << 16]).unwrap();
-    let fd = f.sys_open("a", O_RDONLY).unwrap();
+    // The number open now, or just closed.
+    let now = std::sync::atomic::AtomicU32::new(f.sys_open("a", O_RDONLY).unwrap());
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         for t in 0..3u32 {
-            let stop = &stop;
+            let (stop, now) = (&stop, &now);
             s.spawn(move || {
                 while !stop.load(SeqCst) {
                     let (buf, n) = (0x10_0000 + t * 0x2_0000, 0xA00 + t * 16);
+                    let fd = now.load(SeqCst);
                     let rc = fd_call(802, fd, &[buf.into(), 1 << 16, n.into()]);
                     assert!(rc == 0 || rc == EBADF, "{rc:#X}");
                     fd_call(818, fd, &[0, 0, 0]);
@@ -296,8 +320,8 @@ fn a_close_never_takes_the_file_from_a_read() {
             });
         }
         for _ in 0..3000 {
-            assert_eq!(fd_call(804, fd, &[]), 0);
-            assert_eq!(f.sys_open("a", O_RDONLY), Ok(fd));
+            assert_eq!(fd_call(804, now.load(SeqCst), &[]), 0);
+            now.store(f.sys_open("a", O_RDONLY).unwrap(), SeqCst);
         }
         stop.store(true, SeqCst);
     });
@@ -484,5 +508,5 @@ fn a_filled_descriptor_is_no_longer_the_opens_to_free() {
     let i = mine.0;
     // What another thread's open finds after a stray close: the same slot, promised to it.
     assert_eq!(mine.fill(Slot::Taken) as usize, i);
-    assert!(matches!(lock(&TABLE)[i], Slot::Taken));
+    assert!(matches!(lock(&TABLE).slots[i], Slot::Taken));
 }

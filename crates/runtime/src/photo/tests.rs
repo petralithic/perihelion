@@ -30,13 +30,13 @@ fn a_session_from_open_to_close() {
     assert!(!offered() && !open());
     // Before the game has spoken, and while it says no.
     assert!(refusal().is_some() && scene().is_none() && view(&GAME, 60.0).is_none());
-    let mut post = std::mem::MaybeUninit::<Post>::uninit();
-    // SAFETY: a writable Post.
-    let mut ask = || unsafe { rsx_photo_frame(1920, 1080, post.as_mut_ptr()) };
     allow(None);
     assert!(offered());
     assert!(refusal().is_some(), "the renderer has no photo pass");
-    assert_eq!(ask(), 0, "closed: the renderer draws as ever");
+    assert!(
+        post(1920, 1080).is_none(),
+        "closed: the renderer draws as ever"
+    );
     assert_eq!(refusal(), None);
     allow(Some("a movie is playing"));
     assert_eq!(refusal(), Some("a movie is playing"));
@@ -79,7 +79,4 @@ fn a_session_from_open_to_close() {
     // The game takes it away: a movie, another level.
     allow(Some("a movie is playing"));
     assert!(!is_open() && scene().is_none() && frame(1920, 1080).is_none());
-    // SAFETY: a static NUL-terminated string.
-    let src = unsafe { std::ffi::CStr::from_ptr(rsx_photo_hlsl()) };
-    assert_eq!(src.to_str().unwrap(), perihelion_photo::POST_HLSL);
 }

@@ -127,6 +127,12 @@ impl Stream {
         self.file.metadata().map(|m| m.len())
     }
 
+    /// The length and the last change, by which the file is known to be the one read before.
+    pub fn stamp(&self) -> Option<(u64, std::time::SystemTime)> {
+        let m = self.file.metadata().ok()?;
+        Some((m.len(), m.modified().ok()?))
+    }
+
     /// Size and times (`fstat`).
     pub fn times(&self) -> io::Result<Times> {
         self.file.metadata().map(|m| times(&m))

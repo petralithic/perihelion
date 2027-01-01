@@ -8,8 +8,7 @@
  * (sourced from Mesa/nouveau nvfx_shader.h).
  *
  * Implemented in Rust (perihelion-runtime rsx::fp_decompile, its C names in
- * rsx::fp_decompile::ffi); link the runtime's static library. The texture-state
- * globals below live there too, as atomics of the same size.
+ * rsx::fp_decompile::ffi); link the runtime's static library.
  */
 
 #ifndef PS3RECOMP_RSX_FP_DECOMPILER_H
@@ -92,31 +91,11 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
  * compares the stored (clamped, rounded) alpha, 0 on half and float targets. */
 float rsx_fp_alpha_scale(u32 surface_color_format);
 
-/* Depth-compare ("shadow") units for the next decompile: bit N set => unit N
- * holds a depth texture whose TEX_ADDRESS ZFUNC is not NEVER, so a TEX/TXP
- * on it returns (ref OP depth) -- ref being the coordinate's z -- filtered
- * like the hardware's bilinear PCF, in every channel. func[N] is the ZFUNC
- * (1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER, 5 NOTEQUAL, 6 GEQUAL, 7 ALWAYS). */
-extern u32 rsx_fp_shadow_mask;
-extern u8  rsx_fp_shadow_func[16];
-extern int rsx_fp_srgb_out;       /* colour outputs linear -> sRGB on write */
-extern u64 rsx_fp_gamma_mask;    /* 4 bits a unit (R,G,B,A): sRGB -> linear on read (TEXTURE_ADDRESS gamma) */
-extern u32 rsx_fp_biased_mask;   /* units returning 2x-1 (TEXTURE_ADDRESS unsigned remap BIASED) */
-/* Buffered programs only: every fetch goes through rsx_texmode(value, unit),
- * which applies that unit's gamma channels and bias from fp_texp[unit] in the
- * PSConstants block (x,y: coordinate scale, z: gamma bits, w: biased), so the
- * texture state is constants rather than part of the program -- one pipeline
- * where there were hundreds. rsx_fp_gamma_mask / rsx_fp_biased_mask are
- * ignored then; rsx_fp_apply_unnorm_scale with dim NULL scales by fp_texp. */
-extern int rsx_fp_dynamic_tex;
-extern u32 rsx_fp_msdf_mask;    /* units bound to an MSDF texture-pack image (RSX_TEX_REPLACE_MSDF) */
-extern u32 rsx_fp_layered_mask; /* units bound to a layered texture-pack image (RSX_TEX_REPLACE_LAYERED) */
-extern u32 rsx_fp_tex3d_mask;   /* 3D units, bound as stacked slices (dynamic modes) */
-
 /* Scale texel-space (RSX_TEX_FMT_UNNORM) coordinates into HLSL's 0..1 range.
  * unnorm_mask selects the units; dim[u] gives that unit's {width, height,
  * depth}; cube units are skipped and volume_mask units (Texture3D) are divided
- * by their depth as well. Returns the number of Sample sites patched, or -1 if
+ * by their depth as well. dim NULL (dynamic modes) scales by fp_texp[unit] of the
+ * PSConstants block instead. Returns the number of Sample sites patched, or -1 if
  * the buffer would overflow. A no-op when unnorm_mask is 0. */
 int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
                               const u32 dim[][3], u32 cube_mask, u32 volume_mask);

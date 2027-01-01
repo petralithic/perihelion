@@ -20,7 +20,6 @@
 #include <string.h>
 
 uint8_t* vm_base;
-uint32_t ppu_vm_size;
 extern void spu_begin_image(int);
 extern void spu_register_function(uint32_t, void (*)(spu_context*));
 extern void spu_register_stack_reset_entry(uint32_t, int);
@@ -79,7 +78,7 @@ static void mid(spu_context* c)
     c->gpr[0] = spu_link(0x208);
     c->host_depth++;
     c->pc = 0x200;
-    g_spu_trampoline_fn = leaf;
+    SPU_TRAMP_OF(c) = leaf;
     spu_drain_call(c, 0x208);
     c->host_depth--;
     c->gpr[22]._u32[0] = c->drain_ret_pc;   /* back in the 0x204 drain */
@@ -91,7 +90,7 @@ static void outer(spu_context* c)
     c->gpr[0] = spu_link(0x204);
     c->host_depth++;
     c->pc = 0x2C0;
-    g_spu_trampoline_fn = mid;
+    SPU_TRAMP_OF(c) = mid;
     spu_drain_call(c, 0x204);
     c->host_depth--;
     finish(c);
@@ -168,12 +167,9 @@ int main(int argc, char** argv)
 /* Link-only boundaries outside this CPU-only fixture. Fail if any is reached. */
 void ppu_resv_break_store(uint64_t ea) { (void)ea; abort(); }
 void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; abort(); }
-unsigned long long ps3_ms_now(void) { abort(); }
 uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi;
 int g_resv_store_active;
-uint32_t g_barrier_sync_watch;
 uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
 void ydkj_wake_all_event_flags(void) { abort(); }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d) {
     (void)c; (void)a; (void)b; (void)d; abort();

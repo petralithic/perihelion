@@ -3,7 +3,7 @@
 //! On arm64 hosts the lifted PPU code reads and writes guest memory through a second view of
 //! the 4 GiB guest arena at a fixed address (`PPU_FASTMEM_BASE`, an immediate in the lifted
 //! code). In that view everything that is not ordinary memory is `PROT_NONE`, so an access
-//! there faults. The fault handler (ps3recomp's `runtime/ppu/ppu_loader.cpp`) hands the
+//! there faults. The fault handler ([`super::view`]) hands the
 //! signal context to [`emulate`], which decodes the faulting load or store, performs it
 //! through the runtime's `vm_read*` / `vm_write*` (the inline range test's old slow path),
 //! writes back the destination register and steps past the instruction.

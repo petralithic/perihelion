@@ -22,10 +22,14 @@ pub const fn present_pace() -> bool {
 ///
 /// On a phone a lane that spins holds a fast core from the threads with work, which costs more
 /// than a sleep's wake-up: in a heavy scene on an 8-core Snapdragon handheld, 39 fps with no
-/// spin, 35 at 30 us and 18 at 200 us. So efficient is no spin there and maximum a short one.
+/// spin, 35 at 30 us and 18 at 200 us. So efficient is no spin there and maximum a short one, and
+/// with fewer than four fast cores (a Helio G99 has two) neither spins.
 #[must_use]
-pub const fn spu_spin_us(maximum: bool) -> c_int {
-    match (cfg!(target_os = "android"), maximum) {
+pub const fn spu_spin_us(maximum: bool, fast_cores: usize) -> c_int {
+    match (
+        cfg!(target_os = "android"),
+        maximum && !(cfg!(target_os = "android") && fast_cores < 4),
+    ) {
         (true, false) => 0,
         (true, true) => 8,
         (false, false) => 30,
@@ -46,7 +50,7 @@ pub mod ffi {
     /// `int ps3_spu_spin_us(int maximum)`: [`super::spu_spin_us`].
     #[unsafe(no_mangle)]
     pub extern "C" fn ps3_spu_spin_us(maximum: c_int) -> c_int {
-        super::spu_spin_us(maximum != 0)
+        super::spu_spin_us(maximum != 0, crate::cpu::fast_cores())
     }
 }
 
@@ -56,8 +60,12 @@ mod tests {
     fn this_platforms_values() {
         let android = cfg!(target_os = "android");
         assert_eq!(super::present_pace(), cfg!(windows) || android);
-        assert_eq!(super::spu_spin_us(false), if android { 0 } else { 30 });
-        assert_eq!(super::spu_spin_us(true), if android { 8 } else { 200 });
-        assert_eq!(super::ffi::ps3_spu_spin_us(7), super::spu_spin_us(true));
+        assert_eq!(super::spu_spin_us(false, 8), if android { 0 } else { 30 });
+        assert_eq!(super::spu_spin_us(true, 8), if android { 8 } else { 200 });
+        assert_eq!(super::spu_spin_us(true, 2), if android { 0 } else { 200 });
+        assert_eq!(
+            super::ffi::ps3_spu_spin_us(7),
+            super::spu_spin_us(true, crate::cpu::fast_cores())
+        );
     }
 }

@@ -5,11 +5,12 @@ use super::cell::{EBUSY, EINVAL, EISCONN, ENOTCONN, ESRCH, ESTAT, OK};
 use super::spu_group::{self as group, ALL_THREADS_EXIT, Exit, GROUP_EXIT, TERMINATED};
 use super::spu_image::Image;
 use super::{event_queue as queue, spu_calls};
+use crate::spu::channel::Channel;
 use crate::spu::lifted_thread::{Segment, engine};
-use crate::spu::mfc::ctx::{Channel, SpuCtx};
+use crate::spu::mfc::ctx::SpuCtx;
 use crate::spu::ppu_fallback::{FALLBACKS, Fallback};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// Sometimes yields or sleeps a little, another way each time.
@@ -72,11 +73,11 @@ fn send(c: *mut SpuCtx, port: u32, data: u32) -> Option<u32> {
 }
 
 /// Exits with its first argument.
-unsafe extern "C" fn quick(c: *mut SpuCtx) {
+unsafe extern "C-unwind" fn quick(c: *mut SpuCtx) {
     exit(c, 0x102, unsafe { (*c).gpr[3][1] });
 }
 /// Sends each word on port 5 and exits at 0.
-unsafe extern "C" fn echo(c: *mut SpuCtx) {
+unsafe extern "C-unwind" fn echo(c: *mut SpuCtx) {
     while let Some(v) = read_mailbox(c) {
         if v == 0 {
             return exit(c, 0x102, 0);
@@ -87,16 +88,21 @@ unsafe extern "C" fn echo(c: *mut SpuCtx) {
         }
     }
 }
+/// Stops half a second after it is told to, as on a machine with no processor free.
+unsafe extern "C-unwind" fn late(c: *mut SpuCtx) {
+    let _ = read_mailbox(c);
+    std::thread::sleep(Duration::from_millis(500));
+}
 /// Waits to be stopped.
-unsafe extern "C" fn sleeper(c: *mut SpuCtx) {
+unsafe extern "C-unwind" fn sleeper(c: *mut SpuCtx) {
     let _ = read_mailbox(c);
 }
 /// Ends its group with 9.
-unsafe extern "C" fn quitter(c: *mut SpuCtx) {
+unsafe extern "C-unwind" fn quitter(c: *mut SpuCtx) {
     exit(c, 0x101, 9);
 }
 /// Reads signals until bit 31.
-unsafe extern "C" fn listener(c: *mut SpuCtx) {
+unsafe extern "C-unwind" fn listener(c: *mut SpuCtx) {
     let mut seen = 0;
     while seen >> 31 == 0 {
         let Some(v) = read_signal(c) else { return };
@@ -105,11 +111,25 @@ unsafe extern "C" fn listener(c: *mut SpuCtx) {
     exit(c, 0x102, seen & 0x7FFF_FFFF);
 }
 /// A worker: takes one word, passes it on, and ends.
-unsafe extern "C" fn one_word(c: *mut SpuCtx) {
+unsafe extern "C-unwind" fn one_word(c: *mut SpuCtx) {
     if let Some(v) = unsafe { Channel::pop(&raw mut (*c).ch_in_mbox) } {
         unsafe {
             (*c).ls_store[0] = (*c).ls_store[0].wrapping_add(1);
             Channel::push(&raw mut (*c).ch_out_mbox, v, 1);
+        }
+    }
+}
+
+/// How far [`gated`] may go.
+static GATE: AtomicU32 = AtomicU32::new(0);
+/// [`gated`] has taken its first word.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+/// A worker: takes one word, and ends once the gate is that far.
+unsafe extern "C-unwind" fn gated(c: *mut SpuCtx) {
+    if let Some(v) = unsafe { Channel::pop(&raw mut (*c).ch_in_mbox) } {
+        TAKEN.store(true, Ordering::SeqCst);
+        while GATE.load(Ordering::SeqCst) < v && !stopping(c) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -121,7 +141,14 @@ const QUITTER: u32 = 0x400;
 const LISTENER: u32 = 0x500;
 /// Found by its image, not its entry.
 const ONE_WORD: u32 = 0x8000_0600;
+/// As that one.
+const GATED: u32 = 0x8000_0900;
+const LATE: u32 = 0x800;
 const STAND_IN: u32 = 0x700;
+
+const fn by_image(program: u32) -> bool {
+    matches!(program, ONE_WORD | GATED)
+}
 
 fn group_of(programs: &[u32]) -> (u32, Vec<u32>) {
     engine::PROGRAMS
@@ -135,6 +162,8 @@ fn group_of(programs: &[u32]) -> (u32, Vec<u32>) {
                 (QUITTER, (4, quitter)),
                 (LISTENER, (5, listener)),
                 (ONE_WORD, (6, one_word)),
+                (LATE, (7, late)),
+                (GATED, (8, gated)),
             ]
             .into()
         });
@@ -150,8 +179,8 @@ fn group_of(programs: &[u32]) -> (u32, Vec<u32>) {
         .map(|(i, &p)| {
             let image = Image {
                 // A program of this kind has no function at its entry point.
-                entry: if p == ONE_WORD { 0x9_9990 } else { p },
-                elf: if p == ONE_WORD { p } else { 0 },
+                entry: if by_image(p) { 0x9_9990 } else { p },
+                elf: if by_image(p) { p } else { 0 },
                 segments: Vec::new(),
             };
             group::initialize(id, i, image, 0, [u64::from(i) + 1, 0, 0, 0]).expect("a thread")
@@ -276,6 +305,17 @@ fn terminate_stops_every_thread() {
     assert_eq!(group::destroy(id), OK);
 }
 
+/// Terminate gave up after a quarter of a second, and the title reused memory the threads ran in.
+#[test]
+fn a_terminate_waits_for_threads_that_are_late_to_stop() {
+    let (id, tids) = group_of(&[LATE, SLEEPER]);
+    assert_eq!(group::start(id), OK);
+    group::terminate(id, -3);
+    assert!(tids.iter().all(|&t| group::exit_status(t) == Ok(0)));
+    assert_eq!(group::join(id).map(|e| e.status), Some(-3));
+    assert_eq!(group::destroy(id), OK);
+}
+
 /// A terminate that found the threads gone took their group's own exit away.
 #[test]
 fn the_first_reason_to_end_stands() {
@@ -299,9 +339,20 @@ fn a_running_group_is_neither_started_nor_destroyed() {
     let t = Instant::now();
     assert_eq!(group::destroy(id), EBUSY);
     assert!(t.elapsed() >= Duration::from_millis(200));
-    // One told to quit is waited for.
+    // One told to quit is waited for. With no processor free it may take longer than one wait.
     assert_eq!(group::mail(tids[0], 0), OK);
-    assert_eq!(group::destroy(id), OK);
+    let told = Instant::now();
+    loop {
+        let t = Instant::now();
+        if group::destroy(id) == OK {
+            break;
+        }
+        assert!(
+            t.elapsed() >= Duration::from_millis(200),
+            "it was not waited for"
+        );
+        assert!(told.elapsed() < Duration::from_secs(20), "it never ends");
+    }
     assert_eq!(group::destroy(id), OK, "titles destroy twice");
 }
 
@@ -419,6 +470,45 @@ fn a_worker_answers_every_word() {
     assert_eq!(group::destroy(id), OK);
 }
 
+/// A worker's thread got no processor for longer than a write waited: the word was refused. One that
+/// stops reading keeps a writer that long once.
+#[test]
+fn a_word_waits_for_a_slow_worker() {
+    let (id, tids) = group_of(&[GATED]);
+    let tid = tids[0];
+    assert_eq!(group::start(id), OK);
+    std::thread::scope(|s| {
+        // This one may run the worker, up to its second gate.
+        s.spawn(|| assert_eq!(group::mail(tid, 1), OK));
+        // Else the first word below would run it on this thread, which opens the gates.
+        while !TAKEN.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Its mailbox full, with the worker at the first gate.
+        for v in [0, 0, 0, 2] {
+            assert_eq!(group::mail(tid, v), OK);
+        }
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(600));
+            GATE.store(1, Ordering::SeqCst);
+        });
+        assert_eq!(group::mail(tid, 0), OK, "it reads again");
+        // At the second gate, however long it takes to get there.
+        let refused = || {
+            let t = Instant::now();
+            while group::mail(tid, 0) == OK {}
+            t.elapsed().as_millis()
+        };
+        let first = refused();
+        assert!(first >= 2500, "{first}");
+        let next = refused();
+        assert!((200..2500).contains(&next), "{next}");
+        GATE.store(2, Ordering::SeqCst);
+    });
+    assert_eq!(group::join(id), ENDED_WELL);
+    assert_eq!(group::destroy(id), OK);
+}
+
 #[test]
 fn a_word_before_the_start_is_kept_and_a_full_mailbox_says_so() {
     let (id, tids) = group_of(&[ECHO, QUICK, LISTENER]);
@@ -466,24 +556,63 @@ fn no_signal_is_lost() {
 fn an_event_waits_for_its_port() {
     for of_group in [false, true] {
         for i in 0..30 {
-            let (id, tids) = group_of(&[ECHO]);
-            let q = new_queue();
-            assert_eq!(group::mail(tids[0], 7), OK);
-            assert_eq!(group::start(id), OK);
-            std::thread::sleep(Duration::from_millis(i % 6 * 8));
-            if of_group {
-                assert_eq!(group::group_connect_ports(id, q, 1 << 5), Ok(5));
-            } else {
-                assert_eq!(group::connect(tids[0], q, 5), OK);
-            }
-            let tid = u64::from(tids[0]);
-            assert_eq!(next(q), Some([tid, 5 << 32 | 1, 7]));
-            assert_eq!(group::mail(tids[0], 0), OK);
-            assert_eq!(group::join(id), ENDED_WELL);
-            assert_eq!(queue::destroy(q, false), OK);
-            assert_eq!(group::destroy(id), OK);
+            event_before_its_port(of_group, i % 6 * 8);
         }
     }
+}
+
+/// The PPU's thread lost its processor between the start and the connect: the event was gone.
+#[test]
+fn an_event_waits_for_a_slow_connect() {
+    event_before_its_port(false, 600);
+}
+
+/// The group's thread sends an event, and its port is bound `ms` after the start. Tried again
+/// when a crowded machine made that so late that the event may have been given up.
+fn event_before_its_port(of_group: bool, ms: u64) {
+    for _ in 0..20 {
+        let (id, tids) = group_of(&[ECHO]);
+        let q = new_queue();
+        assert_eq!(group::mail(tids[0], 7), OK);
+        let started = Instant::now();
+        assert_eq!(group::start(id), OK);
+        std::thread::sleep(Duration::from_millis(ms));
+        if of_group {
+            assert_eq!(group::group_connect_ports(id, q, 1 << 5), Ok(5));
+        } else {
+            assert_eq!(group::connect(tids[0], q, 5), OK);
+        }
+        let in_time = started.elapsed() < Duration::from_millis(1800);
+        if in_time {
+            assert_eq!(next(q), Some([u64::from(tids[0]), 5 << 32 | 1, 7]));
+        }
+        assert_eq!(group::mail(tids[0], 0), OK);
+        assert_eq!(group::join(id), ENDED_WELL);
+        assert_eq!(queue::destroy(q, !in_time), OK);
+        assert_eq!(group::destroy(id), OK);
+        if in_time {
+            return;
+        }
+    }
+    panic!("the port was never bound in time");
+}
+
+/// A title that never binds the port waits for that long once.
+#[test]
+fn a_group_waits_long_for_a_port_once() {
+    let (id, tids) = group_of(&[QUICK]);
+    assert_eq!(group::start(id), OK);
+    let wait = |port| {
+        let t = Instant::now();
+        assert_eq!(ask(id, tids[0], port, 0, 0), ENOTCONN);
+        t.elapsed().as_millis()
+    };
+    let first = wait(9);
+    assert!((1500..4000).contains(&first), "{first}");
+    let next = wait(9);
+    assert!((150..1500).contains(&next), "{next}");
+    assert_eq!(group::join(id), ENDED_WELL);
+    assert_eq!(group::destroy(id), OK);
 }
 
 #[test]
@@ -507,14 +636,14 @@ fn an_event_nobody_takes_is_answered() {
     assert_eq!(group::destroy(id), OK);
 }
 
-/// Terminating a group whose SPU waits for a port took the whole wait.
+/// Terminating a group whose SPU waits for a port took the whole wait, two seconds from the start.
 #[test]
 fn a_stopped_thread_does_not_wait_for_a_port() {
     let (id, tids) = group_of(&[ECHO]);
     assert_eq!(group::mail(tids[0], 7), OK);
     assert_eq!(group::start(id), OK);
     std::thread::sleep(Duration::from_millis(5));
-    soon(150, || group::terminate(id, 0));
+    soon(1000, || group::terminate(id, 0));
     assert_eq!(group::destroy(id), OK);
 }
 
@@ -540,12 +669,15 @@ fn nothing_comes_after_a_disconnect() {
 
     assert_eq!(group::connect(tid, q, 6), OK);
     assert_eq!(queue::destroy(q, false), OK);
+    // Each one given back before the next: held, they would leave the tests beside this one none.
     let same = std::iter::repeat_with(new_queue)
-        .take(127)
-        .find(|n| *n == q);
+        .take(queue::MAX)
+        .find(|&n| n == q || queue::destroy(n, false) != OK);
+    assert!(same.is_none_or(|n| n == q));
     group::out_word(id, tid, 0x0600_0000, true);
     if same.is_some() {
         assert!(queue::try_receive(q, 8).is_ok_and(|e| e.is_empty()));
+        assert_eq!(queue::destroy(q, false), OK);
     }
     assert_eq!(group::destroy(id), OK);
 }

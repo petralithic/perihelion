@@ -1,0 +1,10 @@
+#version 450
+// The scene, scaled to the picture. glslangValidator -V scale.comp -o scale.comp.spv
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D scene;
+layout(binding = 1, rgba16f) writeonly uniform image2D picture;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(picture);
+    if (all(lessThan(p, size)))
+        imageStore(picture, p, textureLod(scene, (vec2(p) + 0.5) / vec2(size), 0.0));
+}

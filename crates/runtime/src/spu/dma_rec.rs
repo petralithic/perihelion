@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::ls::LS_SIZE;
-use super::private::ffi::{Ctx, spu_private_ls, spu_private_mfc};
+use super::mfc::SpuCtx;
 use super::private::list_pieces;
 
 /// The file's first eight bytes.
@@ -324,22 +324,27 @@ impl Thread {
     /// # Safety
     /// `ctx` is the calling SPU thread's live context.
     unsafe fn chan(&mut self, ctx: *mut c_void, kind: u8, channel: u32, value: u32) {
-        let mut m = [0u32; 5];
         // SAFETY: as this function's.
-        unsafe { spu_private_mfc(ctx.cast::<Ctx>(), &mut m) };
+        let mask = unsafe { (*ctx.cast::<SpuCtx>()).mfc_tag_mask };
         let slot = self.slot(ctx);
         self.head(kind, slot, 0);
-        self.u32s(&[channel, value, m[4]]);
+        self.u32s(&[channel, value, mask]);
     }
 
     /// # Safety
     /// `ctx` is the live context issuing the command.
     unsafe fn command(&mut self, ctx: *mut c_void, cmd: u32) {
-        let mut m = [0u32; 5];
+        let c = ctx.cast::<SpuCtx>();
         // SAFETY: the issuing thread's own live context.
-        let (ls, [lsa, eal, size, tag, mask]) = unsafe {
-            spu_private_mfc(ctx.cast::<Ctx>(), &mut m);
-            (spu_private_ls(ctx.cast::<Ctx>()), m)
+        let (ls, lsa, eal, size, tag, mask) = unsafe {
+            (
+                (*c).ls,
+                (*c).mfc_lsa,
+                (*c).mfc_eal,
+                (*c).mfc_size,
+                (*c).mfc_tag,
+                (*c).mfc_tag_mask,
+            )
         };
         // SAFETY: LS_SIZE bytes of local store.
         let lsr = unsafe { &*(ls as *const [u8; LS_SIZE]) };
@@ -415,7 +420,7 @@ impl Thread {
             return;
         };
         // SAFETY: the issuing thread's own live context.
-        let ls = unsafe { spu_private_ls(ctx.cast::<Ctx>()) };
+        let ls = unsafe { (*ctx.cast::<SpuCtx>()).ls };
         for p in posts {
             // SAFETY: the range was checked when the command opened.
             let h = hash(unsafe { bytes(ls, p.w, p.addr, p.len) });

@@ -45,7 +45,7 @@ unsigned aph_spin_count(unsigned legacy, unsigned ns);
 
 /* The file layer (crates/runtime/src/ppu/fs): the DualSense stream level for a sound the game
  * starts (stubs.cpp), and the hook called with the guest path each time a level's
- * level_cached.psarc opens (set once). */
+ * level_uncached.psarc opens (set once). */
 void aph_ds_stream_expect(uint32_t owner, float level, const char* name);
 void ppu_fs_on_level_open(void (*hook)(const char* path));
 

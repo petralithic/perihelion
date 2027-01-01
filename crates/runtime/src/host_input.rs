@@ -197,6 +197,8 @@ pub fn pad_repeat(button: i32, which: i32) -> bool {
 /// A line of the `APH_UI_FILE` test script for the window to carry out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Script {
+    /// A line that was not understood, to be reported.
+    Unknown(String),
     /// `key <name>`: a key press (F1, ESC, UP, W, ...); `key -<name>` lets it go.
     Key(String),
     /// `pad <name>`: a controller button press (A, START, UP, ...).
@@ -245,13 +247,14 @@ pub fn script_next() -> Option<Script> {
 }
 
 /// What one script line does: a [`Script`] for the window, or `None` when this module did
-/// it (`mouse`, `hold` of a mouse button), it was `wait` (`Some(ms)` in the second field), or
-/// it was not understood.
+/// it (`mouse`, `hold` of a mouse button), it was `wait` (`Some(ms)` in the second field) or
+/// blank. A line it does not understand is [`Script::Unknown`].
 #[must_use]
 pub fn parse(line: &str) -> (Option<Script>, Option<u64>) {
     let line = line.trim_end_matches(['\r', '\n']).trim_start();
     let (cmd, arg) = line.split_once([' ', '\t']).unwrap_or((line, ""));
     let arg = arg.trim_start();
+    let not = || (Some(Script::Unknown(line.into())), None);
     let s = match cmd {
         "key" => Script::Key(arg.into()),
         "pad" => Script::Pad(arg.into()),
@@ -263,14 +266,14 @@ pub fn parse(line: &str) -> (Option<Script>, Option<u64>) {
             let mut w = arg.split_whitespace();
             match (w.next().map(atoi), w.next()) {
                 (Some(n), Some(dir)) => Script::Burst(n, dir.into()),
-                _ => return (None, None),
+                _ => return not(),
             }
         }
         "dialog" => {
             let (ty, text) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
             let ty = ty.trim_start_matches("0x").trim_start_matches("0X");
             let Ok(ty) = u32::from_str_radix(ty, 16) else {
-                return (None, None);
+                return not();
             };
             Script::Dialog(ty, text.trim_start().into())
         }
@@ -285,7 +288,7 @@ pub fn parse(line: &str) -> (Option<Script>, Option<u64>) {
         }
         "hold" => {
             let Some((ms, name)) = arg.split_once(char::is_whitespace) else {
-                return (None, None);
+                return not();
             };
             let (ms, name) = (atoi(ms), name.trim());
             let b = name.as_bytes();
@@ -302,11 +305,13 @@ pub fn parse(line: &str) -> (Option<Script>, Option<u64>) {
             let mut w = arg.split_whitespace();
             if let (Some(x), Some(y)) = (w.next(), w.next()) {
                 motion(atoi(x), atoi(y), true);
+                return (None, None);
             }
-            return (None, None);
+            return not();
         }
         "wait" => return (None, Some(u64::try_from(atoi(arg)).unwrap_or(0))),
-        _ => return (None, None),
+        "" => return (None, None),
+        _ => return not(),
     };
     (Some(s), None)
 }
@@ -329,8 +334,7 @@ fn next_line(path: &str, now: Instant) -> Option<String> {
     if first.is_empty() {
         return None;
     }
-    let rest = &text[end..text.len().min(end + 8191)];
-    let _ = std::fs::write(path, rest);
+    let _ = std::fs::write(path, &text[end..]);
     let (_, wait) = parse_peek(&first);
     if let Some(ms) = wait {
         *next = Some(now + Duration::from_millis(ms));
@@ -430,7 +434,10 @@ mod tests {
         assert_eq!(parse("click 40 7").0, Some(Script::Click(40, 7)));
         assert_eq!(parse("touch 500 250").0, Some(Script::Touch(500, 250)));
         assert_eq!(parse("wait 250"), (None, Some(250)));
-        assert_eq!(parse("bogus 1").0, None);
+        for bad in ["bogus 1", "burst 5", "dialog zz x", "hold 300", "mouse 4"] {
+            assert_eq!(parse(bad).0, Some(Script::Unknown(bad.into())));
+        }
+        assert_eq!(parse(" \r\n"), (None, None), "a blank line is no mistake");
         assert_eq!(
             parse("shot C:\\Users\\A B\\out.png\r\n").0,
             Some(Script::Shot("C:\\Users\\A B\\out.png".into()))
@@ -442,6 +449,18 @@ mod tests {
         );
         assert_eq!(parse_peek("wait 40\n").1, Some(40));
         assert_eq!(parse_peek("waits").1, None);
+    }
+
+    #[test]
+    fn a_long_script_keeps_its_end() {
+        let path = std::env::temp_dir().join(format!("ui-script-{}", std::process::id()));
+        let rest = "key DOWN\n".repeat(2000) + "key ESC\n";
+        std::fs::write(&path, format!("key F1\n{rest}")).unwrap();
+        let first = next_line(path.to_str().unwrap(), Instant::now());
+        let left = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(first.as_deref(), Some("key F1\n"));
+        assert!(left == rest, "{} of {} bytes left", left.len(), rest.len());
     }
 
     #[test]

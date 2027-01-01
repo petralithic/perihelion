@@ -10,11 +10,11 @@ This changes only cache identity. It does not implement depth export, change
 depth tests, or alter the decompiler. Existing upstream PR #279 independently
 adds the fragment depth output and handles the D3D12 live-draw key.
 
-`test_fp_export_cache.c` drives actual public draw-engine methods with resident
+`test_fp_export_cache.c` (removed with the C engine, in Git history) drove actual public draw-engine methods with resident
 synthetic vertex and fragment programs, holding other state unchanged. Its
 11 checks expect four distinct pipelines for controls 0, 0xE, 0x40, 0x4E,
 reuse of each unchanged control, and reuse when switching back. The original
-key fails eight checks. Build it like test_rsx_draw_engine.c.
+key fails eight checks.
 
 `test_metal_fp_export_cache.m` includes the actual Metal backend and drives its
 guest-fragment cache. Its 15 checks use real shader translation and Metal

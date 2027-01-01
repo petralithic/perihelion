@@ -13,7 +13,8 @@
 //! each present the display buffer, then the present. The first loop compiles every shader
 //! and pipeline and is reported on its own. The second (unless `--no-hash`) reads every
 //! frame back and compares its hash with the one the game recorded (only at the capture's
-//! resolution); `--png` saves those frames and `--ref` compares them pixel by pixel with an
+//! resolution); `--png` saves those frames, or with `--usual FILE` the frames of every hashed
+//! loop whose hash that file (`--hashes-out` lines, of as many runs as wanted) doesn't have, and `--ref` compares them pixel by pixel with an
 //! earlier run's `--png` folder. The remaining `--loops` (default 5) are timed with no
 //! readback: GPU time a frame from the backend's timestamps, the walker's CPU time (this
 //! thread: drains and presents) and everyone else's (the backend proxy, the driver).
@@ -32,11 +33,16 @@
 //! `--texpack DIR` draws a texture pack's images in place of the capture's textures
 //! (texpack.rs), as the game's pack hook would. `--texdump DIR` writes each texture's guest
 //! bytes for a game's tools to decode.
+//!
+//! For the desktop systems: what it needs of each is in sys.rs.
+
+#![cfg(any(unix, windows))]
 
 pub use perihelion_runtime;
 
 mod geometry;
 mod host;
+mod sys;
 mod texpack;
 
 use perihelion_runtime::rsx::capfile::{self, Event};
@@ -44,8 +50,8 @@ use perihelion_runtime::rsx::capture::{self, CapOps, FrameView};
 use perihelion_runtime::rsx::ffi::with_gpu_time;
 use perihelion_runtime::rsx::gpu_time::{self, Frame, OPS};
 use perihelion_runtime::rsx::{pass_report, png};
-use std::ffi::{c_char, c_int, c_void};
-use std::os::fd::AsRawFd;
+use std::collections::HashSet;
+use std::ffi::{c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -54,12 +60,6 @@ use std::time::Instant;
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static mut vm_base: *mut u8 = std::ptr::null_mut();
-
-#[repr(C)]
-struct Timespec {
-    sec: i64,
-    nsec: i64,
-}
 
 unsafe extern "C" {
     fn cellGcm_capture_ops() -> *const CapOps;
@@ -74,76 +74,16 @@ unsafe extern "C" {
     );
     fn rsx_draw_engine_set_wind(time: f32, strength: f32);
     fn rsx_vulkan_backend_present();
+    fn SDL_PumpEvents();
     fn rsx_draw_engine_note_flip(id: u32);
     /// Prints (stderr) and resets the backend's counters: shader translations and
     /// pipeline variants made since the last report, among others.
     fn rsx_vulkan_engine_stats_report();
-    fn mmap(
-        a: *mut c_void,
-        n: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        off: i64,
-    ) -> *mut c_void;
-    fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;
 }
-
-const PROT_READ: c_int = 1;
-const PROT_WRITE: c_int = 2;
-const MAP_PRIVATE: c_int = 2;
-#[cfg(target_os = "macos")]
-const MAP_ANON: c_int = 0x1000;
-#[cfg(not(target_os = "macos"))]
-const MAP_ANON: c_int = 0x20;
-#[cfg(target_os = "macos")]
-const MAP_NORESERVE: c_int = 0x40;
-#[cfg(not(target_os = "macos"))]
-const MAP_NORESERVE: c_int = 0x4000;
-#[cfg(target_os = "macos")]
-const CLOCK_THREAD: c_int = 16;
-#[cfg(not(target_os = "macos"))]
-const CLOCK_THREAD: c_int = 3;
-#[cfg(target_os = "macos")]
-const CLOCK_PROCESS: c_int = 12;
-#[cfg(not(target_os = "macos"))]
-const CLOCK_PROCESS: c_int = 2;
 
 /// The game's window, which the backend scales by `APH_RES_SCALE`.
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
-
-fn cpu_ns(clock: c_int) -> u64 {
-    let mut t = Timespec { sec: 0, nsec: 0 };
-    // SAFETY: a valid timespec.
-    unsafe { clock_gettime(clock, &mut t) };
-    t.sec as u64 * 1_000_000_000 + t.nsec as u64
-}
-
-fn map_file(p: &Path) -> std::io::Result<&'static [u8]> {
-    let f = std::fs::File::open(p)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
-    let n = f.metadata()?.len() as usize;
-    if n == 0 {
-        return Ok(&[]);
-    }
-    // SAFETY: a read-only private mapping of a file this process keeps for its whole life.
-    let a = unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            n,
-            PROT_READ,
-            MAP_PRIVATE,
-            f.as_raw_fd(),
-            0,
-        )
-    };
-    if a as isize == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `n` mapped bytes, never unmapped.
-    Ok(unsafe { std::slice::from_raw_parts(a.cast::<u8>(), n) })
-}
 
 #[derive(Default)]
 struct Opts {
@@ -153,6 +93,7 @@ struct Opts {
     hash: bool,
     hash_all: bool,
     png: Option<PathBuf>,
+    usual: Option<PathBuf>,
     reference: Option<PathBuf>,
     cache: Option<PathBuf>,
     passes: usize,
@@ -168,6 +109,8 @@ struct Opts {
     /// Seconds to leave the shader keys (`RSX_SHADER_KEYS`) before loop 1, as a level load
     /// does: they find the capture's programs in its memory and build the listed pipelines.
     keys_settle: u64,
+    /// `--window`: in a window, as a game shows it. For the swapchain and the pacing; the numbers wait for the display.
+    window: bool,
     /// `--pace FPS`: no present sooner than 1/FPS after the last one, as a display paces the
     /// game (0: as fast as it goes). A cold cache's stalls and holds then last what they would.
     pace: f64,
@@ -185,6 +128,7 @@ struct Opts {
     /// `--fx-params F,F,...`: the replacement programs' `rsx_fx_params` (float4s, in order),
     /// as a game sets them once a frame (a light's direction, a screen effect's strength).
     fx_params: Vec<f32>,
+    /// `--ps-dir`'s `motion.hlsl`, when it has one, makes the frame's motion image (`rsx::motion`).
     /// `--fx-half DIR`: the half-resolution passes' programs, `DIR/fx_half_0.hlsl` and
     /// `DIR/fx_half_1.hlsl` (`rsx::fx_half`); by default the `--ps-dir`'s, when it has them.
     /// Wanted in the frames the capture recorded as a cutscene (as the game wants them), or
@@ -232,7 +176,7 @@ struct Opts {
     msaa_flip: usize,
 }
 
-const USAGE: &str = "rsx-gpu-replay CAPTURE_DIR [--scale N] [--loops N] [--no-hash] [--hash-all] [--png DIR] [--ref DIR] [--cache DIR] [--passes N (0: no per-pass timestamps)] [--hashes-out FILE] [--hashes-against FILE] [--ref-pixels N] [--pipelines 0|wait|1] [--keys-settle SECONDS] [--pace FPS] [--geometry] [--rigid] [--ps-dir DIR [--ps-define NAME]...] [--draw-log FILE] [--fx-params F,F,...] [--fx-half DIR] [--mesh-dump DIR] [--mesh-dir DIR] [--texpack DIR] [--texdump DIR] [--wind auto|all|FILE [--wind-strength F]] [--fur FILE [--fur-lod VP,POS,HALF]] [--foliage DENSITY,NEAR,FAR,VP[,MODEL]] [--velocity] [--msaa] [--msaa-flip N]";
+const USAGE: &str = "rsx-gpu-replay CAPTURE_DIR [--scale N] [--loops N] [--no-hash] [--hash-all] [--png DIR [--usual FILE]] [--ref DIR] [--cache DIR] [--passes N (0: no per-pass timestamps)] [--hashes-out FILE] [--hashes-against FILE] [--ref-pixels N] [--pipelines 0|wait|1] [--keys-settle SECONDS] [--pace FPS] [--window] [--geometry] [--rigid] [--ps-dir DIR [--ps-define NAME]...] [--draw-log FILE] [--fx-params F,F,...] [--fx-half DIR] [--mesh-dump DIR] [--mesh-dir DIR] [--texpack DIR] [--texdump DIR] [--wind auto|all|FILE [--wind-strength F]] [--fur FILE [--fur-lod VP,POS,HALF]] [--foliage DENSITY,NEAR,FAR,VP[,MODEL]] [--velocity] [--msaa] [--msaa-flip N]";
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
@@ -251,6 +195,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-hash" => o.hash = false,
             "--hash-all" => o.hash_all = true,
             "--png" => o.png = Some(val()?.into()),
+            "--usual" => o.usual = Some(val()?.into()),
             "--ref" => o.reference = Some(val()?.into()),
             "--cache" => o.cache = Some(val()?.into()),
             "--passes" => o.passes = val()?.parse().map_err(|_| "--passes N")?,
@@ -267,6 +212,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--keys-settle" => {
                 o.keys_settle = val()?.parse().map_err(|_| "--keys-settle SECONDS")?;
             }
+            "--window" => o.window = true,
             "--geometry" => o.geometry = true,
             "--rigid" => o.rigid = true,
             "--ps-dir" => o.ps_dir = Some(val()?.into()),
@@ -353,14 +299,20 @@ fn set_env(meta: &capfile::Meta, o: &Opts, tmp: &Path, cache: &Path) {
     }
     for (k, v) in &meta.env {
         if !skip(k) {
-            unsafe { std::env::set_var(k, v) };
+            unsafe { sys::set_var(k, v) };
         }
     }
     let scale = o.scale.map(|s| s.to_string());
     let fixed: [(&str, String); 10] = [
-        ("SDL_VIDEODRIVER", "dummy".into()),
+        (
+            "SDL_VIDEODRIVER",
+            if o.window { "" } else { "dummy" }.into(),
+        ),
         ("SDL_AUDIODRIVER", "dummy".into()),
-        ("PS3RECOMP_VK_WINDOW", "0".into()),
+        (
+            "PS3RECOMP_VK_WINDOW",
+            if o.window { "1" } else { "0" }.into(),
+        ),
         ("RSX_GPU_TIME", "1".into()),
         // Per-pass timestamps only for the pass report (`--passes N`, N > 0): MoltenVK records
         // each as a blit encoder of its own between the render encoders, which costs the
@@ -391,10 +343,10 @@ fn set_env(meta: &capfile::Meta, o: &Opts, tmp: &Path, cache: &Path) {
         ),
     ];
     for (k, v) in fixed {
-        unsafe { std::env::set_var(k, v) };
+        unsafe { sys::set_var(k, &v) };
     }
     if let Some(s) = scale {
-        unsafe { std::env::set_var("APH_RES_SCALE", s) };
+        unsafe { sys::set_var("APH_RES_SCALE", &s) };
     }
 }
 
@@ -476,6 +428,7 @@ struct Replay {
     current_display: Option<usize>,
     /// The shortest time from one present to the next (`--pace`).
     pace: std::time::Duration,
+    window: bool,
     /// Each frame's recorded fx params (`None` before format 3, or with `--fx-params`, which
     /// overrides them), set before the frame's drains.
     frame_fx: Vec<Option<[[f32; 4]; perihelion_runtime::rsx::fx_params::N]>>,
@@ -555,13 +508,13 @@ impl Replay {
     fn run(&self) -> LoopStats {
         self.restore();
         let _ = self.retire();
-        let (w0, p0, t0) = (cpu_ns(CLOCK_THREAD), cpu_ns(CLOCK_PROCESS), Instant::now());
+        let (w0, p0, t0) = (sys::thread_ns(), sys::process_ns(), Instant::now());
         let mut presents = 0;
         let mut frame_ms = Vec::new();
         let mut walker_frame_ns = Vec::new();
         let mut geo = Vec::new();
         let _ = geometry::take();
-        let fx_half = !perihelion_runtime::rsx::fx_half::program(0).is_null();
+        let fx_half = perihelion_runtime::rsx::fx_half::programs().is_some();
         let mut last = t0;
         let mut last_cpu = w0;
         // The capture's clock drives the flash lights only for this loop: handed back to the
@@ -618,6 +571,10 @@ impl Replay {
                     unsafe {
                         rsx_draw_engine_note_flip(*display);
                         rsx_vulkan_backend_present();
+                        // A window lives on its events.
+                        if self.window {
+                            SDL_PumpEvents();
+                        }
                     }
                     wind::frame();
                     draw_log::present();
@@ -627,7 +584,7 @@ impl Replay {
                     let now = Instant::now();
                     frame_ms.push((now - last).as_secs_f64() * 1e3);
                     last = now;
-                    let cpu = cpu_ns(CLOCK_THREAD);
+                    let cpu = sys::thread_ns();
                     walker_frame_ns.push(cpu - last_cpu);
                     geo.extend(geometry::take());
                     last_cpu = cpu;
@@ -636,10 +593,10 @@ impl Replay {
                 Event::FxParams(_) => {}
             }
         }
-        let walker_ns = cpu_ns(CLOCK_THREAD) - w0;
+        let walker_ns = sys::thread_ns() - w0;
         let wall_s = t0.elapsed().as_secs_f64();
         let frames = self.retire();
-        let other_ns = (cpu_ns(CLOCK_PROCESS) - p0).saturating_sub(cpu_ns(CLOCK_THREAD) - w0);
+        let other_ns = (sys::process_ns() - p0).saturating_sub(sys::thread_ns() - w0);
         LoopStats {
             frames,
             presents,
@@ -653,15 +610,41 @@ impl Replay {
     }
 }
 
-fn frame_sink(seen: Arc<Mutex<Seen>>, png_dir: Option<PathBuf>, reference: Option<PathBuf>) {
+/// The frames of `--hashes-out` files, and their hashes.
+type Usual = Arc<HashSet<(usize, u64)>>;
+
+/// Each line's first and last word: the frame's number and its hash.
+fn usual(text: &str) -> Usual {
+    let frame = |l: &str| {
+        let mut words = l.split_whitespace();
+        let n = words.next()?.parse().ok()?;
+        Some((n, u64::from_str_radix(words.last()?, 16).ok()?))
+    };
+    Arc::new(text.lines().filter_map(frame).collect())
+}
+
+fn frame_sink(
+    seen: Arc<Mutex<Seen>>,
+    png_dir: Option<PathBuf>,
+    usual: Option<Usual>,
+    reference: Option<PathBuf>,
+) {
     capture::set_frame_sink(Some(Box::new(move |f: &FrameView| {
         let Ok(mut s) = seen.lock() else { return };
         let i = s.hashes.len();
-        s.hashes
-            .push((f.w, f.h, capture::frame_hash(f.rgba, f.w, f.h, f.pitch)));
+        let hash = capture::frame_hash(f.rgba, f.w, f.h, f.pitch);
+        s.hashes.push((f.w, f.h, hash));
         let name = format!("frame_{i:04}.png");
+        // An odd one is named by its hash: the same one again is the same file.
+        let saved = match &usual {
+            None => Some(name.clone()),
+            Some(u) if u.contains(&(i, hash)) => None,
+            Some(_) => Some(format!("frame_{i:04}.{hash:016x}.png")),
+        };
         if let Some(d) = &png_dir
-            && let Err(e) = png::write(&d.join(&name), f.rgba, f.w, f.h, f.pitch)
+            && let Some(to) = saved.map(|n| d.join(n))
+            && (usual.is_none() || !to.exists())
+            && let Err(e) = png::write(&to, f.rgba, f.w, f.h, f.pitch)
         {
             s.errors.push(format!("{name}: {e}"));
         }
@@ -814,9 +797,10 @@ fn real_main(o: &Opts) -> Result<i32, String> {
     let e = |x: std::io::Error| x.to_string();
     let meta = capfile::read_meta(&o.dir).map_err(e)?;
     let live = capfile::read_frames(&o.dir).map_err(e)?;
-    let base = capfile::parse_base(map_file(&o.dir.join("base.bin")).map_err(e)?).map_err(e)?;
+    let base =
+        capfile::parse_base(sys::map_file(&o.dir.join("base.bin")).map_err(e)?).map_err(e)?;
     let events =
-        capfile::parse_events(map_file(&o.dir.join("events.bin")).map_err(e)?).map_err(e)?;
+        capfile::parse_events(sys::map_file(&o.dir.join("events.bin")).map_err(e)?).map_err(e)?;
 
     let tmp = std::env::temp_dir().join(format!("rsx-gpu-replay-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).map_err(e)?;
@@ -884,25 +868,9 @@ fn real_main(o: &Opts) -> Result<i32, String> {
         .map(|(a, b)| (a as u32, (b.min(1 << 32) - a) as u32))
         .collect();
 
-    // SAFETY: an anonymous 4 GiB reservation, touched only where the capture writes.
-    let g = unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            1 << 32,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANON | MAP_NORESERVE,
-            -1,
-            0,
-        )
-    };
-    if g as isize == -1 {
-        return Err(format!(
-            "4 GiB guest space: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    let guest = sys::guest_space().map_err(|e| format!("4 GiB guest space: {e}"))?;
     // SAFETY: set once, before any C code reads it.
-    unsafe { vm_base = g.cast() };
+    unsafe { vm_base = guest };
     // Frame k's params: the record before its present.
     let mut frame_fx = Vec::new();
     let mut pending = None;
@@ -917,13 +885,14 @@ fn real_main(o: &Opts) -> Result<i32, String> {
         frame_fx.clear();
     }
     let r = Replay {
+        window: o.window,
         pace: if o.pace > 0.0 {
             std::time::Duration::from_secs_f64(1.0 / o.pace)
         } else {
             std::time::Duration::ZERO
         },
         ops,
-        guest: g.cast(),
+        guest,
         base,
         events,
         frame_fx,
@@ -966,6 +935,13 @@ fn real_main(o: &Opts) -> Result<i32, String> {
         };
         perihelion_runtime::rsx::fx_half::set_programs(&read(0)?, &read(1)?);
         perihelion_runtime::rsx::fx_half::set_frame(true);
+    }
+    // `rsx::motion`'s program, beside the ones that read its image.
+    if let Some(f) = o.ps_dir.as_ref().map(|d| d.join("motion.hlsl"))
+        && f.is_file()
+    {
+        let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        perihelion_runtime::rsx::motion::set_program(&text);
     }
     if let Some(p) = &o.draw_log {
         draw_log::install(p)?;
@@ -1113,6 +1089,10 @@ fn real_main(o: &Opts) -> Result<i32, String> {
         i32::from(bad != 0)
     };
     let mut first_hashes: Vec<(u32, u32, u64)> = Vec::new();
+    let odd = match &o.usual {
+        Some(p) => Some(usual(&std::fs::read_to_string(p).map_err(e)?)),
+        None => None,
+    };
     // Loop 2 is where the hashes are compared and written, so a baseline to check or write
     // runs it too, --no-hash or not.
     if o.hash
@@ -1122,7 +1102,12 @@ fn real_main(o: &Opts) -> Result<i32, String> {
         || o.hashes_against.is_some()
     {
         let seen = Arc::new(Mutex::new(Seen::default()));
-        frame_sink(seen.clone(), o.png.clone(), o.reference.clone());
+        frame_sink(
+            seen.clone(),
+            o.png.clone(),
+            odd.clone(),
+            o.reference.clone(),
+        );
         let s = r.run();
         capture::set_frame_sink(None);
         println!("{}", describe("loop 2 (reads every frame back)", &s));
@@ -1140,7 +1125,8 @@ fn real_main(o: &Opts) -> Result<i32, String> {
     for i in 0..o.loops {
         let seen = Arc::new(Mutex::new(Seen::default()));
         if o.hash_all {
-            frame_sink(seen.clone(), None, None);
+            let dir = o.png.clone().filter(|_| odd.is_some());
+            frame_sink(seen.clone(), dir, odd.clone(), None);
         }
         let s = r.run();
         capture::set_frame_sink(None);

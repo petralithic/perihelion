@@ -2,7 +2,7 @@
 //! (Select held, Quit or Restart picked in the game's own menus), the Saves page's clipboard and
 //! keyboard, and the `APH_UI_FILE` test script's keys, buttons, text and screenshots.
 
-use std::ffi::{c_char, c_int, c_uint};
+use std::ffi::c_uint;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -123,17 +123,22 @@ fn press(s: &Script) -> Option<Event> {
             let (kind, n) = n
                 .strip_prefix('-')
                 .map_or((ev::KEYDOWN, n.as_str()), |n| (ev::KEYUP, n));
-            KEYS.iter().find(|k| k.0 == n).map(|&(_, k)| {
-                let mut e = Event::new(kind);
-                e.set_key(k);
-                e
-            })
+            KEYS.iter()
+                .find(|k| k.0.eq_ignore_ascii_case(n))
+                .map(|&(_, k)| {
+                    let mut e = Event::new(kind);
+                    e.set_key(k);
+                    e
+                })
         }
-        Script::Pad(n) => PADS.iter().find(|p| p.0 == n).map(|&(_, b)| {
-            let mut e = Event::new(ev::PADBUTTONDOWN);
-            e.set_pad_button(-1, b);
-            e
-        }),
+        Script::Pad(n) => PADS
+            .iter()
+            .find(|p| p.0.eq_ignore_ascii_case(n))
+            .map(|&(_, b)| {
+                let mut e = Event::new(ev::PADBUTTONDOWN);
+                e.set_pad_button(-1, b);
+                e
+            }),
         Script::Text(t) => {
             let mut e = Event::new(ev::TEXTINPUT);
             e.set_text(t);
@@ -196,7 +201,11 @@ pub fn poll() {
             Some(sc) => crate::host_input::hold(sc, ms),
             None => eprintln!("[ui script] hold: unknown key \"{name}\""),
         },
-        Script::Key(_) | Script::Pad(_) | Script::Text(_) => {}
+        // press() knew no such key or button: said, or a test goes on as if it had worked.
+        Script::Key(n) => eprintln!("[ui script] key: unknown key \"{n}\""),
+        Script::Pad(n) => eprintln!("[ui script] pad: unknown button \"{n}\""),
+        Script::Unknown(line) => eprintln!("[ui script] not understood: {line}"),
+        Script::Text(_) => {}
     }
 }
 
@@ -206,18 +215,6 @@ pub extern "C" fn rsx_host_ui_poll_script() {
     if sdl::present() {
         poll();
     }
-}
-
-/// `int rsx_host_ui_take_shot(char* out, int n)`: [`take_shot`] into `out`; 1 when there is one.
-///
-/// # Safety
-/// `out` is null or `n` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_host_ui_take_shot(out: *mut c_char, n: c_int) -> c_int {
-    let Some(p) = take_shot() else { return 0 };
-    // SAFETY: as the caller promises.
-    unsafe { crate::host_rows::put(&p, out, usize::try_from(n).unwrap_or(0)) };
-    1
 }
 
 /// `void rsx_host_ui_request_menu(void)`: open the menu at the next pump (Select held).

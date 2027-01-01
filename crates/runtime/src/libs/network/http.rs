@@ -29,6 +29,8 @@ use std::time::Duration;
 use crate::hle::{CELL_OK, err, guest};
 use crate::libs::rc;
 
+pub mod settings;
+
 const NOT_INITIALIZED: i32 = err(0x8071_0101);
 const ALREADY_INITIALIZED: i32 = err(0x8071_0102);
 const NO_MEMORY: i32 = err(0x8071_0103);
@@ -411,6 +413,7 @@ pub fn cellHttpCreateClient(id: u32) -> i32 {
             .position(Option::is_none)
             .ok_or(NO_MEMORY)?;
         s.clients[i] = Some(TIMEOUTS);
+        settings::forget(i);
         guest::w32(id, i as u32);
         Ok(())
     }))
@@ -488,7 +491,7 @@ pub fn cellHttpCreateTransaction(id: u32, client_id: u32, method: u32, uri: u32)
             host: field(4, "unknown"),
             port,
             path,
-            headers: Vec::new(),
+            headers: settings::headers(client_id),
             content_length: None,
         };
         s.transactions[i] = Some(Arc::new(Transaction {

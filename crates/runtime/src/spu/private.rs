@@ -12,7 +12,14 @@
 //! (mailboxes, signals, a wait on an event that can't come) stops the run with a reason.
 //! [`Private`] owns a runtime context (ps3recomp's `spu_context`) wired to a `Channels`.
 
+use std::ptr::{null, null_mut};
+
 use super::ls::LS_SIZE;
+use super::mfc::{MfcEngine, SpuCtx};
+use super::run::{SpuFn, spu_private_call};
+
+/// `SPU_STATUS_RUNNING`.
+const RUNNING: u32 = 1;
 
 /// Where a private context's DMA goes. EAs are guest addresses.
 pub trait Memory {
@@ -322,12 +329,7 @@ pub struct Private<M: Memory> {
 pub(crate) mod ffi {
     use std::ffi::{c_int, c_void};
 
-    #[repr(C)]
-    pub struct Ctx {
-        _private: [u8; 0],
-    }
-
-    pub type Fn = unsafe extern "C" fn(*mut Ctx);
+    pub use crate::spu::mfc::SpuCtx as Ctx;
 
     #[repr(C)]
     pub struct Override {
@@ -335,19 +337,64 @@ pub(crate) mod ffi {
         pub rdch: unsafe extern "C" fn(*mut c_void, *mut Ctx, u32, *mut u32) -> c_int,
         pub rchcnt: unsafe extern "C" fn(*mut c_void, *mut Ctx, u32, *mut u32) -> c_int,
     }
+}
 
-    unsafe extern "C" {
-        pub fn spu_private_size() -> usize;
-        pub fn spu_private_ls(ctx: *mut Ctx) -> *mut u8;
-        pub fn spu_private_gpr(ctx: *mut Ctx) -> *mut u32;
-        pub fn spu_private_mfc(ctx: *const Ctx, out: *mut [u32; 5]);
-        pub fn spu_private_init(
-            ctx: *mut Ctx,
-            src: *const Ctx,
-            ov: *const Override,
-            user: *mut c_void,
-        );
-        pub fn spu_private_call(ctx: *mut Ctx, f: Fn) -> c_int;
+/// Sets up `ctx` as a fresh context of the runtime's own channels, for a harness that drives it.
+///
+/// # Safety
+/// `ctx` is writable.
+pub unsafe fn fresh(ctx: *mut SpuCtx) {
+    // SAFETY: the caller's.
+    unsafe { init(ctx, null(), null(), null_mut()) }
+}
+
+/// Sets up `ctx` as a private context: a copy of `src` (its registers, local store, image and
+/// overlay state) or, without one, a fresh one. Either way it has none of the runtime's records of
+/// a running context, and `ov` answers its channels with `user`; without `ov` they are the
+/// runtime's own.
+///
+/// # Safety
+/// `ctx` is writable, and `src` null or a live context that nothing changes during the copy. `ov`
+/// and what `user` stands for outlive the context.
+unsafe fn init(
+    ctx: *mut SpuCtx,
+    src: *const SpuCtx,
+    ov: *const ffi::Override,
+    user: *mut std::ffi::c_void,
+) {
+    // SAFETY: the caller's; every field of a context is valid as zeroes.
+    unsafe {
+        if src.is_null() {
+            ctx.write_bytes(0, 1);
+        } else {
+            ctx.copy_from_nonoverlapping(src, 1);
+            let own = (&raw const (*src).ls_store).cast();
+            if !std::ptr::eq((*src).ls, own) {
+                (&raw mut (*ctx).ls_store)
+                    .cast::<u8>()
+                    .copy_from_nonoverlapping((*src).ls, LS_SIZE);
+            }
+        }
+        let c = &mut *ctx;
+        c.ls = (&raw mut c.ls_store).cast();
+        c.status = RUNNING;
+        c.stop_request = 0;
+        c.coh_listed = 0;
+        c.tramp_fn = None;
+        c.recent = null_mut();
+        c.mfc = MfcEngine::new();
+        c.int_enable = 0;
+        c.irq_frame = null_mut();
+        c.irq_saved = 0;
+        *c.event_status.get_mut() = 0;
+        *c.resv_valid.get_mut() = 0;
+        c.parked.mask = 0;
+        c.parked.stat = 0;
+        c.host_depth = 0;
+        c.drain_ret_pc = 0;
+        c.drain_ret_sp = 0;
+        c.chan_override = ov.cast();
+        c.chan_user = user;
     }
 }
 
@@ -361,11 +408,9 @@ impl<M: Memory> Private<M> {
     /// # Safety
     /// `src` is null or a live `spu_context` no other thread changes during the copy.
     pub unsafe fn new(src: *const std::ffi::c_void, mem: M) -> Self {
-        // SAFETY: a plain size query.
-        let size = unsafe { ffi::spu_private_size() };
-        let layout = std::alloc::Layout::from_size_align(size, 128).unwrap();
-        // SAFETY: a non-zero size; spu_private_init fills every byte.
-        let ctx = unsafe { std::alloc::alloc(layout) } as *mut ffi::Ctx;
+        let layout = std::alloc::Layout::new::<SpuCtx>().align_to(128).unwrap();
+        // SAFETY: a non-zero size; `init` fills every byte.
+        let ctx = unsafe { std::alloc::alloc(layout) }.cast::<SpuCtx>();
         assert!(!ctx.is_null(), "out of memory for a private SPU context");
         let ov = std::ptr::NonNull::from(Box::leak(Box::new(ffi::Override {
             wrch: wrch::<M>,
@@ -377,13 +422,8 @@ impl<M: Memory> Private<M> {
         // allocations owned by self until drop, so their addresses stay put for the
         // context's life.
         unsafe {
-            ffi::spu_private_init(
-                ctx,
-                src as *const ffi::Ctx,
-                ov.as_ptr(),
-                chans.as_ptr() as *mut std::ffi::c_void,
-            )
-        };
+            init(ctx, src.cast(), ov.as_ptr(), chans.as_ptr().cast());
+        }
         Self {
             ctx,
             layout,
@@ -395,13 +435,13 @@ impl<M: Memory> Private<M> {
     /// The context's local store.
     pub fn ls(&mut self) -> &mut [u8; LS_SIZE] {
         // SAFETY: the context's own local store, LS_SIZE bytes, borrowed through self.
-        unsafe { &mut *(ffi::spu_private_ls(self.ctx) as *mut [u8; LS_SIZE]) }
+        unsafe { &mut *(*self.ctx).ls.cast::<[u8; LS_SIZE]>() }
     }
 
     /// The context's registers, four words each.
     pub fn gpr(&mut self) -> &mut [[u32; 4]; 128] {
         // SAFETY: the context's 128 registers, borrowed through self.
-        unsafe { &mut *(ffi::spu_private_gpr(self.ctx) as *mut [[u32; 4]; 128]) }
+        unsafe { &mut (*self.ctx).gpr }
     }
 
     pub fn channels(&mut self) -> &mut Channels<M> {
@@ -419,10 +459,10 @@ impl<M: Memory> Private<M> {
         let chans = self.chans.as_ptr();
         // SAFETY: owned by self; no callback runs outside spu_private_call.
         unsafe { (*chans).stop = None };
-        // SAFETY: the caller's contract; the halt lands back in spu_private_call (C frames
-        // only), never across this Rust frame.
+        // SAFETY: the caller's contract; the halt lands back in spu_private_call,
+        // never across this frame.
         let halted =
-            unsafe { ffi::spu_private_call(self.ctx, std::mem::transmute::<LiftedFn, ffi::Fn>(f)) };
+            unsafe { spu_private_call(self.ctx, std::mem::transmute::<LiftedFn, SpuFn>(f)) };
         // SAFETY: as above; the run is over.
         let why = unsafe { (*chans).stop.take() };
         match (halted, why) {
@@ -455,19 +495,17 @@ unsafe fn parts<'a, M>(
     user: *mut std::ffi::c_void,
     ctx: *mut ffi::Ctx,
 ) -> (&'a mut Channels<M>, &'a mut [u8; LS_SIZE], Params) {
-    let mut p = [0u32; 5];
     // SAFETY: the caller's contract.
     unsafe {
-        ffi::spu_private_mfc(ctx, &mut p);
         (
             &mut *(user as *mut Channels<M>),
-            &mut *(ffi::spu_private_ls(ctx) as *mut [u8; LS_SIZE]),
+            &mut *(*ctx).ls.cast::<[u8; LS_SIZE]>(),
             Params {
-                lsa: p[0],
-                eal: p[1],
-                size: p[2],
-                tag: p[3],
-                tag_mask: p[4],
+                lsa: (*ctx).mfc_lsa,
+                eal: (*ctx).mfc_eal,
+                size: (*ctx).mfc_size,
+                tag: (*ctx).mfc_tag,
+                tag_mask: (*ctx).mfc_tag_mask,
             },
         )
     }

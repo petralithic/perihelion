@@ -57,14 +57,15 @@ pub enum Role {
 
 /// The role of a thread named `name` by `ps3_thread_name`.
 pub fn role_of(name: &str) -> Role {
-    const CRITICAL: [&str; 3] = ["ppu main", "rsx walker", "rsx backend"];
-    const WORKER_PREFIXES: [&str; 6] = [
+    const CRITICAL: [&str; 4] = ["ppu main", "rsx walker", "rsx geometry", "rsx backend"];
+    const WORKER_PREFIXES: [&str; 7] = [
         "spurs pm",
         "spurs kernel",
         "spurs jc",
         "spu ",
         "spu-hle ",
         "spu job",
+        "pool ",
     ];
     // "shader compile ..." (the compile and pre-warm workers: prewarm N, prewarm list,
     // build N, prepare) falls under "shader ".

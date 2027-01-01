@@ -11,8 +11,8 @@ use super::{
     M_RESTART_INDEX, M_RESTART_INDEX_ENABLE, M_RT_ENABLE, M_RT_FORMAT, M_RT_HORIZ, M_RT_VERT,
     M_TEX_OFFSET, M_TEX_SIZE1, M_VB_ELEMENT_BASE, M_VERTEX_DATA_BASE, M_VERTEX_TEXTURE,
     M_VIEWPORT_HORIZ, M_VIEWPORT_SCALE, M_VIEWPORT_TRANSLATE, M_VIEWPORT_VERT, M_VP_START_FROM_ID,
-    M_VTXBUF_OFFSET, M_VTXFMT, M_ZETA_OFFSET, M_ZETA_PITCH, MAIN, NUM_ATTR, NUM_TEXTURES,
-    NUM_VERTEX_TEXTURES, Rsx, Sink,
+    M_VTXBUF_OFFSET, M_VTXFMT, M_WINDOW_OFFSET, M_ZETA_OFFSET, M_ZETA_PITCH, MAIN, NUM_ATTR,
+    NUM_TEXTURES, NUM_VERTEX_TEXTURES, Rsx, Sink,
 };
 
 const fn location(dma: u32) -> u32 {
@@ -80,7 +80,7 @@ pub struct IndexArray {
 
 /// `rsx_dsp_texture`.
 #[repr(C)]
-#[derive(Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Texture {
     pub enabled: u32,
     pub offset: u32,
@@ -121,7 +121,29 @@ pub struct VertexTexture {
     pub border_color: u32,
 }
 
+impl Surface {
+    /// How far a pass reaches, in pixels: the clip's far corner, as its near one need not be the
+    /// surface's. 0 for a side that has none.
+    ///
+    /// Quest for Booty and Tools of Destruction draw 704 rows into buffers of 720.
+    #[must_use]
+    pub const fn extent(&self) -> [u32; 2] {
+        const fn end(at: u32, len: u32) -> u32 {
+            if len == 0 { 0 } else { at + len }
+        }
+        [end(self.clip_x, self.clip_w), end(self.clip_y, self.clip_h)]
+    }
+}
+
 impl Rsx {
+    /// `SET_WINDOW_OFFSET`: where the window's corner is in the surface, x and y in pixels. The
+    /// viewport places vertices in the window.
+    #[must_use]
+    pub const fn window_offset(&self) -> [i16; 2] {
+        let v = self.reg(M_WINDOW_OFFSET);
+        [v as i16, (v >> 16) as i16]
+    }
+
     /// The colour field of `SURFACE_FORMAT`.
     #[must_use]
     pub const fn color_format(&self) -> u32 {
@@ -197,6 +219,16 @@ impl Rsx {
             offset: off & 0x7FFF_FFFF,
             location: off >> 31,
         }
+    }
+
+    /// The registers [`Self::texture`] reads, as they are: OFFSET to BORDER_COLOR and CONTROL3. `unit`
+    /// is one of the 16.
+    #[must_use]
+    pub fn texture_registers(&self, unit: u32) -> [u32; 9] {
+        let mut out = [self.reg(M_TEX_SIZE1 + unit * 4); 9];
+        let at = ((M_TEX_OFFSET + unit * 0x20) >> 2) as usize;
+        out[..8].copy_from_slice(&self.regs[at..at + 8]);
+        out
     }
 
     /// Fragment texture unit `unit`; all zero past the last. The offset is 31 bits (bit 31 is

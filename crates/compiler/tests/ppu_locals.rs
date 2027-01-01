@@ -460,3 +460,33 @@ fn exact_locals_match_the_lifters_code() {
     assert!(ps3recomp().exists());
     assert_eq!(mismatches("ppu_locals_exact"), "");
 }
+
+/// A function whose code runs off its end, as one does with a hook after its last return, writes
+/// its registers back inside its braces.
+#[test]
+fn running_off_the_end_stores_the_registers() {
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ppu_locals_end");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let head = "void func_00010000(ppu_context* PPU_NOALIAS ctx) {\n    PPU_MM_SNAP\n";
+    let next =
+        "void func_00011000(ppu_context* PPU_NOALIAS ctx) {\n    PPU_MM_SNAP\n    return;\n}\n";
+    for before in ["", "    if (ctx->gpr[4]) return;\n", "    return;\n"] {
+        // A load, for the locals to be worth it.
+        let set = "    ctx->gpr[29] = vm_read32(ctx->gpr[3] + 0x10);\n";
+        std::fs::write(tmp.join("ppu_recomp.h"), "").unwrap();
+        let file = tmp.join("ppu_recomp_000.cpp");
+        std::fs::write(&file, format!("{head}{before}{set}}}\n{next}")).unwrap();
+        let o = Options {
+            frames: true,
+            direct: true,
+        };
+        let s = locals::run(&tmp, o, &locals::Observed::new()).unwrap();
+        assert_eq!((s.functions, s.unparsed), (2, 0));
+        let new = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            new.contains(";\n    { ctx->gpr[29] = g29_; }\n}\nvoid func_00011000("),
+            "{new}"
+        );
+    }
+}

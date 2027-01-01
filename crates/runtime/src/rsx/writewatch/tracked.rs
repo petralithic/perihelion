@@ -12,18 +12,22 @@
 //! seen. The set is cleared every [`DECAY`] full polls (about 10 s): it follows the level and
 //! cannot grow back to the whole ranges.
 //!
+//! `RSX_WW_JOIN=N` reads neighbouring chunks in one call across up to N chunks nobody asked about,
+//! to measure whether the calls or the pages they find cost the time.
+//!
 //! A new epoch is published after its stamps. A reader on another thread than the poll's
 //! therefore either sees a write's stamp, or records an epoch the stamp will exceed; checks
 //! take no lock unless a chunk is new.
 
 use super::{
-    RANGES, SPACE, count, g_rsx_ww_demand_pulls, g_rsx_ww_heap_us, g_rsx_ww_pages,
-    g_rsx_ww_poll_us, g_rsx_ww_range_us, span, watched_range, zeroed,
+    RANGES, SPACE, WW_CALLS, WW_HEAP_CALLS, WW_HEAP_PAGES, count, g_rsx_ww_demand_pulls,
+    g_rsx_ww_heap_us, g_rsx_ww_pages, g_rsx_ww_poll_us, g_rsx_ww_range_us, span, watched_range,
+    zeroed,
 };
 use std::ffi::{c_uint, c_void};
 use std::ops::Range;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -39,8 +43,8 @@ const MOST_PAGES: usize = 0x1_0000;
 /// The system's record of writes.
 pub trait Tracker {
     /// The addresses of the pages of `[at, at + len)` written since the record was cleared,
-    /// into `out` (which has room for all of them); their number, or `None` when the memory is
-    /// not committed or not recorded. `clear` clears the record.
+    /// into `out` (which has room for all of them); their number, or `None` when some of the
+    /// memory is not recorded. `clear` clears the record.
     fn written(&self, at: usize, len: usize, clear: bool, out: &mut [usize]) -> Option<usize>;
     /// Clears the record.
     fn clear(&self, at: usize, len: usize);
@@ -109,6 +113,10 @@ pub struct Watch<T> {
     interest: Box<[AtomicBool]>,
     epoch: AtomicU32,
     polls: Mutex<Polls>,
+    /// A poll's call goes on over a gap of so many chunks.
+    join: usize,
+    /// [`DECAY`].
+    decay: u32,
 }
 
 /// Microseconds since `t`.
@@ -119,7 +127,9 @@ fn us_since(t: Instant) -> u64 {
 #[cfg(windows)]
 impl Watch<Windows> {
     pub fn start(base: *mut u8) -> Option<Self> {
-        let w = Self::new(base, Windows);
+        let join = std::env::var("RSX_WW_JOIN").ok();
+        let join = join.and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+        let w = Self::new(base, Windows, join);
         // It fails on memory that was not reserved with MEM_WRITE_WATCH.
         let mut list = vec![0; 16];
         if Windows
@@ -137,7 +147,7 @@ impl Watch<Windows> {
 }
 
 impl<T: Tracker> Watch<T> {
-    fn new(base: *mut u8, tracker: T) -> Self {
+    fn new(base: *mut u8, tracker: T, join: usize) -> Self {
         let pages = (SPACE >> PAGE_SHIFT) as usize;
         // SAFETY: zero is a valid value of every one of these.
         unsafe {
@@ -152,6 +162,8 @@ impl<T: Tracker> Watch<T> {
                     list: zeroed(MOST_PAGES),
                     full: 0,
                 }),
+                join,
+                decay: DECAY,
             }
         }
     }
@@ -160,14 +172,17 @@ impl<T: Tracker> Watch<T> {
         self.polls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the record of `pages` and stamps what was written with `epoch`.
-    fn take(&self, pages: &Range<usize>, epoch: u32, list: &mut [usize]) {
-        let mut found = 0;
+    /// Takes the record of `pages` and stamps what was written with `epoch`. False when the
+    /// system had none for some of them.
+    fn take(&self, pages: &Range<usize>, epoch: u32, list: &mut [usize]) -> bool {
+        let (mut found, mut calls, mut all) = (0, 0, true);
         for start in pages.clone().step_by(list.len()) {
             let n = list.len().min(pages.end - start);
             let at = self.base + (start << PAGE_SHIFT);
-            // Not committed there, or not recorded: nothing to report.
+            calls += 1;
+            // Not recorded there: nothing to report.
             let Some(n) = self.tracker.written(at, n << PAGE_SHIFT, true, list) else {
+                all = false;
                 continue;
             };
             for &a in &list[..n] {
@@ -178,24 +193,42 @@ impl<T: Tracker> Watch<T> {
             found += n;
         }
         count(&g_rsx_ww_pages, found as u64);
+        count(&WW_CALLS, calls);
+        all
+    }
+
+    /// The runs of chunks the polls walk within `chunks`, each going on over up to `gap` others.
+    fn runs(&self, chunks: Range<usize>, gap: usize) -> impl Iterator<Item = Range<usize>> {
+        let walked = |c: &usize| self.interest[*c].load(Relaxed);
+        let mut c = chunks.start;
+        std::iter::from_fn(move || {
+            let start = (c..chunks.end).find(walked)?;
+            let mut end = start + 1;
+            while let Some(next) = (end..chunks.end.min(end + gap + 1)).find(walked) {
+                end = next + 1;
+            }
+            c = end;
+            Some(start..end)
+        })
     }
 
     pub fn poll(&self, ranges: usize) {
         let t0 = Instant::now();
         let mut polls = self.lock();
         let epoch = self.epoch.load(Relaxed) + 1;
+        let now = |c: &AtomicU64| c.load(Relaxed);
+        let (calls, pages) = (now(&WW_CALLS), now(&g_rsx_ww_pages));
         for (&(ea, size), us) in RANGES[..ranges].iter().zip(&g_rsx_ww_range_us) {
             let t = Instant::now();
-            let (mut c, last) = span(u64::from(ea), u64::from(ea) + u64::from(size), CHUNK_SHIFT);
-            while c <= last {
-                let n = self.interest[c..=last]
-                    .iter()
-                    .take_while(|i| i.load(Relaxed))
-                    .count();
-                if n != 0 {
-                    self.take(&chunk_pages(c..c + n), epoch, &mut polls.list);
+            let (c0, c1) = span(u64::from(ea), u64::from(ea) + u64::from(size), CHUNK_SHIFT);
+            for run in self.runs(c0..c1 + 1, self.join) {
+                // Memory without a record in a gap, such as another reservation, fails the call for its
+                // neighbours too. Pages only reserved do not.
+                if !self.take(&chunk_pages(run.clone()), epoch, &mut polls.list) && self.join != 0 {
+                    for alone in self.runs(run, 0) {
+                        self.take(&chunk_pages(alone), epoch, &mut polls.list);
+                    }
                 }
-                c += n + 1;
             }
             if ranges > 1 {
                 count(us, us_since(t));
@@ -204,7 +237,7 @@ impl<T: Tracker> Watch<T> {
         self.epoch.store(epoch, Release);
         if ranges > 1 {
             polls.full += 1;
-            if polls.full == DECAY {
+            if polls.full >= self.decay {
                 polls.full = 0;
                 self.interest.iter().for_each(|i| i.store(false, Relaxed));
             }
@@ -214,6 +247,8 @@ impl<T: Tracker> Watch<T> {
         count(&g_rsx_ww_poll_us, us);
         if ranges == 1 {
             count(&g_rsx_ww_heap_us, us);
+            count(&WW_HEAP_CALLS, now(&WW_CALLS).wrapping_sub(calls));
+            count(&WW_HEAP_PAGES, now(&g_rsx_ww_pages).wrapping_sub(pages));
         }
     }
 
@@ -297,6 +332,16 @@ impl<T: Tracker> Watch<T> {
         }
     }
 
+    /// Stamps the pages' record under a new epoch.
+    pub fn written_now(&self, host: *const c_void, len: c_uint) {
+        if let Some(pages) = self.pages(host, len) {
+            let mut polls = self.lock();
+            let epoch = self.epoch.load(Relaxed) + 1;
+            self.take(&pages, epoch, &mut polls.list);
+            self.epoch.store(epoch, Release);
+        }
+    }
+
     /// The system records every writer, the kernel included.
     #[allow(clippy::unused_self, reason = "the other hosts' interface")]
     pub const fn host_write(&self, _: *const c_void, _: usize) {}
@@ -332,6 +377,8 @@ mod tests {
         dirty: RefCell<BTreeSet<usize>>,
         /// Runs once inside the next `written` that finds something, after it cleared the record.
         inside: Cell<Option<Inside>>,
+        /// A page without a record: a call over it fails.
+        hole: Cell<Option<usize>>,
         watch: Cell<Option<&'static Watch<Self>>>,
     }
 
@@ -342,6 +389,9 @@ mod tests {
 
     impl Tracker for Fake {
         fn written(&self, at: usize, len: usize, clear: bool, out: &mut [usize]) -> Option<usize> {
+            if self.hole.get().is_some_and(|h| (at..at + len).contains(&h)) {
+                return None;
+            }
             let found: Vec<_> = self.dirty.borrow().range(at..at + len).copied().collect();
             assert!(found.len() <= out.len());
             out[..found.len()].copy_from_slice(&found);
@@ -365,7 +415,11 @@ mod tests {
     }
 
     fn watch() -> &'static Watch<Fake> {
-        let w = Box::leak(Box::new(Watch::new(BASE as *mut u8, Fake::default())));
+        joining(0)
+    }
+
+    fn joining(gap: usize) -> &'static Watch<Fake> {
+        let w = Box::leak(Box::new(Watch::new(BASE as *mut u8, Fake::default(), gap)));
         w.tracker.watch.set(Some(w));
         w
     }
@@ -409,6 +463,47 @@ mod tests {
         assert!(!w.written_since(q, 64, e));
         w.poll(3);
         assert!(w.written_since(q, 64, e));
+    }
+
+    #[test]
+    fn joined_chunks_lose_no_write() {
+        for (gap, runs) in [(0, 3), (1, 2), (2, 1)] {
+            let w = joining(gap);
+            // Two chunks with one between them, and one after two more.
+            let at = [0x2000_0000, 0x2020_0000, 0x2050_0000];
+            for ea in at {
+                w.written_since(host(ea), 64, 0);
+            }
+            assert_eq!(w.runs(0x200..0x300, gap).count(), runs);
+            for hole in [None, Some(BASE + 0x2010_8000)] {
+                w.tracker.hole.set(hole);
+                let e = w.epoch();
+                let between = 0x2010_0000;
+                for ea in at.into_iter().chain([between]) {
+                    w.put(ea);
+                }
+                w.poll(1);
+                assert!(at.iter().all(|&ea| w.written_since(host(ea), 64, e)));
+                // Nobody has asked about this one: its first check sees the write all the same.
+                if hole.is_some() {
+                    w.tracker.hole.set(None);
+                    assert!(w.written_since(host(between), 64, e));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_is_seen_before_the_next_poll() {
+        let w = watch();
+        let (ea, p) = (0xC000_0000, host(0xC000_0000));
+        w.written_since(p, 0x3000, 0);
+        let e = w.epoch();
+        w.put(ea);
+        assert!(!w.written_since(p, 64, e));
+        w.written_now(p, 64);
+        assert!(w.written_since(p, 64, e) && !w.written_since(host(ea + 0x1000), 64, e));
+        assert!(!w.written_since(p, 64, w.epoch()));
     }
 
     #[test]
@@ -472,17 +567,104 @@ mod tests {
         assert!(w.written_since(p, 64, KEPT.load(Relaxed)));
     }
 
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(at: *mut c_void, len: usize, kind: u32, protect: u32) -> *mut c_void;
+        fn VirtualFree(at: *mut c_void, len: usize, kind: u32) -> i32;
+    }
+    #[cfg(windows)]
+    const RESERVE: u32 = 0x2000;
+    #[cfg(windows)]
+    const RESERVE_WATCHED: u32 = RESERVE | 0x0020_0000;
+    #[cfg(windows)]
+    const COMMIT: u32 = 0x1000;
+    #[cfg(windows)]
+    const READWRITE: u32 = 4;
+
+    /// Two chunks polled in one call over a gap: of pages only reserved, which the system takes, and
+    /// of a reservation without a record, which it refuses.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_reports_writes_around_a_gap() {
+        const RELEASE: u32 = 0x8000;
+        const GAP: usize = 0x2010_0000;
+        const AFTER: usize = 0x2020_0000;
+        let parts = |cuts: &[(usize, usize, u32)]| {
+            // Another thread may take the address between the two steps: then again.
+            (0..16).find_map(|_| {
+                // SAFETY: fresh reservations, of which nothing is used yet.
+                unsafe {
+                    let base = VirtualAlloc(std::ptr::null_mut(), 1 << 32, RESERVE, READWRITE);
+                    assert!(!base.is_null());
+                    assert_ne!(VirtualFree(base, 0, RELEASE), 0);
+                    let base = base.cast::<u8>();
+                    cuts.iter()
+                        .all(|&(at, len, kind)| {
+                            !VirtualAlloc(base.add(at).cast(), len, kind, READWRITE).is_null()
+                        })
+                        .then_some(base)
+                }
+            })
+        };
+        let whole = [(0, 1 << 32, RESERVE_WATCHED)];
+        let split = [
+            (0, GAP, RESERVE_WATCHED),
+            (GAP, AFTER - GAP, RESERVE),
+            (AFTER, (1 << 32) - AFTER, RESERVE_WATCHED),
+        ];
+        for (cuts, refused) in [(&whole[..], false), (&split[..], true)] {
+            let base = parts(cuts).expect("room for the guest space");
+            let at = [0x2000_0000, AFTER];
+            // SAFETY: only committed parts are written.
+            unsafe {
+                for ea in at {
+                    let p = VirtualAlloc(base.add(ea).cast(), 0x1_0000, COMMIT, READWRITE);
+                    assert!(!p.is_null());
+                }
+                let all = Windows.written(base as usize + at[0], 3 << 20, false, &mut [0; 768]);
+                assert_eq!(all.is_none(), refused);
+                let w = Watch::new(base, Windows, 1);
+                for ea in at {
+                    w.written_since(base.add(ea).cast(), 0x8000, 0);
+                }
+                assert_eq!(w.runs(0x200..0x300, 1).count(), 1);
+                let e = w.epoch();
+                for ea in at {
+                    base.add(ea + 0x3000).write_volatile(1);
+                }
+                w.poll(1);
+                for ea in at {
+                    assert!(w.written_since(base.add(ea).cast(), 0x8000, e));
+                    assert!(!w.written_since(base.add(ea).cast(), 0x3000, e));
+                }
+            }
+        }
+    }
+
+    /// What the geometry thread relies on, with the system's record.
+    #[cfg(windows)]
+    #[test]
+    fn copies_by_the_epoch_before_them_stay_true() {
+        // SAFETY: a fresh reservation, of which only the committed part is used.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null_mut(), 1 << 32, RESERVE_WATCHED, READWRITE);
+            assert!(!base.is_null());
+            let base = base.cast::<u8>();
+            let p = base.add(0x2000_0000);
+            assert!(!VirtualAlloc(p.cast(), 0x10_0000, COMMIT, READWRITE).is_null());
+            let mut w = Watch::start(base).unwrap();
+            // Once as the game has it, once with the chunks dropped from the polls all the time.
+            super::super::copies_stay_true(&w, p);
+            w.decay = 3;
+            super::super::copies_stay_true(&w, p);
+        }
+    }
+
     /// The system's own record, over guest memory reserved as the hosts reserve it.
     #[cfg(windows)]
     #[test]
     fn the_system_reports_real_writes() {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn VirtualAlloc(at: *mut c_void, len: usize, kind: u32, protect: u32) -> *mut c_void;
-        }
-        const RESERVE_WATCHED: u32 = 0x2000 | 0x0020_0000;
-        const COMMIT: u32 = 0x1000;
-        const READWRITE: u32 = 4;
         // SAFETY: a fresh reservation, of which only committed parts are written.
         unsafe {
             let base = VirtualAlloc(std::ptr::null_mut(), 1 << 32, RESERVE_WATCHED, READWRITE);

@@ -32,12 +32,12 @@ static int evq_receive(ev_queue* q, ev_t* out) {     /* blocking-style pop */
 #include "main_memory.h"
 static ev_queue g_spu_evq;   /* event queue connected to the SPU (group id 7) */
 
-u128 spu_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
-uint32_t spu_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
+u128 program_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
+uint32_t program_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
 
-/* Lifted MFC parameter writes go through this spu_wrch, not inline into ctx. */
-int g_spu_chhist_wr = 1;
-void spu_wrch(spu_context* ctx, uint32_t channel, u128 value) {
+/* Lifted MFC parameter writes go through program_wrch, not inline into ctx. */
+int g_program_chhist_wr = 1;
+void program_wrch(spu_context* ctx, uint32_t channel, u128 value) {
     if (channel == SPU_WrOutIntrMbox) {
         /* SPU raised a completion interrupt -> deliver as a thread-group event
          * to the connected queue (the runtime does this via
@@ -45,12 +45,12 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value) {
         evq_push(&g_spu_evq, EV_SOURCE_SPU_GROUP, value._u32[0], 0, 0);
         return;
     }
-    mfc_channel_write(&g_mfc, ctx, channel, value._u32[0]);   /* MFC -> DMA */
+    spu_wrch(ctx, channel, value);   /* MFC -> DMA */
 }
-void spu_indirect_branch(spu_context* ctx) {
+void program_indirect_branch(spu_context* ctx) {
     (void)ctx; fprintf(stderr, "FAIL: unexpected indirect branch\n");
 }
-void spu_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr; (void)fn; }
+void program_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr; (void)fn; }
 
 static uint32_t be32(const uint8_t* p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -58,15 +58,14 @@ static uint32_t be32(const uint8_t* p) {
 }
 
 /* stop/halt hooks required by current lifter output */
-void spu_stop(spu_context* ctx) { (void)ctx; }
-void spu_halt(spu_context* ctx) { (void)ctx; }
+void program_stop(spu_context* ctx) { (void)ctx; }
+void program_halt(spu_context* ctx) { (void)ctx; }
 
 int main(void) {
     memset(g_mem, 0, sizeof(g_mem));
 
     spu_context ctx;
     spu_context_init(&ctx, 0);
-    mfc_engine_init(&g_mfc);
 
     /* PPU side: create + connect an event queue for this SPU (the runtime does
      * sys_event_queue_create + sys_spu_thread_group_connect_event here). */

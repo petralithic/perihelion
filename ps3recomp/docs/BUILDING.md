@@ -226,22 +226,21 @@ two backends:
 
 | Backend | Source | Use |
 |---------|--------|-----|
-| Vulkan (`-DPS3RECOMP_RSX_VULKAN=ON`) | `libs/video/rsx_vulkan_backend.c` | The renderer, on every platform; MoltenVK on macOS and iOS. |
+| Vulkan (`-DPS3RECOMP_RSX_VULKAN=ON`) | Rust, `crates/runtime/src/rsx/vulkan` | The renderer, on every platform; MoltenVK on macOS and iOS. |
 | null (headless) | `crates/runtime/src/rsx/null.rs` | The command stream is executed, and nothing is drawn. |
 
 ### The Vulkan backend
 
 ```bash
-# Headers only -- Debian/Ubuntu: libvulkan-dev, Fedora: vulkan-headers
 cmake -S . -B build -G Ninja -DPS3RECOMP_RSX_VULKAN=ON
 cmake --build build
 ```
 
-`libvulkan` is loaded at run time, so building needs only the headers, which
-also keeps cross-compiling for aarch64 simple (point
-`-DPS3RECOMP_VULKAN_INCLUDE_DIR=` at them if the cross sysroot has none). Only
-Vulkan 1.0 entry points are used; it has been run on Mesa's lavapipe and on
-NVIDIA's L4T driver (Vulkan 1.2, Tegra X1).
+`libvulkan` is loaded at run time, so building needs neither the library nor its
+headers, which also keeps cross-compiling simple. The window is SDL2's, which the
+game links. On macOS the loader is `PS3RECOMP_VULKAN_LIBRARY`, or the one in
+`VULKAN_SDK`, or Homebrew's. Vulkan 1.0 is enough, except that ray queries ask for
+1.2 and Android's variable shading rates for 1.1.
 
 | Environment variable | Effect |
 |---|---|
@@ -251,9 +250,6 @@ NVIDIA's L4T driver (Vulkan 1.2, Tegra X1).
 | `PS3RECOMP_VK_WINDOW=1` | Also show frames in an SDL2 window; if it cannot, the run continues headless and says why |
 | `PS3RECOMP_VK_FULLSCREEN=1` | With a window: borderless full screen |
 | `PS3RECOMP_VK_HOLD=<sec>` | With a window: keep the last frame up for that long before exiting |
-
-| `PS3RECOMP_VK_GUEST_PROGRAMS=1` | Run the guest's own vertex/fragment programs (needs the translator, below); also makes the draw engine the default path |
-| `PS3RECOMP_RSX_ENGINE=dispatch\|vtable` | Pick the draw path explicitly -- the engine's own switch |
 | `RSX_ENG_STATS=1` | Every 120 presents: how the draws ended, where their time went, and what the geometry, texture and target caches did |
 | `RSX_HITCH=<ms>` | One line for each frame that took that long or longer: its draws, uploads, new pipelines and targets, and waits. `off` turns it off; Android has it at 50 without being asked |
 | `RSX_ENG_VERIFY=<bits>` | Check the caches against guest memory and log what differs: 1 textures, 2 geometry, 4 vertex blocks, 8 texture units a program samples with nothing bound. Slow |
@@ -264,22 +260,18 @@ NVIDIA's L4T driver (Vulkan 1.2, Tegra X1).
 #### Guest programs and the draw engine
 
 The guest's programs go through the shared decompilers to HLSL, then through
-glslang to SPIR-V (`libs/video/rsx_shader_spirv.cpp`), so they need glslang's
+glslang to SPIR-V (`crates/runtime/src/rsx/glslang.rs`), so they need glslang's
 CMake package at build time; CMake reports whether it found it
 (`Vulkan: guest programs available`). On Debian/Ubuntu that is `glslang-dev`
-plus `spirv-tools`. glslang must be built **with** SPIRV-Tools: the HLSL path
+plus `spirv-tools`, where the distribution has glslang 16.6 or later. A project
+with its own Rust library (`PS3RECOMP_RUST_LIB`) turns on `perihelion-runtime`'s
+feature `glslang` there. glslang must be built **with** SPIRV-Tools: the HLSL path
 runs its legalization passes, and a glslang without them emits different --
 possibly invalid -- SPIR-V, silently. That matters when cross-compiling glslang
 yourself: its `update_glslang_sources.py` fetches the SPIRV-Tools revision it
 expects.
 
-With guest programs on, the backend runs on the register-file draw engine
-(`rsx_draw_engine.h`): the engine owns surfaces,
-render-to-texture, MRT, depth textures, cube maps, vertex compaction and pipeline keys. Not handled yet, and logged once when
-a title reaches them: vertex-texture units, colour targets other
-than RGBA8 and RGBA16F (the FP16 HDR target), depth-only passes, stencil on the vtable path, and depth snapshots on devices
-whose depth format is neither `D32_SFLOAT` nor `D32_SFLOAT_S8_UINT`. Everything is submitted synchronously for now:
-correct first, fast later.
+The backend runs on the register-file draw engine (`rsx_draw_engine.h`): the engine owns surfaces, render-to-texture, MRT, depth textures, cube maps, vertex compaction and pipeline keys. Without glslang it does not start.
 
 ### The RSX code that is *not* in the library
 

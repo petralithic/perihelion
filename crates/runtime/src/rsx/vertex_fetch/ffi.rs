@@ -15,19 +15,6 @@ pub struct CRemap {
     state: *mut Remap,
 }
 
-/// `void rsx_vertex_layout_plan_init(rsx_vertex_layout_plan* plan, u32 input_mask)`.
-///
-/// # Safety
-///
-/// `plan` is null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_vertex_layout_plan_init(plan: *mut Layout, input_mask: u32) {
-    // SAFETY: the caller's contract.
-    if let Some(p) = unsafe { plan.as_mut() } {
-        *p = Layout::new(input_mask);
-    }
-}
-
 /// `void rsx_vertex_fetch_plan_init(rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
 /// const rsx_vertex_layout_plan* layout, rsx_vertex_guest_ptr_fn guest_ptr, void* user)`.
 ///

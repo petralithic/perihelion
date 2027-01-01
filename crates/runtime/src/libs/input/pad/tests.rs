@@ -21,6 +21,8 @@ pub struct State {
     pub rumble: Vec<(usize, u16, u16, u32)>,
     pub menu: u32,
     pub skips: u32,
+    pub touch: Option<Touch>,
+    pub toggles: crate::hold::Toggles,
 }
 
 pub struct Fake(pub Mutex<State>);
@@ -64,6 +66,18 @@ impl Host for Fake {
     }
     fn prewarm_skip(&self) {
         st().skips += 1;
+    }
+    fn camera_active(&self, _: u64) -> bool {
+        true
+    }
+    fn hold_toggles(&self, modes: u32, in_play: bool, s: &mut crate::hold::Shoulders) {
+        st().toggles.apply(modes, in_play, s);
+    }
+    fn touch_active(&self) -> bool {
+        st().touch.is_some()
+    }
+    fn touch_poll(&self, _: f32) -> Touch {
+        st().touch.unwrap_or_default()
     }
 }
 
@@ -453,6 +467,30 @@ fn select_taps_reach_the_game_and_holds_open_the_menu() {
 }
 
 #[test]
+fn select_that_opened_photo_mode_opens_nothing_more() {
+    let _g = setup(Config::default());
+    st().pads[0] = Some(pad(1 << remap::BACK));
+    open();
+    next_report();
+    read(0);
+    // Select + R3: the window thread opens photo mode, with Select still down.
+    st().capturing = true;
+    next_report();
+    read(0);
+    NOW.fetch_add(SELECT_HOLD_MS + 4, Ordering::Relaxed);
+    read(0);
+    assert_eq!(st().menu, 0, "no settings menu over it");
+    // Closed again before Select is up: no tap of it either.
+    st().capturing = false;
+    st().pads[0] = Some(pad(0));
+    next_report();
+    read(0);
+    next_report();
+    read(0);
+    assert_eq!(buttons() & ctrl::SELECT, 0);
+}
+
+#[test]
 fn prewarm_shows_a_pad_at_rest_and_circle_skips() {
     let _g = setup(Config::default());
     st().pads[0] = Some(pad(1 << 1));
@@ -751,4 +789,87 @@ fn a_cutscenes_start_is_the_cards_until_skip() {
     read(0);
     assert_eq!(buttons() & ctrl::START, ctrl::START);
     assert!(take_start_press());
+}
+
+/// The touch stick's boost on the hoverboots with R2 set to press on, press off: the game reads R2
+/// on every push, and up in between.
+#[test]
+fn a_button_the_touch_stick_holds_skips_the_toggle() {
+    let _g = setup(Config::default());
+    assert_eq!(cellPadInit(7), CELL_OK);
+    st().opts.r2_toggle = 1;
+    let r2 = |t: Touch| {
+        st().touch = Some(t);
+        next_report();
+        read(0);
+        buttons() & ctrl::R2 != 0
+    };
+    let push = Touch {
+        held: ctrl::R2,
+        ..Touch::default()
+    };
+    for n in 0..6 {
+        assert!(r2(push), "push {n}");
+        assert!(!r2(Touch::default()), "let go after push {n}");
+    }
+    // The R2 button itself still toggles.
+    let press = Touch {
+        buttons: ctrl::R2,
+        ..Touch::default()
+    };
+    assert!(r2(press) && r2(Touch::default()));
+    assert!(!r2(press) && !r2(Touch::default()));
+}
+
+/// Aim and the wrench set to toggle: on the hoverboots the same buttons drive, so they hold there,
+/// and what was on before he got on doesn't stay on.
+#[test]
+fn the_toggles_of_l2_r2_and_l1_rest_on_the_hoverboots() {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            set_hoverboots(false);
+        }
+    }
+    let _g = setup(Config::default());
+    assert_eq!(cellPadInit(7), CELL_OK);
+    let _off = Off;
+    {
+        let mut s = st();
+        s.opts.aim_toggle = 1;
+        s.opts.r2_toggle = 1;
+        s.opts.l1_toggle = 1;
+        s.opts.r1_toggle = 1;
+    }
+    let get = |down: u16| {
+        st().touch = Some(Touch {
+            buttons: down,
+            ..Touch::default()
+        });
+        next_report();
+        read(0);
+        buttons()
+    };
+    for b in [ctrl::L2, ctrl::R2, ctrl::L1] {
+        set_hoverboots(false);
+        get(b);
+        assert_eq!(get(0), b, "{b:#x} is on on foot");
+        set_hoverboots(true);
+        assert_eq!(get(0), 0, "and off as he gets on");
+        for _ in 0..3 {
+            assert_eq!(get(b), b);
+            assert_eq!(get(0), 0, "it holds");
+        }
+        // Held as he gets off: no press, so nothing turns on.
+        get(b);
+        set_hoverboots(false);
+        assert_eq!((get(b), get(0)), (0, 0));
+        // Held as he gets on: it holds at once, and lets go.
+        get(b);
+        set_hoverboots(true);
+        assert_eq!((get(b), get(0)), (b, 0));
+    }
+    // R1 fires on the boots too, as it is set.
+    get(ctrl::R1);
+    assert_eq!(get(0), ctrl::R1);
 }

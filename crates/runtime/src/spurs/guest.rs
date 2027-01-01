@@ -148,19 +148,11 @@ pub unsafe fn slice<'a>(ea: u32, len: u32) -> &'a [u8] {
 #[cfg(not(test))]
 mod c {
     unsafe extern "C" {
-        // ppu_loader.cpp: the guest stores with the coherency, write-watch and reservation work.
+        // ppu/memory.rs: the guest stores with the coherency, write-watch and reservation work.
         pub fn vm_write8(a: u64, v: u8);
         pub fn vm_write16(a: u64, v: u16);
         pub fn vm_write32(a: u64, v: u32);
         pub fn vm_write64(a: u64, v: u64);
-        // spu_coherency.c.
-        pub fn spu_lockline_lock();
-        pub fn spu_lockline_unlock();
-        pub fn spu_coh_soft_enter_impl(ea: u32, n: u32);
-        pub fn spu_coh_is_reserved(ea: u32) -> i32;
-        pub fn spu_coh_notify_write(ea: u32);
-        /// `spu_coh_bitmap.h`: a bit per line an SPU has reserved, null before the first.
-        pub static g_spu_coh_bits: *const u8;
     }
 }
 
@@ -192,14 +184,7 @@ fn lines(ea: u32, len: u32) -> impl Iterator<Item = u32> {
 }
 
 #[cfg(not(test))]
-fn line_marked(line: u32) -> bool {
-    // SAFETY: a pointer the coherence layer publishes once and never moves; the bitmap spans
-    // the 32-bit space, a bit per line.
-    unsafe {
-        let bits = std::ptr::read_volatile(&raw const c::g_spu_coh_bits);
-        !bits.is_null() && *bits.add((line >> 10) as usize) >> ((line >> 7) & 7) & 1 != 0
-    }
-}
+use crate::spu::coherency as coh;
 
 /// A block store (`vm_memcpy_to` / `vm_memset`): `f` fills the bytes, under the lock-line lock
 /// with every reserved line notified when an SPU has marked any of them.
@@ -210,20 +195,18 @@ fn block(ea: u32, len: u32, f: impl FnOnce()) {
     #[cfg(test)]
     let _ = ea;
     #[cfg(not(test))]
-    if lines(ea, len).any(line_marked) {
-        // SAFETY: the lock pairs with the unlock below; the soft lines among the bytes are
-        // shut out for the copy, and the notifications run under the lock as they expect.
-        unsafe {
-            c::spu_lockline_lock();
-            c::spu_coh_soft_enter_impl(ea, len);
-            f();
-            for l in lines(ea, len) {
-                if c::spu_coh_is_reserved(l) != 0 {
-                    c::spu_coh_notify_write(l);
-                }
+    if lines(ea, len).any(coh::is_reserved) {
+        // The soft lines among the bytes are shut out for the copy, and the notifications run
+        // under the lock as they expect.
+        coh::lock();
+        coh::spu_coh_soft_enter_impl(ea, len);
+        f();
+        for l in lines(ea, len) {
+            if coh::is_reserved(l) {
+                coh::spu_coh_notify_write(l);
             }
-            c::spu_lockline_unlock();
         }
+        coh::unlock();
         return;
     }
     f();
@@ -239,14 +222,13 @@ pub fn store(ea: u32, data: &[u8]) {
 /// [`copy`]. Looks at 64 lines at a time.
 #[cfg(not(test))]
 pub fn marked(ea: u32, len: u32) -> bool {
-    // SAFETY: as in `line_marked`.
-    let bits = unsafe { std::ptr::read_volatile(&raw const c::g_spu_coh_bits) };
+    let bits = coh::bitmap();
     if bits.is_null() || len == 0 {
         return false;
     }
     let (first, last) = (ea >> 7, ea.saturating_add(len - 1) >> 7);
     (first >> 6..=last >> 6).any(|w| {
-        // SAFETY: as in `line_marked`; these eight bytes hold the bits of 64 lines.
+        // SAFETY: the bitmap covers the 32-bit guest space; these eight bytes hold the bits of 64 lines.
         let word = unsafe { bits.cast::<[u8; 8]>().add(w as usize).read_volatile() };
         let mut word = u64::from_le_bytes(word);
         if w == first >> 6 {
@@ -281,7 +263,7 @@ pub unsafe fn copy(ea: u32, dst: *mut u8, src: *const u8, len: u32) {
             // piece has a reserved line, and the source's soft lines are shut out with it.
             unsafe {
                 if let Some(from) = from.filter(|_| marked(ea + at, n)) {
-                    c::spu_coh_soft_enter_impl(from.wrapping_add(at), n);
+                    coh::spu_coh_soft_enter_impl(from.wrapping_add(at), n);
                 }
                 std::ptr::copy(src.add(at as usize), dst.add(at as usize), n as usize);
             }
@@ -306,19 +288,17 @@ pub fn fill(ea: u32, v: u8, len: u32) {
 /// accessors: the coherent stores take the same lock, which is not recursive.
 pub fn line_locked<R>(ea: u32, f: impl FnOnce() -> R) -> R {
     #[cfg(not(test))]
-    // SAFETY: paired with the unlock below.
-    unsafe {
-        c::spu_lockline_lock();
-        c::spu_coh_soft_enter_impl(0, 0);
+    {
+        coh::lock();
+        coh::spu_coh_soft_enter_impl(0, 0);
     }
     let r = f();
     #[cfg(not(test))]
-    // SAFETY: under the lock taken above.
-    unsafe {
-        if c::spu_coh_is_reserved(ea & !127) != 0 {
-            c::spu_coh_notify_write(ea & !127);
+    {
+        if coh::is_reserved(ea & !127) {
+            coh::spu_coh_notify_write(ea & !127);
         }
-        c::spu_lockline_unlock();
+        coh::unlock();
     }
     #[cfg(test)]
     let _ = ea;
@@ -328,16 +308,10 @@ pub fn line_locked<R>(ea: u32, f: impl FnOnce() -> R) -> R {
 /// Runs `f` under the lock-line lock alone (the coherence watch list's lock).
 pub fn lockline<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(not(test))]
-    // SAFETY: paired with the unlock below.
-    unsafe {
-        c::spu_lockline_lock();
-    }
+    coh::lock();
     let r = f();
     #[cfg(not(test))]
-    // SAFETY: under the lock taken above.
-    unsafe {
-        c::spu_lockline_unlock();
-    }
+    coh::unlock();
     r
 }
 

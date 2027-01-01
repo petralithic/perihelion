@@ -17,7 +17,7 @@ pub struct View {
     span: AtomicU64,
 }
 
-/// The game's (`rsx_ww_set_view`).
+/// The game's (`super::set_view`).
 pub static VIEW: View = View::none();
 
 impl View {

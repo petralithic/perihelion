@@ -80,6 +80,8 @@ impl Table {
 /// The render thread's handle allocator: freed numbers come back last in, first out.
 pub struct VirtualHandles {
     next: u32,
+    /// One past the last it may give.
+    end: u32,
     free: Vec<u32>,
     /// Bumped at every free: the bind filters forget what they sent, since a freed number may
     /// come back naming another object.
@@ -88,21 +90,28 @@ pub struct VirtualHandles {
 
 impl Default for VirtualHandles {
     fn default() -> Self {
-        Self {
-            next: 1,
-            free: Vec::new(),
-            generation: 1,
-        }
+        Self::between(1, MAX_V)
     }
 }
 
 impl VirtualHandles {
+    /// The handles `from..end`, for a thread that shares [`Table`] with another.
+    pub const fn between(from: u32, end: u32) -> Self {
+        assert!(from != 0 && end <= MAX_V);
+        Self {
+            next: from,
+            end,
+            free: Vec::new(),
+            generation: 1,
+        }
+    }
+
     /// A handle, or `None` when all are taken.
     pub fn alloc(&mut self) -> Option<u32> {
         if let Some(v) = self.free.pop() {
             return Some(v);
         }
-        if self.next >= MAX_V {
+        if self.next >= self.end {
             Self::exhausted();
             return None;
         }

@@ -992,3 +992,43 @@ fn switch_function_spans_its_cases() {
     );
     assert!(body_of(at["next"]).is_some());
 }
+
+/// Tools of Destruction's third TOC base is past the end of its segment. It was dropped, and 130
+/// switch statements had no jump table.
+#[test]
+fn a_toc_base_can_be_past_its_segment() {
+    let (lo, hi) = (0x1_0000, 0x2_0000);
+    let data = |toc: u32, n: u32| -> Vec<u8> {
+        let one = |k: u32| [0x1_0000 + 4 * k, toc].map(u32::to_be_bytes).concat();
+        (0..n).flat_map(one).collect()
+    };
+    let at = 0x20_0000;
+    let tocs = |d: &[u8]| descriptor_tocs(&[(at, at + d.len() as i128, d)], lo, hi);
+    let end = 0x20_0000 + 64 * 8;
+    assert_eq!(tocs(&data(end + 0x7FFC, 64)), [i128::from(end) + 0x7FFC]);
+    assert!(tocs(&data(end + 0x8000, 64)).is_empty(), "no table there");
+    assert!(tocs(&data(0x20_0000, 63)).is_empty(), "too few");
+}
+
+/// A base of r0 is the number zero in every load and store with a displacement, not the register.
+#[test]
+fn a_base_of_r0_is_zero() {
+    for (mn, reg) in [
+        ("lwa", "r3"),
+        ("lwz", "r3"),
+        ("ld", "r3"),
+        ("stw", "r3"),
+        ("lmw", "r30"),
+        ("stmw", "r30"),
+        ("lfs", "f3"),
+        ("lfd", "f3"),
+        ("stfs", "f3"),
+        ("stfd", "f3"),
+    ] {
+        let zero = emit(mn, &format!("{reg}, 0x20(r0)"));
+        assert!(zero.contains("0 + 0x20"), "{mn}: {zero}");
+        assert!(!zero.contains("gpr[0]"), "{mn}: {zero}");
+        let four = emit(mn, &format!("{reg}, 0x20(r4)"));
+        assert!(four.contains("ctx->gpr[4] + 0x20"), "{mn}: {four}");
+    }
+}

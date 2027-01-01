@@ -4,24 +4,25 @@
 //! against the shadows' structure ([`super::metal::GiTrace`]).
 //!
 //! The backend has no world space: the light shaders store each fourth pixel's view depth `w`
-//! (as `1 / w`, 0 for none) into the depth buffer [`ph_rt_gi_init`] returns, and the passes'
+//! (as `1 / w`, 0 for none) into the depth buffer [`open`] returns, and the passes'
 //! matrices are set so that their "world" is the shadows' ray space, `(x * w, y * w, w)` for
 //! the target pixel `(x, y)`: `world_at` turns a quarter-resolution pixel and `1 / w` into
 //! exactly that, and the normals from depth come out as ray-space plane normals, which the
 //! Metal kernel maps back into view space. The camera doesn't move in ray space, so the
 //! temporal pass reprojects to the same pixel. Frame by frame: the backend records
-//! [`ph_rt_gi_prepare`] before the frame's trace (the light shaders have stored the depths),
-//! the trace traces the rays after the shadows', and [`ph_rt_gi_denoise`] goes first in the
+//! [`prepare`] before the frame's trace (the light shaders have stored the depths),
+//! the trace traces the rays after the shadows', and [`denoise`] goes first in the
 //! next submit, which waits for the trace. The light shaders store into an exchange buffer
 //! (set 1, binding 3): their depths, copied into the passes' depth input before prepare, and
 //! the sun's direction in ray space, which the Metal kernel lights its bounces with; after the
 //! denoiser the filtered GI is copied back into it for the next frame's light shaders to add.
 
-#[cfg(target_os = "macos")]
-use super::ffi::with_metal as with;
 use super::gip::{DDGI_BYTES, GiParams};
 #[cfg(target_os = "macos")]
+use super::host::with_metal as with;
+#[cfg(target_os = "macos")]
 use super::metal::GiTrace;
+use crate::rsx::shader_cache;
 use ash::vk;
 #[cfg(target_os = "macos")]
 use objc2::rc::Retained;
@@ -31,13 +32,10 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLBuffer;
 use perihelion_rt::effects::FrameParams;
 use perihelion_rt_vk::{Config, Ctx, Effect, Fx, strip_names};
-use std::ffi::{c_char, c_int, c_void};
 use std::sync::Mutex;
 
-/// The backend's HLSL to SPIR-V entry (`rsx_hlsl_to_spirv`).
-type SpirvFn =
-    unsafe extern "C" fn(*const c_char, c_int, *mut u32, u32, *mut u32, *mut c_char, u32) -> c_int;
-const STAGE_COMPUTE: c_int = 2;
+/// The shader cache's.
+const STAGE_COMPUTE: i32 = 2;
 /// The exchange buffer's header: the pixel count `q` and the grid (width, height in 16 bits
 /// each) at byte 0, [`MAGIC`] at byte 8, the composite's strength ([`gain`]) at byte 12, the
 /// sun's direction in ray space at byte 16, and [`ALBEDO`] at byte 28 when the albedo section
@@ -103,8 +101,7 @@ const fn layout(q: u64, reflect: bool, probes: bool) -> Layout {
 /// 16), handed to its shaders in the exchange header; the scale is the game's. 0 reads as
 /// the default (an older runtime leaves the word zeroed), so turn GI off with `PH_RT_GI=0`.
 fn gain() -> f32 {
-    std::env::var("PH_RT_GI_GAIN")
-        .ok()
+    super::setting("PH_RT_GI_GAIN")
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|g| g.is_finite())
         .map_or(1.0, |g| g.clamp(0.0, 16.0))
@@ -143,7 +140,7 @@ fn with_gi<R>(f: impl FnOnce(&mut Gi) -> R) -> Option<R> {
 /// GI on native Vulkan (ray query): on, as the shadows are, unless `PH_RT_NATIVE_GI=0`. It
 /// still needs `PH_RT_GI=1`, the late trace and a device with ray query.
 fn native_gi_wanted() -> bool {
-    native_gi_setting(std::env::var("PH_RT_NATIVE_GI").ok().as_deref())
+    native_gi_setting(super::setting("PH_RT_NATIVE_GI"))
 }
 
 /// [`native_gi_wanted`] for a `PH_RT_NATIVE_GI` value.
@@ -152,8 +149,7 @@ fn native_gi_setting(v: Option<&str>) -> bool {
 }
 
 fn env_f32(name: &str, default: f32) -> f32 {
-    std::env::var(name)
-        .ok()
+    super::setting(name)
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(default)
@@ -193,35 +189,29 @@ fn frame_params(wf: f32, hf: f32) -> FrameParams {
     }
 }
 
-/// Starts GI for a `width` x `height` target: compiles rt-vk's passes with `compile` (the
-/// backend's `rsx_hlsl_to_spirv`), exports their buffers to Metal through
-/// `vkExportMetalObjectsEXT` and hands them to the trace. Returns the `VkBuffer` the light
-/// shaders store depths into (set 1, binding 3), or 0 when GI isn't available.
+/// Starts GI for a target of `size`: compiles rt-vk's passes, exports their buffers to Metal
+/// through `vkExportMetalObjectsEXT` and hands them to the trace. The buffer the light
+/// shaders store depths into (set 1, binding 3), or none when GI isn't available.
 ///
 /// # Safety
-/// The handles are the backend's live instance, physical device and device, created through
-/// `gipa`; `compile` is null or `rsx_hlsl_to_spirv`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_rt_gi_init(
-    gipa: *mut c_void,
-    instance: *mut c_void,
-    phys: *mut c_void,
-    device: *mut c_void,
-    width: u32,
-    height: u32,
-    compile: Option<SpirvFn>,
-) -> u64 {
-    if gipa.is_null() || instance.is_null() || device.is_null() || width < 16 || height < 16 {
-        return 0;
+/// They are live, `device` one of `physical`, which is one of `instance`'s, and it is idle.
+pub unsafe fn open(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: &ash::Device,
+    size: [u32; 2],
+) -> Option<vk::Buffer> {
+    if size.iter().any(|&n| n < 16) {
+        return None;
     }
-    let Some(compile) = compile else { return 0 };
-    std::panic::catch_unwind(|| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: the caller's contract.
-        unsafe { init(gipa, instance, phys, device, width, height, compile) }
+        unsafe { init(instance, physical, device, size) }
             .inspect_err(|e| eprintln!("[rt] GI: {e}"))
-            .unwrap_or(0)
-    })
-    .unwrap_or(0)
+            .ok()
+    }))
+    .ok()
+    .flatten()
 }
 
 /// Writes the exchange's header for a `qw` x `qh` grid and zeroes every section after it. The
@@ -236,40 +226,21 @@ fn init_exchange(b: &mut [u8], qw: u32, qh: u32, gain: f32, flags: u32) {
     b[28..32].copy_from_slice(&flags.to_le_bytes());
 }
 
+/// # Safety
+/// As [`open`]'s.
 unsafe fn init(
-    gipa: *mut c_void,
-    instance: *mut c_void,
-    phys: *mut c_void,
-    device: *mut c_void,
-    width: u32,
-    height: u32,
-    compile: SpirvFn,
-) -> Result<u64, String> {
-    use vk::Handle;
-    // SAFETY: `gipa` is vkGetInstanceProcAddr (the caller's contract).
-    let gipa: vk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute(gipa) };
-    // SAFETY: a valid vkGetInstanceProcAddr.
-    let entry = unsafe {
-        ash::Entry::from_static_fn(ash::StaticFn {
-            get_instance_proc_addr: gipa,
-        })
-    };
-    let instance = vk::Instance::from_raw(instance as u64);
-    let phys = vk::PhysicalDevice::from_raw(phys as u64);
-    let device = vk::Device::from_raw(device as u64);
-    // SAFETY: live handles from the backend.
-    let (inst, dev) = unsafe {
-        let inst = ash::Instance::load(entry.static_fn(), instance);
-        let dev = ash::Device::load(inst.fp_v1_0(), device);
-        (inst, dev)
-    };
-    // SAFETY: as above.
+    inst: &ash::Instance,
+    phys: vk::PhysicalDevice,
+    device: &ash::Device,
+    [width, height]: [u32; 2],
+) -> Result<vk::Buffer, String> {
+    // SAFETY: the caller's contract.
     let mem_props = unsafe { inst.get_physical_device_memory_properties(phys) };
     let native = super::NATIVE.load(std::sync::atomic::Ordering::Acquire);
     if native && !native_gi_wanted() {
         return Err("off on native Vulkan (PH_RT_NATIVE_GI=0)".into());
     }
-    if native && super::ffi::with_native(|s| s.gpu()) != Some(true) {
+    if native && super::host::with_native(|s| s.gpu()) != Some(true) {
         return Err("native Vulkan without ray query (the CPU tracer has no GI)".into());
     }
     // GI starting again at a larger size: the Metal queue isn't the device's, so its idle wait
@@ -279,38 +250,19 @@ unsafe fn init(
     if !native {
         with(super::metal::State::wait_idle);
     }
-    let device = dev.clone();
     let side = Ctx {
-        device: dev.clone(),
+        device: device.clone(),
         mem_props,
     };
     let ctx = Ctx {
-        device: dev,
+        device: device.clone(),
         mem_props,
     };
     let mut comp = |src: &str| -> Result<Vec<u32>, String> {
         let text = std::ffi::CString::new(src).map_err(|e| e.to_string())?;
         let mut words = vec![0u32; 1 << 20];
-        let mut n = 0u32;
-        let mut log = vec![0 as c_char; 2048];
-        // SAFETY: the buffers hold the sizes given.
-        let r = unsafe {
-            compile(
-                text.as_ptr(),
-                STAGE_COMPUTE,
-                words.as_mut_ptr(),
-                words.len() as u32,
-                &raw mut n,
-                log.as_mut_ptr(),
-                log.len() as u32,
-            )
-        };
-        if r != 0 {
-            // SAFETY: the backend NUL-terminates its log.
-            let msg = unsafe { std::ffi::CStr::from_ptr(log.as_ptr()) };
-            return Err(msg.to_string_lossy().into_owned());
-        }
-        words.truncate(n as usize);
+        let n = shader_cache::translated(&text, STAGE_COMPUTE, &mut words)?;
+        words.truncate(n);
         Ok(strip_names(&words))
     };
     let (qw, qh) = (width / 4, height / 4);
@@ -329,11 +281,11 @@ unsafe fn init(
     // World mode adds the DDGI probes after the visibility section, and reflections (on
     // unless PH_RT_REFLECT=0) their section before the probes.
     let probes =
-        super::world_vp().is_some() && std::env::var("PH_RT_DDGI").map_or(true, |v| v != "0");
-    let reflect = std::env::var("PH_RT_REFLECT").map_or(true, |v| v != "0");
+        super::world_vp().is_some() && super::setting("PH_RT_DDGI").is_none_or(|v| v != "0");
+    let reflect = super::setting("PH_RT_REFLECT").is_none_or(|v| v != "0");
     let lay = layout(q, reflect, probes);
     let mut exchange = side.buffer(lay.size)?;
-    let show = probes && std::env::var("PH_RT_DDGI_SHOW").is_ok_and(|v| v == "1");
+    let show = probes && super::setting("PH_RT_DDGI_SHOW").is_some_and(|v| v == "1");
     let flags = ALBEDO
         | VISIBILITY
         | if probes { PROBES } else { 0 }
@@ -341,7 +293,7 @@ unsafe fn init(
         | if reflect { REFLECT } else { 0 };
     init_exchange(exchange.bytes(), qw, qh, gain(), flags);
     #[cfg(target_os = "macos")]
-    let metal = ash::ext::metal_objects::Device::new(&inst, &device);
+    let metal = ash::ext::metal_objects::Device::new(inst, device);
     #[cfg(target_os = "macos")]
     let export_mem =
         |mem: vk::DeviceMemory| -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
@@ -380,8 +332,7 @@ unsafe fn init(
         poff: lay.probes.map_or(0, |o| (o - 16) as u32),
         roff: lay.reflect.map_or(0, |o| (o - 16) as u32),
         pspace: env_f32("PH_RT_DDGI_SPACING", 2.0),
-        sky: std::env::var("PH_RT_GI_SKY")
-            .ok()
+        sky: super::setting("PH_RT_GI_SKY")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0.0),
     };
@@ -401,7 +352,7 @@ unsafe fn init(
             depth: (at(6)?, q * 4),
             exchange: exchange.buf,
         };
-        super::ffi::with_native(|s| s.set_gi(bufs, params))
+        super::host::with_native(|s| s.set_gi(bufs, params))
             .flatten()
             .ok_or("the ray query tracer couldn't take GI")?;
     } else {
@@ -425,7 +376,7 @@ unsafe fn init(
         fx,
         exchange,
         q,
-        device,
+        device: device.clone(),
         frame: 0,
         parity: None,
         params: frame_params(wf, hf),
@@ -438,7 +389,7 @@ unsafe fn init(
             "in Metal"
         }
     );
-    Ok(binding3.as_raw())
+    Ok(binding3)
 }
 
 /// Logs what the exchange buffer holds (the light shaders' depths and sun, and the GI the
@@ -484,18 +435,15 @@ fn barrier(
 }
 
 /// Records the GI prepare pass into `cmd` (outside a render pass, after the light shaders'
-/// depth stores, which it waits for) and has the next trace trace its rays. Returns 1 when
+/// depth stores, which it waits for) and has the next trace trace its rays. Whether it was
 /// recorded.
 ///
 /// # Safety
-/// `cmd` is a command buffer of the device [`ph_rt_gi_init`] was given, recording.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_rt_gi_prepare(cmd: *mut c_void) -> c_int {
-    use vk::Handle;
-    let cb = vk::CommandBuffer::from_raw(cmd as u64);
+/// `cb` is a command buffer of the device [`open`] was given, recording.
+pub unsafe fn prepare(cb: vk::CommandBuffer) -> bool {
     let r = with_gi(|g| {
         g.frame = g.frame.wrapping_add(1);
-        if g.frame % 50 == 0 && std::env::var_os("PH_RT_LOG").is_some() {
+        if g.frame % 50 == 0 && super::setting("PH_RT_LOG").is_some() {
             exchange_report(g);
         }
         let fp = FrameParams {
@@ -552,24 +500,18 @@ pub unsafe extern "C" fn ph_rt_gi_prepare(cmd: *mut c_void) -> c_int {
         g.parity = Some(parity);
         (g.frame, parity)
     });
-    match r {
-        Some((frame, parity)) => {
-            super::ffi::gi_frame(frame, parity);
-            1
-        }
-        None => 0,
+    if let Some((frame, parity)) = r {
+        super::host::gi_frame(frame, parity);
     }
+    r.is_some()
 }
 
-/// Records the GI denoiser (temporal and a-trous) for the frame [`ph_rt_gi_prepare`] last
+/// Records the GI denoiser (temporal and a-trous) for the frame [`prepare`] last
 /// recorded, into `cmd` (the submit after the trace).
 ///
 /// # Safety
-/// As [`ph_rt_gi_prepare`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_rt_gi_denoise(cmd: *mut c_void) {
-    use vk::Handle;
-    let cb = vk::CommandBuffer::from_raw(cmd as u64);
+/// As [`prepare`]'s.
+pub unsafe fn denoise(cb: vk::CommandBuffer) {
     let _ = with_gi(|g| {
         if let Some(p) = g.parity.take() {
             g.fx.record_denoise(cb, p, None);

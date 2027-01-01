@@ -188,8 +188,7 @@ impl Host for T<'_> {
     }
     fn engine_method(&mut self, m: u32, v: u32) {
         // The mirror of a slow word carries its subchannel; the 3D object gets it too.
-        if m >> 13 == 0 && self.env.fast_ok && !matches!(m, 0x50 | 0x1800 | 0x1A8 | 0x1D6C..=0x1D74)
-        {
+        if m >> 13 == 0 && self.env.fast_ok && !walker_sees(m, m) {
             self.word_path.push("engine");
             self.ev.push(Ev::Word(m, v));
         }
@@ -286,6 +285,22 @@ fn engine_packets_go_whole_and_effects_go_word_by_word() {
         t.words(),
         [(0x1A00, 1), (0x1A04, 2), (0x1A08, 3), (0x4C, 4), (0x50, 5)]
     );
+}
+
+/// They write to the title's memory, so the draw engine alone isn't enough: a title that waits for
+/// a label in main memory, or a notify, stopped.
+#[test]
+fn notifies_and_the_labels_memory_reach_the_command_processor() {
+    let r = Regs::new();
+    let mut t = T::new(&r);
+    let (memory, notify) = (0xFEED_0001, 0x6660_420F);
+    t.put_words(0, &[hdr(0x1A4, 1), memory, hdr(0x180, 1), notify]);
+    t.put_words(0x10, &[hdr(0x104, 1), 0, hdr(0x280, 1), 1]);
+    t.set_put(0x20);
+    t.drain(&mut Local::new(), &Settings::default());
+    assert_eq!(t.word_path, ["3d", "3d", "3d", "packet"]);
+    let words = [(0x1A4, memory), (0x180, notify), (0x104, 0), (0x280, 1)];
+    assert_eq!(t.words(), words);
 }
 
 #[test]

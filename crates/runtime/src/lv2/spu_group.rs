@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_int};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -29,17 +30,30 @@ use crate::spu::ppu_fallback::{FALLBACKS, Fallback};
 /// The most threads in a group.
 pub const MOST: usize = 8;
 const MAX_GROUPS: usize = 32;
-/// How long destroy and terminate wait for running threads to stop.
+/// How long destroy waits for running threads to end, and terminate for a stand-in.
 const STOP_WAIT: Duration = Duration::from_millis(250);
 /// How long a join waits for the threads of a terminated group: a stand-in can't be stopped.
 const TERMINATED_WAIT: Duration = Duration::from_secs(1);
+/// How long all of them wait for threads that were told to stop and will. Such a thread only waits for a
+/// processor, and on a busy machine that took longer than [`STOP_WAIT`]: the title went on, and reused
+/// memory the thread was still running in.
+const STOPPING_WAIT: Duration = Duration::from_secs(3);
 /// How long a mailbox write waits for room.
 const MAIL_WAIT: Duration = Duration::from_millis(250);
+/// How long when the thread is a worker that has read its mailbox: it will again, and on a busy machine
+/// only waits for a processor. The word was refused, and nothing answered it.
+const ROOM_WAIT: Duration = Duration::from_secs(3);
 /// Words kept for a thread that has not run yet.
 const EARLY: usize = 1024;
 /// How long an SPU's event waits for its port to be bound. The SPU starts at group start, while
 /// the PPU is still on its way to the connect call after it; on the console the SPU takes longer.
 const BIND_WAIT: Duration = Duration::from_millis(200);
+/// How long after the group's start it waits at least, once for a group: on a busy machine the PPU needed
+/// longer than [`BIND_WAIT`] from the one call to the other, and its event was lost.
+const START_WAIT: Duration = Duration::from_secs(2);
+/// After so many of those in vain, in any group, the title is one that binds no ports, and none waits
+/// so long again.
+const MOST_IN_VAIN: u32 = 3;
 /// The host stack of an SPU thread: lifted code turns a guest loop into a chain of host calls.
 const HOST_STACK: usize = 16 << 20;
 
@@ -111,6 +125,10 @@ struct Member {
     mailed: bool,
     /// How many words this run began with.
     given: usize,
+    /// How many the PPU has added since.
+    added: usize,
+    /// It has read its mailbox, and not kept a writer waiting for [`ROOM_WAIT`] since.
+    reads: bool,
     ctx: Option<Arc<Context>>,
     /// Queues by SPU port, in the order they were bound: the first also gets what names no port.
     ports: Vec<(u32, Queue)>,
@@ -177,7 +195,13 @@ impl Member {
         // What has no room goes to the next run.
         self.early = words.into_iter().filter(|&w| !ctx.mail(w)).collect();
         self.given = ctx.waiting();
+        self.added = 0;
         self.mailed = false;
+    }
+
+    /// Notes whether this run has read its mailbox.
+    fn see_reading(&mut self) {
+        self.reads |= self.context().waiting() < self.given + self.added;
     }
 }
 
@@ -187,6 +211,10 @@ struct State {
     started: bool,
     /// Counts the starts.
     run: u32,
+    /// When the last one was.
+    since: Option<Instant>,
+    /// An event has waited [`START_WAIT`] for its port in vain.
+    portless: bool,
     terminated: bool,
     /// Why this run ends, from the first that said so.
     pending: Option<Exit>,
@@ -202,6 +230,25 @@ struct State {
 impl State {
     fn running(&self) -> bool {
         self.members.iter().flatten().any(|m| m.running)
+    }
+
+    /// How long to wait for the threads that run: `else_wait`, unless each was told to stop and will.
+    fn patience(&self, else_wait: Duration) -> Duration {
+        let stops = |m: &Member| {
+            !matches!(m.program, Some(Program::StandIn(_)))
+                && m.ctx.as_ref().is_some_and(|c| c.stopping())
+        };
+        if self
+            .members
+            .iter()
+            .flatten()
+            .filter(|m| m.running)
+            .all(stops)
+        {
+            STOPPING_WAIT
+        } else {
+            else_wait
+        }
     }
 
     fn stop_all(&self) {
@@ -284,10 +331,12 @@ impl Group {
         (s, false)
     }
 
-    /// Waits up to [`STOP_WAIT`] for every thread to end; false when one still runs.
+    /// Waits for every thread to end, up to [`STOP_WAIT`] or, once told to, [`STOPPING_WAIT`]; false when
+    /// one still runs.
     fn quiet<'a>(&'a self, mut s: MutexGuard<'a, State>) -> (MutexGuard<'a, State>, bool) {
-        let end = Instant::now() + STOP_WAIT;
+        let start = Instant::now();
         while s.running() {
+            let end = start + s.patience(STOP_WAIT);
             let late;
             (s, late) = Self::wait(&self.ended, s, end);
             if late {
@@ -339,6 +388,7 @@ impl Group {
             // A word can come in as a worker ends, and its writer has been told it arrived. One
             // that a run leaves unread is no reason for another, or a worker that never reads
             // would run for ever.
+            m.see_reading();
             let left = job.2.waiting() + m.early.len();
             if matches!(program, Program::Worker(..) | Program::Interpreted)
                 && left > 0
@@ -418,6 +468,8 @@ pub fn create(count: u32, name: String) -> Result<u32, i32> {
             members: [const { None }; MOST],
             started: false,
             run: 0,
+            since: None,
+            portless: false,
             terminated: false,
             pending: None,
             exit: Exit {
@@ -479,6 +531,8 @@ pub fn initialize(
         early: Vec::new(),
         mailed: false,
         given: 0,
+        added: 0,
+        reads: false,
         ctx: None,
         ports: Vec::new(),
     });
@@ -501,6 +555,7 @@ pub fn start(id: u32) -> i32 {
     }
     s.started = true;
     s.run = s.run.wrapping_add(1);
+    s.since = Some(Instant::now());
     s.terminated = false;
     s.pending = None;
     // All of them count as running before the first can end, or it would end the run.
@@ -562,10 +617,10 @@ pub fn join(id: u32) -> Option<Exit> {
     let g = group(id)?;
     let mut s = g.lock();
     let run = s.run;
-    let mut end = None;
+    let mut told = None;
     while s.started && s.run == run {
         if s.terminated {
-            let end = *end.get_or_insert_with(|| Instant::now() + TERMINATED_WAIT);
+            let end = *told.get_or_insert_with(Instant::now) + s.patience(TERMINATED_WAIT);
             let late;
             (s, late) = Group::wait(&g.ended, s, end);
             if late {
@@ -646,12 +701,12 @@ pub fn set_argument(tid: u32, ea: u32, args: [u64; 4]) {
 /// `sys_spu_thread_write_spu_mb`: a word for the thread's inbound mailbox.
 ///
 /// With four words waiting it waits for room, for some titles take an error for success and then
-/// wait for the answer; `EBUSY` after [`MAIL_WAIT`]. For a thread there is none of, the word is
-/// dropped and it is no error: that would end the title's printf thread over an SPU of ours that
-/// is gone early.
+/// wait for the answer; `EBUSY` after [`MAIL_WAIT`] or [`ROOM_WAIT`]. For a thread there is none of,
+/// the word is dropped and it is no error: that would end the title's printf thread over an SPU of
+/// ours that is gone early.
 #[must_use]
 pub fn mail(tid: u32, word: u32) -> i32 {
-    let end = Instant::now() + MAIL_WAIT;
+    let asked = Instant::now();
     loop {
         let Some((g, slot)) = thread(tid) else {
             host::note_lost_word(tid);
@@ -670,7 +725,19 @@ pub fn mail(tid: u32, word: u32) -> i32 {
             _ if m.running => {
                 m.mailed = true;
                 if m.context().mail(word) {
+                    m.added += 1;
                     return OK;
+                }
+                m.see_reading();
+                let worker = matches!(m.program, Some(Program::Worker(..) | Program::Interpreted));
+                let patient = worker && m.reads;
+                if asked.elapsed() >= if patient { ROOM_WAIT } else { MAIL_WAIT } {
+                    if patient {
+                        // Until it reads another.
+                        m.reads = false;
+                        (m.given, m.added) = (m.context().waiting(), 0);
+                    }
+                    return EBUSY;
                 }
             }
             None => {
@@ -696,9 +763,6 @@ pub fn mail(tid: u32, word: u32) -> i32 {
             }
         }
         drop(s);
-        if Instant::now() >= end {
-            return EBUSY;
-        }
         // The SPU's side of the mailbox is C and announces nothing.
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -827,7 +891,7 @@ pub fn group_disconnect_port(id: u32, port: u32) -> i32 {
 
 /// An SPU thread's `send_event` or `throw_event` on `port` (0 to 63), with its two data words.
 /// `answer` gets what the SPU is told: `EBUSY` for a full queue, `ENOTCONN` for a port nobody has bound
-/// within [`BIND_WAIT`].
+/// within [`BIND_WAIT`], or [`START_WAIT`] of the group's start.
 ///
 /// The answer goes to the SPU's mailbox before the group's lock is let go: the event wakes a PPU
 /// thread whose next step may be to write that mailbox, and the SPU would take that word for the
@@ -848,8 +912,18 @@ pub fn user_event(
     let slot = thread(tid)
         .filter(|(of, _)| Arc::ptr_eq(of, &g))
         .map(|t| t.1);
-    let end = Instant::now() + BIND_WAIT;
+    static IN_VAIN: AtomicU32 = AtomicU32::new(0);
+    let asked = Instant::now();
     let mut s = g.lock();
+    // An interpreted program runs inside the start: whoever would bind the port waits for it.
+    let after_start = slot
+        .and_then(|i| s.members[i].as_ref())
+        .is_some_and(|m| !matches!(m.program, Some(Program::Interpreted)))
+        && !s.portless
+        && IN_VAIN.load(Ordering::Relaxed) < MOST_IN_VAIN;
+    let until = (s.since.filter(|_| after_start)).map_or(asked, |t| t + START_WAIT);
+    let end = until.max(asked + BIND_WAIT);
+    let mut late = false;
     loop {
         let m = slot.and_then(|i| s.members[i].as_ref());
         let bound = m
@@ -864,11 +938,16 @@ pub fn user_event(
         if m.is_none_or(|m| m.ctx.as_ref().is_some_and(|c| c.stopping())) {
             return answer(ENOTCONN);
         }
-        let late;
-        (s, late) = Group::wait(&g.bound, s, end);
+        // Bound at the last moment is bound: this comes after a look at the ports.
         if late {
+            if after_start && end == until {
+                s.portless = true;
+                IN_VAIN.fetch_add(1, Ordering::Relaxed);
+            }
+            host::note_no_port(tid, port, asked.elapsed());
             return answer(ENOTCONN);
         }
+        (s, late) = Group::wait(&g.bound, s, end);
     }
 }
 
@@ -936,7 +1015,9 @@ pub fn run_worker_of(id: u32, work: u32) -> bool {
 
 mod host {
     //! What the groups need from the host and the rest of the runtime.
-    use super::{Arc, CString, Group, HOST_STACK, OnceLock, Program, SpuFn, c_int, env_on};
+    use super::{
+        Arc, CString, Duration, Group, HOST_STACK, OnceLock, Program, SpuFn, c_int, env_on,
+    };
     use crate::lv2::cell::first;
     use std::sync::atomic::AtomicU32;
 
@@ -957,22 +1038,32 @@ mod host {
         }
     }
 
+    pub fn note_no_port(tid: u32, port: u32, waited: Duration) {
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        if first(&SEEN, 8) {
+            eprintln!(
+                "[SPU] event of thread 0x{tid:X} on port {port}: nobody bound it in {} ms",
+                waited.as_millis()
+            );
+        }
+    }
+
     /// The lifted image registered for the ELF at `elf`: its entry and number.
     #[cfg(not(test))]
     pub fn registered(elf: u32) -> Option<(SpuFn, c_int)> {
-        use crate::spurs::sys;
+        use crate::spu::images::{self, Elf};
         /// An SPU program is at most 256 KB and its headers.
         const LARGEST: usize = 1 << 20;
         let base = crate::vm::base();
         if elf == 0 || base.is_null() {
             return None;
         }
-        // SAFETY: the guest space spans every 32-bit address.
-        let at = unsafe { base.add(elf as usize) };
-        let size = sys::elf_image_size(at, LARGEST);
-        (size != 0)
-            .then(|| sys::find_image(at, size as u32).1)
-            .flatten()
+        let most = LARGEST.min((u32::MAX - elf) as usize);
+        // SAFETY: the guest space spans every 32-bit address, and a game leaves a program alone
+        // while it starts threads of it.
+        let bytes = unsafe { std::slice::from_raw_parts(base.add(elf as usize), most) };
+        let image = images::find(&bytes[..Elf::new(bytes)?.size()]).1?;
+        Some((image.entry, image.id))
     }
 
     /// In a test, the program registered for a number in the place of an ELF.

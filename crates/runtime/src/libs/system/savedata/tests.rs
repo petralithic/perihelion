@@ -6,6 +6,7 @@
 //! files by name, where the C took the host's order, and leave out times.
 
 use super::*;
+use crate::host_ui::script::SaveScreen;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::fs;
@@ -282,6 +283,18 @@ fn auto(saving: bool) -> i32 {
         saving,
         [0, 0, SET_LIST, SET_BUF, FIXED, STAT, FILE, 0, 7],
     ))
+}
+
+#[test]
+fn a_quiet_save_or_load_lasts_as_long_as_a_console_takes() {
+    let ms = Duration::from_millis;
+    for r in [Ok(()), Err(ERROR_NODATA)] {
+        assert_eq!(left_of(ms(1000), ms(3), r), ms(997));
+        assert_eq!(left_of(ms(1000), ms(1200), r), ms(0));
+    }
+    for r in [Err(ERROR_PARAM), Err(CLOSED)] {
+        assert_eq!(left_of(ms(1000), ms(3), r), ms(0));
+    }
 }
 
 fn list(saving: bool) -> i32 {
@@ -827,6 +840,26 @@ fn continue_at_start_takes_the_newest_loadable_save_once() {
     assert_eq!((auto.taken(), auto.is_armed()), (1, false));
 }
 
+/// A player who asks to load with no saves gets the empty list, not a menu that never moves on.
+/// "Continue at start" asks nobody, and a save that offers nothing has no list.
+#[test]
+fn a_load_with_no_saves_shows_the_empty_list() {
+    let _disk = Disk::new("empty");
+    let (auto, offer) = (pick::AutoPick::new(), Offer::default());
+    let asked = |saving| {
+        pick::ASKED.with_borrow_mut(Vec::clear);
+        assert_eq!(
+            pick::from_list(store(), &auto, false, saving, &offer),
+            Pick::Nothing
+        );
+        pick::ASKED.with_borrow(Vec::clone)
+    };
+    assert_eq!(asked(false), [(SaveScreen::Load, 0)]);
+    assert_eq!(asked(true), []);
+    auto.arm();
+    assert_eq!(asked(false), []);
+}
+
 /// The argument past r10 is on the stack: 112 bytes above the caller's stack pointer.
 #[test]
 fn the_ninth_argument_comes_from_the_stack() {
@@ -850,4 +883,52 @@ fn the_ninth_argument_comes_from_the_stack() {
     ctx.gpr[4] = 3;
     list_auto_save(&mut ctx);
     assert_eq!(ctx.gpr[3] as u32, ERROR_PARAM.cast_unsigned());
+}
+
+/// The user's id comes after the version, and moves every other argument along by one.
+#[test]
+fn a_list_for_a_user_is_the_list_with_the_user_put_in() {
+    let _disk = Disk::new("user");
+    memory();
+    let log = start(Script {
+        chosen: 1,
+        ..Script::default()
+    });
+    guest::write(0x1000 + 112, &9_u64.to_be_bytes()); // the container
+    guest::write(0x1000 + 120, &0x1234_5678_u64.to_be_bytes());
+    // SAFETY: a register file is plain numbers.
+    let mut ctx: Box<Ctx> = Box::new(unsafe { std::mem::zeroed() });
+    let mut call = |user: u32, auto: bool, f: fn(&mut Ctx)| {
+        log.borrow_mut().clear();
+        ctx.gpr[1] = 0x1000;
+        let args = if auto {
+            [1, user, 0, SET_LIST, SET_BUF, FIXED, STAT, FILE]
+        } else {
+            [1, user, SET_LIST, SET_BUF, LIST, STAT, FILE, 9]
+        };
+        ctx.gpr[3..11].copy_from_slice(&args.map(u64::from));
+        f(&mut ctx);
+        (ctx.gpr[3] as u32, log.borrow().clone())
+    };
+    let zeros = "00".repeat(16);
+    for user in [0, 1] {
+        for f in [user::list_auto_load, user::list_auto_save] {
+            let (r, log) = call(user, true, f);
+            assert_eq!(r, 0);
+            assert!(
+                log.starts_with(&format!("fixed cb {zeros}12345678 num 0")),
+                "{log}"
+            );
+        }
+        for f in [user::list_load, user::list_save] {
+            let (r, log) = call(user, false, f);
+            assert_eq!(r, 0);
+            assert!(
+                log.starts_with(&format!("list cb {zeros}00000009 num 0")),
+                "{log}"
+            );
+        }
+    }
+    let (r, log) = call(2, true, user::list_auto_load);
+    assert_eq!((r, log.as_str()), (ERROR_PARAM.cast_unsigned(), ""));
 }

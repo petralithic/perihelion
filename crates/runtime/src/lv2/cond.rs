@@ -3,7 +3,9 @@
 //! A waiter commits a record before it releases the guest mutex, and a signal marks the oldest
 //! unmarked record: a signal sent between the wait's entry and its parking is kept, a later
 //! waiter cannot take an earlier one's wakeup, and a host wakeup that marked nothing (spurious,
-//! or for another waiter) sends the thread back to sleep. Signals never need the guest mutex.
+//! or for another waiter) sends the thread back to sleep. Signals never need the guest mutex, but
+//! they pass it on: the picked thread owns it from the signal on if it is free, else it is the
+//! next owner ([`mutex::Mutex::bequeath`]).
 //!
 //! Lock order is condition, then the mutex's parking lock (inside [`super::mutex`]); nothing
 //! takes a condition while parked on a mutex.
@@ -19,12 +21,28 @@ use crate::clock::Deadline;
 /// Condition variables alive at once.
 pub const MAX: usize = 8192;
 
+/// A thread in `sys_cond_wait`.
+struct Waiter {
+    ticket: u64,
+    tid: u64,
+    mutex: &'static mutex::Mutex,
+    /// A signal picked it, and gave it the mutex.
+    picked: bool,
+}
+
+impl Waiter {
+    fn pick(&mut self) {
+        self.picked = true;
+        self.mutex.bequeath(self.tid);
+    }
+}
+
 struct State {
     active: bool,
     mutex_id: u32,
     name: [u8; 8],
-    /// Waiters in arrival order: ticket and whether a signal picked it.
-    waiters: VecDeque<(u64, bool)>,
+    /// In arrival order.
+    waiters: VecDeque<Waiter>,
     next: u64,
 }
 
@@ -125,12 +143,17 @@ pub fn wait(id: u32, tid: u64, timeout_us: u64) -> i32 {
     }
     let ticket = s.next;
     s.next += 1;
-    s.waiters.push_back((ticket, false));
+    s.waiters.push_back(Waiter {
+        ticket,
+        tid,
+        mutex: m,
+        picked: false,
+    });
     let depth = m.release_all();
     let deadline = (timeout_us != 0)
         .then(|| Deadline::after(Duration::from_micros(timeout_us.min((1 << 48) - 1))))
         .flatten();
-    let picked = |s: &State| s.waiters.iter().any(|&(t, p)| t == ticket && p);
+    let picked = |s: &State| s.waiters.iter().any(|w| w.ticket == ticket && w.picked);
     let mut result = OK;
     while !picked(&s) {
         match deadline {
@@ -148,9 +171,13 @@ pub fn wait(id: u32, tid: u64, timeout_us: u64) -> i32 {
             }
         }
     }
-    s.waiters.retain(|&(t, _)| t != ticket);
+    s.waiters.retain(|w| w.ticket != ticket);
     drop(s);
-    m.reacquire(tid, depth);
+    if result == OK {
+        m.inherit(tid, depth);
+    } else {
+        m.reacquire(tid, depth);
+    }
     result
 }
 
@@ -161,8 +188,8 @@ pub fn signal(id: u32, all: bool) -> i32 {
         return ESRCH;
     };
     let mut any = false;
-    for w in s.waiters.iter_mut().filter(|w| !w.1) {
-        w.1 = true;
+    for w in s.waiters.iter_mut().filter(|w| !w.picked) {
+        w.pick();
         any = true;
         if !all {
             break;
@@ -174,6 +201,20 @@ pub fn signal(id: u32, all: bool) -> i32 {
     if any {
         c.wake.notify_all();
     }
+    OK
+}
+
+/// `sys_cond_signal_to`: `EPERM` unless thread `tid` waits there.
+#[must_use]
+pub fn signal_to(id: u32, tid: u64) -> i32 {
+    let Some((c, mut s)) = live(id) else {
+        return ESRCH;
+    };
+    let waiter = s.waiters.iter_mut().find(|w| w.tid == tid && !w.picked);
+    let Some(w) = waiter else { return EPERM };
+    w.pick();
+    drop(s);
+    c.wake.notify_all();
     OK
 }
 
@@ -295,15 +336,15 @@ pub mod ffi {
         ret(super::signal(unsafe { &*ctx }.arg32(0), true))
     }
 
-    /// `int64_t sys_cond_signal_to(ppu_context*)`: r3 = id, r4 = thread. Wakes every waiter, as
-    /// the C did; each re-checks its predicate.
+    /// `int64_t sys_cond_signal_to(ppu_context*)`: r3 = id, r4 = thread.
     ///
     /// # Safety
     /// As [`sys_cond_create`].
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn sys_cond_signal_to(ctx: *mut PpuContext) -> i64 {
         // SAFETY: the caller's contract.
-        ret(super::signal(unsafe { &*ctx }.arg32(0), true))
+        let c = unsafe { &*ctx };
+        ret(super::signal_to(c.arg32(0), c.arg64(1)))
     }
 
     /// `void sys_cond_init(lv2_syscall_table*)`: registers 105-110.

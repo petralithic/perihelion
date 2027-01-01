@@ -5,13 +5,19 @@
 //! functions, reached directly) compiles to the same code a hand-written engine would, and
 //! tests run the same engine against an in-memory host.
 
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU32, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use super::ctx::Spu;
 use super::repeat::Backoff;
+use crate::spu::coherency::{
+    g_spu_get_copy_hook, g_spu_put_skip_hook, spu_coh_armed_g, spu_coh_bitmap_g,
+    spu_coh_notify_write_except,
+};
+use crate::spu::hooks::{self, PutHook};
+use crate::spu::{code, watch};
 
 /// `g_spu_get_copy_hook`: a title's own copy of a GET (nonzero: it copied).
 pub type CopyHook = unsafe extern "C" fn(
@@ -30,8 +36,6 @@ pub type PutSkipHook =
 /// `g_spu_xfer_hook`: told of every transfer after its copy.
 pub type XferHook =
     unsafe extern "C" fn(spu: *const c_void, cmd: u32, lsa: u32, ea: u32, size: u32);
-/// `g_spu_put_hook`.
-pub type PutHook = unsafe extern "C" fn(ea: u32, size: u32);
 
 /// `g_spu_get_copy_hook_size`: the one GET size the title's copy hook can take (it returns 0 for
 /// every other size without looking further), or 0 when it may take any size. A title sets it
@@ -87,16 +91,18 @@ pub unsafe trait Host {
     fn after_get(&self, spu: Spu, cmd: u32, lsa: u32, ea: u32, size: u32);
     /// After a PUT's copy: the line ring, the PUT, transfer and audio hooks, the watch address.
     fn after_put(&self, spu: Spu, cmd: u32, lsa: u32, ea: u32, size: u32);
-    /// A list parked at a stall-and-notify element (event bit 2 is already raised): defer the
-    /// interrupt and wake the SPU's waiters.
+    /// A list parked at a stall-and-notify element (event bit 2 is already raised): wake the
+    /// SPU's waiters.
     fn stalled(&self, spu: Spu);
     /// A monotonic clock in milliseconds, never 0.
     fn now_ms(&self) -> u64;
     /// The repeat watchdog's wait.
     fn backoff(&self, b: Backoff);
-    /// Tool hooks a diagnostic switches on (`SPU_LOCKGUARD`, `SPU_DMA_RING`, `SPU_LS_WATCH`).
+    /// Sleeps until something writes `ea`'s line, at most `limit`; not at all when `moved` says
+    /// it was written before the watch was up.
+    fn until_written(&self, spu: Spu, ea: u32, limit: Duration, moved: impl FnOnce() -> bool);
+    /// Tool hooks a diagnostic switches on (`SPU_LOCKGUARD`, `SPU_LS_WATCH`).
     fn lockguard(&self, _spu: Spu, _ea: u32, _src: *const u8, _size: u32) {}
-    fn ring_note(&self, _cmd: u32, _lsa: u32, _ea: u32, _size: u32) {}
     fn ls_watch(&self) -> &[u32] {
         &[]
     }
@@ -141,50 +147,18 @@ unsafe extern "system" {
 #[allow(non_upper_case_globals)]
 unsafe extern "C" {
     static vm_base: *mut u8;
-    /// `spu_coherency.c`'s reservation bitmap (a bit per 128-byte line) and whether any SPU has
-    /// reserved a line yet.
-    static spu_coh_bitmap_g: AtomicU8;
-    static spu_coh_armed_g: AtomicI32;
-    static g_spu_coh_soft_enter_fn: AtomicPtr<c_void>;
-    static g_spu_get_copy_hook: AtomicPtr<c_void>;
-    static g_spu_put_skip_hook: AtomicPtr<c_void>;
-    static g_spu_put_hook: AtomicPtr<c_void>;
-    static g_spu_xfer_hook: AtomicPtr<c_void>;
-    static g_aph_ring_on: AtomicI32;
-    static g_aph_watch_ea: AtomicU32;
-    static g_barrier_sync_watch: AtomicU32;
-    static g_sn_defer_ctx: AtomicPtr<c_void>;
-    static g_sn_defer: AtomicU32;
-    fn spu_lockline_lock();
-    fn spu_lockline_unlock();
-    fn spu_coh_notify_write_except(ea: u32, spu: *const c_void);
-    fn spurs_lane_ls_window(spu: *mut c_void, ea: u32) -> *mut u8;
-    fn spu_overlay_note_get(spu: *mut c_void, ea: u32, ls: *const u8, size: u32);
-    fn spu_lockguard_check(
-        spu: *mut c_void,
-        ea: u32,
-        src: *const u8,
-        size: u32,
-        what: *const c_char,
-    );
-    fn spu_ls_watch_list(n: *mut c_int) -> *const c_uint;
-    fn spu_sn_defer_ticks() -> c_uint;
-    fn spu_ch_wake(spu: *mut c_void);
-    fn spu_dma_ring_note(cmd: u32, lsa: u32, ea: u32, size: u32);
-    fn aph_ring_note(op: c_char, id: u32, pc: u32, ea: u32, only_if_changed: c_int);
-    fn aph_watch_hit(spu: *const c_void, ea: u32, size: u32);
 }
 
-/// A C hook pointer as the function type it is.
-///
-/// # Safety
-///
-/// `p` holds null or a function of type `F`.
-unsafe fn hook<F: Copy>(p: &AtomicPtr<c_void>, order: Ordering) -> Option<F> {
-    let f = p.load(order);
-    // SAFETY: as this function's; `F` is a function pointer, the size of a data pointer.
-    (!f.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, F>(&f) })
+#[cfg(not(test))]
+#[allow(non_upper_case_globals)]
+unsafe extern "C" {
+    static g_barrier_sync_watch: AtomicU32;
 }
+
+/// No barrier probe in the unit tests.
+#[cfg(test)]
+#[allow(non_upper_case_globals)]
+static g_barrier_sync_watch: AtomicU32 = AtomicU32::new(0);
 
 /// `vm_base`, as it is now (C writes it once, before any SPU runs).
 ///
@@ -196,18 +170,31 @@ unsafe fn vm_base_now() -> *mut u8 {
     unsafe { std::ptr::read_volatile(&raw const vm_base) }
 }
 
+/// Guest memory's base, null before the VM is up.
+#[inline]
+pub fn guest() -> *mut u8 {
+    // SAFETY: a C global.
+    unsafe { vm_base_now() }
+}
+
 /// ps3recomp's runtime.
 pub struct CHost;
 
 /// Whether 64 KiB guest page `page` is committed, committing it on first touch. A cache of
 /// `VirtualQuery`: the fault handler seeds the bitmap, regions the host commits directly (a
 /// backend's VRAM window) are learnt on first touch, so the steady state is a bit test.
+#[inline]
 fn page_committed(base: *mut u8, page: u32) -> bool {
     let byte = &crate::spu::pagemap::g_vm_page_bitmap[(page >> 3) as usize & 8191];
     let bit = 1u8 << (page & 7);
-    if byte.load(Ordering::Relaxed) & bit != 0 {
-        return true;
-    }
+    byte.load(Ordering::Relaxed) & bit != 0 || commit_page(base, page)
+}
+
+/// The first touch of a page the bitmap doesn't know.
+#[cold]
+fn commit_page(base: *mut u8, page: u32) -> bool {
+    let byte = &crate::spu::pagemap::g_vm_page_bitmap[(page >> 3) as usize & 8191];
+    let bit = 1u8 << (page & 7);
     let p = base.wrapping_add((page as usize) << 16).cast::<c_void>();
     let mut mbi = std::mem::MaybeUninit::<Mbi>::zeroed();
     // SAFETY: a query of an address in the reservation; `mbi` is writable.
@@ -239,6 +226,13 @@ pub fn range_committed(ea: u32, size: u32) -> bool {
     page_committed(base, first) && (first == last || page_committed(base, last))
 }
 
+/// [`range_committed`] for the 128-byte line at `ea`, which one page holds.
+#[inline]
+pub fn line_committed(ea: u32) -> bool {
+    let base = guest();
+    !base.is_null() && page_committed(base, ea >> 16)
+}
+
 /// A monotonic millisecond clock from 1.
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -249,8 +243,7 @@ fn now_ms() -> u64 {
 unsafe impl Host for CHost {
     #[inline]
     fn guest(&self) -> *mut u8 {
-        // SAFETY: a C global.
-        unsafe { vm_base_now() }
+        guest()
     }
 
     #[inline]
@@ -260,65 +253,44 @@ unsafe impl Host for CHost {
 
     #[inline]
     fn reserved(&self, line: u32) -> bool {
-        // SAFETY: the bitmap covers every line of the 4 GiB space.
-        unsafe {
-            spu_coh_armed_g.load(Ordering::Relaxed) != 0
-                && (*(&raw const spu_coh_bitmap_g).add((line >> 10) as usize))
-                    .load(Ordering::Relaxed)
-                    >> (line >> 7 & 7)
-                    & 1
-                    != 0
-        }
+        crate::spu::coherency::is_reserved(line)
     }
 
     /// A byte of the bitmap (eight lines, 1 KiB) at a time, and nothing at all until some SPU
     /// has reserved a line.
     #[inline]
     fn any_reserved(&self, ea: u32, size: u32) -> bool {
-        // SAFETY: C globals; the bitmap covers every line of the 4 GiB space.
-        unsafe {
-            if spu_coh_armed_g.load(Ordering::Relaxed) == 0 {
-                return false;
-            }
-            let (lo, hi) = (ea >> 7, (ea + (size - 1)) >> 7);
-            let (b0, b1) = (lo >> 3, hi >> 3);
-            (b0..=b1).any(|b| {
-                let from = if b == b0 { lo & 7 } else { 0 };
-                let to = if b == b1 { hi & 7 } else { 7 };
-                let mask = (0xFFu32 << from & 0xFF >> (7 - to)) as u8;
-                (*(&raw const spu_coh_bitmap_g).add(b as usize)).load(Ordering::Relaxed) & mask != 0
-            })
+        if spu_coh_armed_g.load(Ordering::Relaxed) == 0 {
+            return false;
         }
+        let (lo, hi) = (ea >> 7, (ea + (size - 1)) >> 7);
+        let (b0, b1) = (lo >> 3, hi >> 3);
+        (b0..=b1).any(|b| {
+            let from = if b == b0 { lo & 7 } else { 0 };
+            let to = if b == b1 { hi & 7 } else { 7 };
+            let mask = (0xFFu32 << from & 0xFF >> (7 - to)) as u8;
+            spu_coh_bitmap_g[b as usize].load(Ordering::Relaxed) & mask != 0
+        })
     }
 
     fn lock(&self) {
-        // SAFETY: the runtime's lock-line lock.
-        unsafe { spu_lockline_lock() }
+        crate::spu::coherency::lock();
     }
 
     fn unlock(&self) {
-        // SAFETY: as `lock`, held by this thread.
-        unsafe { spu_lockline_unlock() }
+        crate::spu::coherency::unlock();
     }
 
     fn soft_enter(&self, ea: u32, n: u32) {
-        // SAFETY: set (release) before the first soft line exists; a `fn(u32, u32)`.
-        if let Some(f) = unsafe {
-            hook::<unsafe extern "C" fn(u32, u32)>(&g_spu_coh_soft_enter_fn, Ordering::Acquire)
-        } {
-            // SAFETY: called with the lock held, as its contract asks.
-            unsafe { f(ea, n) }
-        }
+        crate::spu::coherency::soft_enter(ea, n);
     }
 
     fn notify_except(&self, line: u32, spu: Spu) {
-        // SAFETY: the coherence protocol's notice.
-        unsafe { spu_coh_notify_write_except(line, spu.as_c()) }
+        spu_coh_notify_write_except(line, spu.as_c());
     }
 
     fn lane_window(&self, spu: Spu, ea: u32) -> *mut u8 {
-        // SAFETY: the SPURS lane table's lookup.
-        unsafe { spurs_lane_ls_window(spu.as_c(), ea) }
+        crate::spurs::policy::sibling_ls(spu.as_ptr(), ea).unwrap_or(std::ptr::null_mut())
     }
 
     #[inline]
@@ -341,20 +313,19 @@ unsafe impl Host for CHost {
         }
         // SAFETY: a `CopyHook` or null; it receives valid ranges.
         unsafe {
-            hook::<CopyHook>(&g_spu_get_copy_hook, Ordering::Relaxed)
+            hooks::get::<CopyHook>(&g_spu_get_copy_hook, Ordering::Relaxed)
                 .is_some_and(|h| h(spu.as_c(), spu.ls_ptr(), lsa, ea, size, dst, src) != 0)
         }
     }
 
     fn has_put_skip(&self) -> bool {
-        // SAFETY: a C global.
-        !unsafe { g_spu_put_skip_hook.load(Ordering::Relaxed) }.is_null()
+        !g_spu_put_skip_hook.load(Ordering::Relaxed).is_null()
     }
 
     fn put_skip(&self, spu: Spu, lsa: u32, ea: u32, size: u32) -> bool {
         // SAFETY: a `PutSkipHook` or null.
         unsafe {
-            hook::<PutSkipHook>(&g_spu_put_skip_hook, Ordering::Relaxed)
+            hooks::get::<PutSkipHook>(&g_spu_put_skip_hook, Ordering::Relaxed)
                 .is_some_and(|h| h(spu.as_c(), spu.ls_ptr(), lsa, ea, size) != 0)
         }
     }
@@ -364,10 +335,10 @@ unsafe impl Host for CHost {
         // SAFETY: the hooks' types; acquire pairs with the release that installs the transfer
         // hook (aph_xfer_hook_set).
         unsafe {
-            if let Some(h) = hook::<XferHook>(&g_spu_xfer_hook, Ordering::Acquire) {
+            if let Some(h) = hooks::get::<XferHook>(&hooks::g_spu_xfer_hook, Ordering::Acquire) {
                 h(spu.as_c(), cmd, lsa, ea, size);
             }
-            spu_overlay_note_get(spu.as_c(), ea, spu.ls_ptr().add(lsa as usize), size);
+            code::loaded(spu.as_ptr(), ea, lsa, size);
         }
     }
 
@@ -375,37 +346,25 @@ unsafe impl Host for CHost {
     fn after_put(&self, spu: Spu, cmd: u32, lsa: u32, ea: u32, size: u32) {
         // SAFETY: C globals and the hooks' types, as `after_get`.
         unsafe {
-            if g_aph_ring_on.load(Ordering::Relaxed) != 0 {
+            if watch::g_aph_ring_on.load(Ordering::Relaxed) != 0 {
                 for l in lines(ea, size) {
-                    aph_ring_note(b'D' as c_char, spu.spu_id(), spu.pc(), l, 0);
+                    watch::ring_note(b'D', spu.spu_id(), spu.pc(), l, false);
                 }
             }
-            if let Some(h) = hook::<PutHook>(&g_spu_put_hook, Ordering::Relaxed) {
+            if let Some(h) = hooks::get::<PutHook>(&hooks::g_spu_put_hook, Ordering::Relaxed) {
                 h(ea, size);
             }
-            if let Some(h) = hook::<XferHook>(&g_spu_xfer_hook, Ordering::Acquire) {
+            if let Some(h) = hooks::get::<XferHook>(&hooks::g_spu_xfer_hook, Ordering::Acquire) {
                 h(spu.as_c(), cmd, lsa, ea, size);
             }
             crate::libs::audio::cell::put(ea, lsa, size);
-            if g_aph_watch_ea.load(Ordering::Relaxed) != 0 {
-                aph_watch_hit(spu.as_c(), ea, size);
-            }
+            watch::title_watch(spu.as_ptr(), ea, size);
         }
     }
 
     #[cold]
     fn stalled(&self, spu: Spu) {
-        // SAFETY: the drain loop's deferral globals and the SPU's wake.
-        unsafe {
-            // A real MFC runs a queued list asynchronously, so the notification lands after
-            // the arming code finishes; the drain holds the interrupt off a few ticks to match.
-            let ticks = spu_sn_defer_ticks();
-            if ticks != 0 {
-                g_sn_defer_ctx.store(spu.as_c(), Ordering::Relaxed);
-                g_sn_defer.store(ticks, Ordering::Relaxed);
-            }
-            spu_ch_wake(spu.as_c());
-        }
+        crate::spu::wait::wake(spu.as_ptr().addr());
     }
 
     fn now_ms(&self) -> u64 {
@@ -417,8 +376,14 @@ unsafe impl Host for CHost {
         match b {
             Backoff::None => {}
             Backoff::Yield => std::thread::yield_now(),
+            Backoff::Nap(us) => crate::spu::idle::nap(std::time::Duration::from_micros(us.into())),
             Backoff::Sleep => std::thread::sleep(std::time::Duration::from_millis(1)),
         }
+    }
+
+    #[cold]
+    fn until_written(&self, spu: Spu, ea: u32, limit: Duration, moved: impl FnOnce() -> bool) {
+        crate::spu::coherency::sleep_until_written(spu.as_ptr(), &[ea], limit, moved);
     }
 
     #[cold]
@@ -428,32 +393,20 @@ unsafe impl Host for CHost {
             reason = "`Host` is an unsafe trait: the engine passes ranges it checked"
         )]
         // SAFETY: the guard reads `size` bytes at `src`, which the PUT is about to copy.
-        unsafe { spu_lockguard_check(spu.as_c(), ea, src, size, c"PUT".as_ptr()) }
-    }
-
-    #[cold]
-    fn ring_note(&self, cmd: u32, lsa: u32, ea: u32, size: u32) {
-        // SAFETY: the runtime's transfer ring.
-        unsafe { spu_dma_ring_note(cmd, lsa, ea, size) }
+        unsafe { watch::before_store(spu.as_ptr(), ea, src, size, "PUT") }
     }
 
     #[cold]
     fn ls_watch(&self) -> &[u32] {
-        let mut n: c_int = 0;
-        // SAFETY: the armed list, `n` entries, static in the runtime.
-        unsafe {
-            let p = spu_ls_watch_list(&raw mut n);
-            if p.is_null() || n <= 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(p.cast::<u32>(), n as usize)
-            }
-        }
+        watch::ls_watched()
     }
 
     fn barrier_watch(&self) -> u32 {
+        #[allow(unused_unsafe, reason = "the tests' own is safe")]
         // SAFETY: a C global.
-        unsafe { g_barrier_sync_watch.load(Ordering::Relaxed) }
+        unsafe {
+            g_barrier_sync_watch.load(Ordering::Relaxed)
+        }
     }
 }
 

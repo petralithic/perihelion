@@ -7,7 +7,7 @@ use std::ffi::c_int;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use crate::host_draw::{COut, Draw, rgba, with_out};
+use crate::host_draw::{Draw, rgba};
 use crate::host_sheet::{self, Fill, TROPHY_CELL, TROPHY_Y};
 
 /// `RSX_UI_TROPHY_MAX`.
@@ -557,34 +557,6 @@ pub extern "C" fn ph_tr_hidden_shown() -> c_int {
     c_int::from(hidden_shown())
 }
 
-/// `void ph_draw_trophy_popup(ui_out* o, int sw)`: [`draw_popup`].
-///
-/// # Safety
-/// As `host_draw::with_out`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_draw_trophy_popup(o: *mut COut, sw: c_int) {
-    // SAFETY: as the caller promises.
-    unsafe { with_out(o, |d| draw_popup(d, sw, Instant::now())) };
-}
-
-/// `void ph_draw_trophy_page(ui_out* o, float x0, float x1, float y, float y1, float pad)`:
-/// [`draw_page`].
-///
-/// # Safety
-/// As `host_draw::with_out`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_draw_trophy_page(
-    o: *mut COut,
-    x0: f32,
-    x1: f32,
-    y: f32,
-    y1: f32,
-    pad: f32,
-) {
-    // SAFETY: as the caller promises.
-    unsafe { with_out(o, |d| draw_page(d, x0, x1, y, y1, pad)) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,7 +571,7 @@ mod tests {
             ascent: 15,
             atlas_w: 1024,
             atlas_h: 64,
-            pixels: std::ptr::null_mut(),
+            pixels: Vec::new(),
             g: [Glyph {
                 x: 8,
                 y: 0,

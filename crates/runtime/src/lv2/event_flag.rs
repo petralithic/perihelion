@@ -8,7 +8,7 @@
 
 use std::sync::{Condvar, Mutex as HostMutex, MutexGuard, PoisonError};
 
-use super::cell::{EAGAIN, EBUSY, ECANCELED, ESRCH, ETIMEDOUT, OK, deadline};
+use super::cell::{EBUSY, ECANCELED, ESRCH, ETIMEDOUT, OK, Turn, deadline};
 use super::event_queue::park;
 
 /// Flags alive at once.
@@ -39,6 +39,7 @@ struct Flag {
     changed: Condvar,
 }
 
+static TURN: Turn = Turn::new();
 static TABLE: [Flag; MAX] = [const {
     Flag {
         state: HostMutex::new(State {
@@ -109,15 +110,15 @@ impl State {
 /// # Errors
 /// `EAGAIN` when all [`MAX`] are in use.
 pub fn create(pattern: u64) -> Result<u32, i32> {
-    for (id, f) in (1..).zip(&TABLE) {
-        let mut s = lock(f);
-        if !s.live {
+    TURN.give(MAX, |i| {
+        let mut s = lock(&TABLE[i]);
+        let free = !s.live;
+        if free {
             s.live = true;
             s.pattern = pattern;
-            return Ok(id);
         }
-    }
-    Err(EAGAIN)
+        free
+    })
 }
 
 /// `sys_event_flag_destroy`: `EBUSY` while threads wait on it.
@@ -423,15 +424,6 @@ pub mod ffi {
         match super::get(c.arg32(0)) {
             Ok(p) => finish(c.arg32(1), (0, Some(p))),
             Err(e) => ret(e),
-        }
-    }
-
-    /// `YDKJ_CRI_WAKE`'s probe, for `spu_workload.c` until that is Rust: sets every bit of every
-    /// flag.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn ydkj_wake_all_event_flags() {
-        for (id, _) in (1..).zip(&super::TABLE) {
-            let _ = super::set(id, u64::MAX);
         }
     }
 }

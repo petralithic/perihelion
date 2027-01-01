@@ -57,11 +57,10 @@ extern "C" {
 /* spu_ls_read128/write128 reach the check only through their per-direction
  * diagnostics gate (g_spu_ls_rdiag/wdiag, which counts an armed watch), so the
  * disabled case costs them nothing here; other callers pay one load and a
- * branch. The list lives in spu_channels.c; g_spu_ls_watch_n is -1 until the
+ * branch. The list lives in crates/runtime spu::watch; g_spu_ls_watch_n is -1 until the
  * first check reads the env. */
 extern int g_spu_ls_watch_n;
 void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr);
-unsigned* spu_ls_watch_list(int* out_n);   /* the armed lines (n may be 0) */
 /* SPU_LS_DIAG=0 (a port's lifted sources, per TU): local-store accesses
  * without the watch and probe hooks. Each is a cold call on every access,
  * and a possible call makes the compiler write every live register back to
@@ -223,11 +222,12 @@ typedef struct spu_context {
 
     /* 256 KB local store, 16-byte aligned, addressed through `ls`.
      *
-     * Indirect from when raw SPUs were run, whose local store is guest memory. Every
-     * context points it at ls_store now.
+     * Indirect because a raw SPU's local store is not private: lv2 maps it into the
+     * process at 0xE0000000 + n*0x100000, and the PPU writes it while the SPU runs
+     * (spu::raw). Such a context points `ls` at guest memory, every other one at ls_store.
      *
      * A context memset without spu_context_init would leave this NULL.
-     * spurs_policy.c memsets and calls the init immediately after; keep it so. */
+     * crates/runtime lifted_thread::reset does both at once; keep it so. */
     SPU_ALIGN16 uint8_t ls_store[SPU_LS_SIZE];
     uint8_t* ls;
 
@@ -260,7 +260,7 @@ typedef struct spu_context {
     int image_id;
 
     /* When set, a rchcnt(SPU_RdInMbox) that finds the inbound mailbox EMPTY halts
-     * the SPU (spu_halt longjmp) instead of returning 0. Lets a persistent-worker
+     * the SPU (spu_halt) instead of returning 0. Lets a persistent-worker
      * SPU (e.g. the Rubber Ducky AsyncCopy raw SPU) run SYNCHRONOUSLY: it does its
      * full init + ready-mailbox handshake, then parks the first time it idle-waits
      * for a PPU command -- no async host thread racing the PPU. */
@@ -270,7 +270,7 @@ typedef struct spu_context {
      * SPU_WrDec latches the reload value here and stamps dec_base_ns; SPU_RdDec
      * derives the live value from the host clock. Storing only the written
      * value (and returning it unchanged) makes every timed wait immortal --
-     * see SPU_RdDec in spu_channels.c. */
+     * see SPU_RdDec in spu::io. */
     uint32_t decrementer;
     uint64_t dec_base_ns;
 
@@ -315,7 +315,7 @@ typedef struct spu_context {
     uint64_t dbg_getllar;      /* SPU_PUTLLC_WHY: GETLLARs issued      */
     SPU_ALIGN16 uint8_t resv_line[128]; /* snapshot of the line at GETLLAR time; 16-aligned for lockline.rs load() */
 
-    /* SPURS policy-module run mode (spurs_policy.c): nonzero while a lifted
+    /* SPURS policy-module run mode (crates/runtime spurs/policy.rs): nonzero while a lifted
      * policy module runs under the HLE'd kernel handoff. spu_indirect_branch
      * intercepts branches to the two reserved kernel-service addresses below
      * only when this is set. */
@@ -346,7 +346,7 @@ typedef struct spu_context {
      * pc. Set by the dispatcher on entry into such code; only that code reads it. */
     int32_t reloc_delta;
 
-    /* Dispatch cache (spu_lifted_lookup, spu_channels.c). dcache_id names this
+    /* Dispatch cache (spu_lifted_lookup, spu::code). dcache_id names this
      * context's current lifetime: 0 after spu_context_init (or a zeroed
      * allocation) until its first cached dispatch, so a context reset at the
      * same address never meets an earlier lifetime's entries. dcache_residency
@@ -374,7 +374,7 @@ typedef struct spu_context {
 
     /* Trampoline steps taken since this context started running. Only needed
      * to tell a job's INITIAL entry at LS 0 from a later return to LS 0, which
-     * means something quite different (see spu_task_launch_check). */
+     * means something quite different (spu::steps). */
     uint32_t steps;
     int      module_img_a00;
 
@@ -386,21 +386,10 @@ typedef struct spu_context {
     uint64_t lockstep_release_tb;
     uint64_t dec_start_tb;
 
-    /* Channel-stall contract (spu_channels.c): a blocking spu_rdch on an empty
-     * RdInMbox/RdSigNotify/RdEventStat parks the SPU host thread on this per-SPU
-     * CV until a producer (mailbox/signal write, event raise) calls spu_ch_wake.
-     * Storage for a Win32 CONDITION_VARIABLE + SRWLOCK -- each is pointer-sized
-     * and zero-init is the valid initial value (CONDITION_VARIABLE_INIT /
-     * SRWLOCK_INIT == {0}), so spu_context_init's memset is enough. Kept as
-     * void* to avoid pulling <windows.h> into this widely-included header;
-     * spu_channels.c casts to the real types. */
-    void* ch_wait_cv;
-    void* ch_wait_lock;
-
     /* --- SPU interrupt facility (faithful; WWS jobmanager depends on it) ---
      * The bi-family E/D bits (bie/bid, irete/iretd...) toggle int_enable; while
      * enabled, a pending (event_status & event_mask) vectors execution to LS 0
-     * at the next trampoline transfer (SPU_DRAIN hook -> spu_take_interrupt):
+     * at the next trampoline transfer (spu::run, take_interrupt):
      * srr0 <- interrupted pc, int_enable <- 0, pc <- target of the guest-planted
      * branch instruction AT LS 0 (pm_wwsjob's entry writes `bra 0xA2C` there).
      * The handler returns via iret (pc <- srr0). */
@@ -440,7 +429,7 @@ typedef struct spu_context {
     uint32_t list_stall_cmd[32];          /* base (non-list) MFC command, per tag */
 
     /* Register file saved when an interrupt is taken, restored at its iret
-     * (spu_drain.c). Per context: it used to be an 8-slot global table claimed
+     * (spu::run). Per context: it used to be an 8-slot global table claimed
      * without a lock, and two SPU threads taking interrupts at once could take
      * the same slot -- one lost its save and returned from the handler with
      * the handler's registers. */
@@ -461,7 +450,7 @@ typedef struct spu_context {
      * run (Aphelion's spu_lifter.py --reloc, spu_mark_overlay_relocatable). A job
      * loads some modules at a base of its own choosing -- one in A Crack in
      * Time at dozens of bases -- and the lifted code adds this to every address
-     * it derives from its own position. Set by spu_lookup_ctx on each hit (0 for
+     * it derives from its own position. Set by the lookup on each hit (0 for
      * a fixed image). Upstream's reloc_delta/canon registration is separate. */
     uint32_t ls_delta;
 
@@ -471,43 +460,29 @@ typedef struct spu_context {
      * waits, and halts the SPU there (spu_halt). Cleared by spu_context_init. */
     volatile int stop_request;
 
-    /* Nonzero while this context is in spu_coherency.c's list of reservation
+    /* Nonzero while this context is in spu::coherency's list of reservation
      * holders, so its GETLLAR can skip the lock-line lock (see
      * spu_coh_reserve_fast). Written under that lock, read by the context's
      * own thread. */
     int coh_listed;
-    /* Lock-line wakes for this context taken from spu_coherency.c's deferred
-     * list and not run yet: raised under the lock-line lock, lowered (release)
-     * after the wake. spu_coh_unregister waits for 0 (acquire), so no wake runs
-     * on a context that is gone. __atomic builtins, like coh_listed. */
-    unsigned ll_wake_refs;
 
-    /* aph: this context's cached address of its host thread's
-     * g_spu_trampoline_fn and the thread it belongs to (spu_tramp_slot).
-     * Zero in a fresh context; rewritten when the context runs on another
-     * thread. */
-    uintptr_t tramp_owner;
-    unsigned tramp_epoch;   /* g_spu_tramp_epoch when tramp_slot was taken */
-    void (**tramp_slot)(struct spu_context*);
-    /* aph: spu_drain.c's per-thread drain history, cached with tramp_slot
-     * (same owner and epoch). */
-    void* tramp_recent;
-    /* aph: this context's MFC engine (spu_channels.c mfc_for), the
-     * context address it was looked up for and the registry generation then.
-     * A hit needs both to match, so a zeroed, reset or copied context misses
-     * and looks its engine up again. Read and written only by the context's
-     * execution owner. */
-    struct mfc_engine* mfc_engine;
-    struct spu_context* mfc_engine_for;
-    uint64_t mfc_engine_generation;
+    /* The transfer a lifted function queued for the loop that called it (SPU_TRAMP_OF). */
+    void (*tramp_fn)(struct spu_context*);
+    /* The MFC engine (spu::mfc::MfcEngine): bit N of mfc_busy is set while a command of tag
+     * group N is not done, and the rest is the engine's watchdog. All zeroes is a fresh one. */
+    uint32_t mfc_busy;
+    uint64_t mfc_watchdog[5];
     /* Perihelion: a private context's channels and their owner (spu_chan_override). */
     const spu_chan_override* chan_override;
     void* chan_user;
+    /* The running thread's step history (spu::steps), from the start of a run to its end
+     * (spu::run); NULL outside one. */
+    void* recent;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
  * (Sn from a list stall, Tg, its own Lr poll, WrEventAck) and others (a PPU
- * store or a peer SPU's PUT/PUTLLC raising Lr through spu_coherency.c). A
+ * store or a peer SPU's PUT/PUTLLC raising Lr through spu::coherency). A
  * plain |= on each side loses bits: the Sn of a stalled DMA list vanished
  * under a concurrent Lr raise, leaving the list parked (list_stall_stat set)
  * with Sn clear, and the job manager that armed it waiting for its interrupt
@@ -529,7 +504,7 @@ typedef struct spu_context {
 #define SPURS_PM_SELECT_WORKLOAD_LS  0x9D0u
 
 /* The taskset policy module's syscall trampoline. The full resolver
- * (spu_channels.c) treats a branch here as special. */
+ * (spu::code::branch) treats a branch here as special. */
 #define SPURS_TASKSET_PM_SYSCALL_LS  0xA70u
 
 /* Image whose dispatch must always reach the full resolver: the CRI audio
@@ -546,11 +521,6 @@ void spu_call_indirect(spu_context* ctx);
 /* ---------------------------------------------------------------------------
  * Initialization
  * -----------------------------------------------------------------------*/
-/* Release private DMA state only when the execution owner has stopped using
- * the context. Pair with spu_coh_unregister before a reset or destruction. */
-void spu_mfc_release(spu_context* ctx);
-void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
-
 static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
 {
     memset(ctx, 0, sizeof(*ctx));
@@ -642,9 +612,8 @@ static inline __m128i spu_ls_bswap_words(__m128i x) {
  * load and a branch. */
 
 /* The diagnostic gates the inline helpers below read. Defined here rather than
- * in spu_channels.c, as one merged definition per program (selectany / weak),
- * so every target that includes this header links whether or not it builds
- * spu_channels.c -- the SPU unit tests and sync_stress do not. */
+ * in the runtime, as one merged definition per program (selectany / weak), so
+ * every target that includes this header links without it. */
 #if defined(_MSC_VER)
 #  define SPU_GATE __declspec(selectany)
 #else
@@ -703,7 +672,8 @@ static SPU_NOINLINE_COLD void spu_ls_read_probe(const spu_context* ctx, uint32_t
 
 /* SPU_LS_IN_CONTEXT=1 (a port's lifted sources, per TU): the 128-bit
  * local-store accesses address ctx->ls_store instead of through ctx->ls.
- * Both name the same bytes. Through the pointer, the
+ * Both name the same bytes unless the context is a raw SPU's, whose programs
+ * spu::raw interprets in a build that set this. Through the pointer, the
  * compiler cannot tell a local-store store from a store to the register file
  * (ls points into the context), so after every stqd it reloaded ctx->ls and
  * every register the loop carries; at a constant offset from ctx, masked to
@@ -713,6 +683,8 @@ static SPU_NOINLINE_COLD void spu_ls_read_probe(const spu_context* ctx, uint32_t
 #endif
 #if SPU_LS_IN_CONTEXT
 #define SPU_LS_BASE(ctx) ((ctx)->ls_store)
+extern int g_spu_ls_in_context;   /* spu::code */
+__attribute__((constructor)) static void spu_note_ls_in_context(void) { g_spu_ls_in_context = 1; }
 #else
 #define SPU_LS_BASE(ctx) ((ctx)->ls)
 #endif
@@ -761,7 +733,7 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 static SPU_NOINLINE_COLD void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
 {
     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode) {
-        extern int g_wws_code_probe;   /* defined in spu_channels.c, capped */
+        extern int g_wws_code_probe;   /* defined above, capped */
         if (g_wws_code_probe < 6) {
             g_wws_code_probe++;
             uint32_t codeLsa = val._u32[0];
@@ -836,15 +808,6 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
     uint8_t* p = &SPU_LS_BASE(ctx)[lsa];
-    /* aph: SPU_LS_FILL_GUARD=1 builds name the lifted function storing
-     * the 0x8000 fill pattern into the policy module (LS < 0x2000) -- the
-     * runaway fill that once wiped local store and hung the job pipeline. */
-#if SPU_LS_FILL_GUARD
-    if (lsa < 0x2000u && val._u32[0] == 0x80008000u && val._u32[3] == 0x80008000u) {
-        extern void spu_ls_fill_guard(spu_context*, uint32_t);
-        spu_ls_fill_guard(ctx, lsa);
-    }
-#endif
 #if defined(__ARM_NEON)
     vst1q_u8(p, vrev32q_u8(vld1q_u8(val._u8)));   /* rev32; str q */
 #elif SPU_LS_VEC
@@ -925,7 +888,7 @@ static inline u128 spu_make_preferred_u32(uint32_t val)
 #define SPU_CH_UNLOCK(ch) _InterlockedExchange(&(ch)->lock, 0)
 #else
 #if defined(_WIN32)
-void spu_spin_wait(volatile long* lock);   /* spu_coherency.c: pause, yield; never a bare exchange loop */
+void spu_spin_wait(volatile long* lock);   /* spu::coherency: pause, yield; never a bare exchange loop */
 #define SPU_CH_LOCK(ch)   while (__atomic_exchange_n(&(ch)->lock, 1, __ATOMIC_ACQUIRE)) spu_spin_wait(&(ch)->lock)
 #else
 #define SPU_CH_LOCK(ch)   while (__atomic_exchange_n(&(ch)->lock, 1, __ATOMIC_ACQUIRE)) {}
@@ -978,13 +941,12 @@ static inline int spu_channel_has_data(const spu_channel* ch)
  * SPU_DRAIN trampoline execution model (faithful-adopt, from canersaka's fork).
  *
  * Replaces the musttail SPU_TAILCALL chain: a cross-function transfer sets
- * ctx->pc + g_spu_trampoline_fn and RETURNS (unwinds the host stack); the
+ * ctx->pc + ctx->tramp_fn and RETURNS (unwinds the host stack); the
  * enclosing SPU_DRAIN loop re-enters. This keeps the host stack bounded and
  * gives ONE central per-transfer hook (lockstep tick, later flight recorder).
  * The lifter (tools/spu_lifter.py) emits: calls as a bracketed nested host call
  * + SPU_DRAIN; tail/indirect branches as trampoline-set + return; `bi $r0` as
- * SPU_RET. Hooks below are STUBS for now (spu_drain.c) -- lockstep/fltrec land
- * in later milestones.
+ * SPU_RET. The loops are spu::run's, and what happens per step is spu::steps'.
  * -----------------------------------------------------------------------*/
 #if defined(_MSC_VER)
 #  define SPU_THREAD_LOCAL __declspec(thread)
@@ -992,25 +954,11 @@ static inline int spu_channel_has_data(const spu_channel* ch)
 #  define SPU_THREAD_LOCAL __thread
 #endif
 
-/* Indirect-branch dispatcher (spu_channels.c): resolves ctx->pc to a lifted
+/* Indirect-branch dispatcher (spu::code::branch): resolves ctx->pc to a lifted
  * function in the active image and runs it. Referenced by SPU_RET/SPU_DRAIN. */
 void spu_indirect_branch(spu_context* ctx);
 
-/* Pending cross-function transfer target; NULL when none. Thread-local: each
- * spu_context is pinned to one host thread for its lifetime. */
-extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
-
-/* Ring of the last PCs this SPU thread executed, for the unlifted-branch
- * report. The dispatcher records indirect branches; SPU_DRAIN records every
- * trampoline hop, which is the one that actually precedes a bad branch. */
-extern SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
-extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
-
-/* Central per-transfer hooks (stubbed in spu_drain.c until their milestones). */
 void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */
-void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    */
-/* Complete ordered hop; the launch-only ABI above does not tick lockstep. */
-void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*));
 extern unsigned g_spu_stack_reset_count; /* read-only outside registration */
 static inline int spu_stack_reset_needed(const spu_context* ctx)
 {
@@ -1037,105 +985,9 @@ static inline void spu_depth_guard_check(spu_context* ctx)
     uint32_t limit = g_spu_depth_guard_limit;
     if (!limit || ctx->host_depth >= limit / 2) spu_depth_guard(ctx);
 }
-int  spu_tailret_enabled(void);
-/* Take a pending SPU interrupt (spu_drain.c): srr0 <- ctx->pc, int_enable <- 0,
- * decode the guest-planted branch at LS 0 into ctx->pc, and return the
- * dispatcher to run instead of the interrupted transfer. Returns `tf`
- * unchanged (interrupt not taken) if LS 0 holds no branch instruction. */
-void (*spu_take_interrupt(spu_context* ctx,
-                          void (*tf)(spu_context*)))(spu_context*);
-/* SPU_IRQWAIT_DIAG=1 (spu_drain.c): interrupts enabled with nothing pending to
- * take. A guest that enables interrupts and spins until its handler runs (a
- * job manager waiting on an event) reports what it is waiting on every 2^22
- * such dispatches. g_spu_irqwait_diag is -1 until the first call reads the
- * variable, then 0/1, so with it off the dispatch loop pays one load. */
-SPU_GATE int g_spu_irqwait_diag = -1;
-void spu_irqwait_diag(spu_context* ctx);
-
 /* Drain a translated call up to its explicit architectural return PC.
  * spu_drain_call (below, after g_spu_direct) is the inline front of it. */
 void spu_drain_call_full(spu_context* ctx, uint32_t return_pc);
-/* SPU_PCHIST=1: bucket SPU execution by the GPU module's own symbols.
- *
- * SPU_VRAMPC showed 3.7M VRAM writes from Host2Local_Body and ZERO from
- * DrawRect/DrawEdge, i.e. the rasteriser never writes a pixel. That leaves two
- * possibilities -- the draw commands never arrive, or they arrive and main
- * never dispatches them -- and the difference is whether DrawRect/DrawEdge are
- * ENTERED at all. This counts entries rather than writes, one increment per
- * trampoline hop, which is the cheapest place that sees every transfer of
- * control.
- *
- * Extents from the .symtab embedded in ps1_netemu (firmware file offset
- * 0x171100), so they are exact rather than guessed. */
-static inline void spu_pchist_tick(const spu_context* ctx)
-{
-    static int en = -1;
-    if (en < 0) en = getenv("SPU_PCHIST") ? 1 : 0;
-    if (!en) return;
-    static unsigned long long b[8][8], n;
-    const unsigned sp = (unsigned)(ctx->spu_id & 7u);
-    const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
-    const int k = pc < 0x00188u ? 0
-                : pc < 0x00350u ? 1     /* BlockClear */
-                : pc < 0x00758u ? 2     /* Host2Local_Body */
-                : pc < 0x00928u ? 3     /* Host2Local */
-                : pc < 0x010F8u ? 4     /* Local2Local */
-                : pc < 0x051E8u ? 5     /* main */
-                : pc < 0x08700u ? 6     /* DrawRect */
-                : pc < 0x1493Cu ? 7     /* DrawEdge */
-                : 0;
-    b[sp][k]++;
-    if ((++n % 4000000ull) == 0) {
-        static const char* nm[8] = { "other", "BlockClear", "H2L_Body",
-            "Host2Local", "Local2Local", "main", "DrawRect", "DrawEdge" };
-        fprintf(stderr, "[pchist] %llu hops\n", n);
-        for (unsigned q = 0; q < 8; q++) {
-            int any = 0;
-            for (int j = 0; j < 8; j++) if (b[q][j]) any = 1;
-            if (!any) continue;
-            fprintf(stderr, "   spu%u", q);
-            for (int j = 0; j < 8; j++)
-                if (b[q][j]) fprintf(stderr, " %s=%llu", nm[j], b[q][j]);
-            fprintf(stderr, "\n");
-        }
-        fflush(stderr);
-    }
-}
-
-/* Drain the pending trampoline chain: run each queued transfer target until
- * none remain. The one central hook site for the faithful execution model. */
-#define SPU_DRAIN(ctx) do {                                    \
-        spu_depth_guard_check(ctx);                            \
-        while (g_spu_trampoline_fn) {                           \
-            /* SPU_TAILRET=1: a pending transfer whose target equals the   \
-             * link register IS a return. SPU_RET only recognises `bi $r0`;\
-             * code returning through another register (`bi $r6`, r6 = the \
-             * link) lowers as a transfer, so the host frame opened by the \
-             * matching brsl/bisl never pops and a poll loop nests a frame \
-             * per iteration until the host stack dies. Off by default --  \
-             * this changes core dispatch for every title. */              \
-            if (spu_tailret_enabled() && (ctx)->host_depth > 0 &&          \
-                (((uint32_t)(ctx)->pc & SPU_LS_MASK) ==                    \
-                 ((ctx)->gpr[0]._u32[0] & SPU_LS_MASK))) {                 \
-                g_spu_trampoline_fn = 0;                                   \
-                break;                                                     \
-            }                                                              \
-            void (*_tf)(spu_context*) = g_spu_trampoline_fn;    \
-            g_spu_trampoline_fn = 0;                            \
-            spu_drain_hop((ctx), _tf);                          \
-            if ((ctx)->int_enable &&                            \
-                ((ctx)->event_status & (ctx)->event_mask))      \
-                _tf = spu_take_interrupt((ctx), _tf);          \
-            else if (__builtin_expect(g_spu_irqwait_diag != 0, 0) && \
-                     (ctx)->int_enable)                         \
-                spu_irqwait_diag(ctx);                         \
-            spu_pchist_tick(ctx);                              \
-            g_spu_pch[g_spu_pch_n++ & 7u] =                    \
-                (uint32_t)((ctx)->pc & SPU_LS_MASK);           \
-            _tf(ctx);                                          \
-        }                                                      \
-    } while (0)
-
 /* A lifted cross-function branch with a known target (br, the conditional
  * branches, a fall-through into the next function). It used to set the
  * trampoline and return, and the enclosing drain loop called the target: a
@@ -1147,56 +999,19 @@ static inline void spu_pchist_tick(const spu_context* ctx)
  * with interrupts enabled. Anything else takes the trampoline as before. Tail calls need
  * clang's musttail; other compilers always take the trampoline.
  * PS3_SPU_DIRECT=0 = always the trampoline; the diagnostics that watch each
- * drain step (SPU_LOCKSTEP, SPU_STEPTRACE, SPURS_PM_FLOW, ...) turn it off
- * too (spu_drain.c). */
-extern volatile int g_spu_direct;                /* spu_drain.c: -1 unread, 0 off, 1 on */
-extern uint8_t g_spu_stack_reset_hint[1024];     /* spu_channels.c, by (entry >> 2) & 1023 */
-void spu_direct_init(void);
+ * drain step (SPU_LOCKSTEP, SPU_STEPTRACE, ...) turn it off too (spu::steps). */
+extern volatile int g_spu_direct;                /* spu::steps: -1 unread, 0 off, 1 on */
+extern uint8_t g_spu_stack_reset_hint[1024];     /* spu::code::branch, by (entry >> 2) & 1023 */
 /* aph: every lifted call is `callee(ctx); spu_drain_call(ctx, ret);`, and
  * nearly always the callee has already come back through SPU_RET to ret with
  * nothing queued. spu_drain_call_full set up its loop for that anyway (its
- * return state, the interrupt frame, two thread-local lookups and the trace
- * notes) only to find it was done. With direct tail calls on (so none of the
- * step-watching diagnostics, SPU_TRACE_RING included, is running) that case
- * is answered here: the same depth check, then return. Anything else, or
+ * return state, the interrupt frame) only to find it was done. With direct tail
+ * calls on (so none of the step-watching diagnostics is running) that case is
+ * answered here: the same depth check, then return. Anything else, or
  * the first call before g_spu_direct is read, takes the full drain. */
-/* aph: on macOS every access to a thread-local is a call into the TLV
- * resolver, and lifted SPU code writes g_spu_trampoline_fn at every exit
- * (21k sites in A Crack in Time's images). A shared library on Linux and
- * Android (the game is one there) reaches its thread-locals through TLSDESC,
- * also a resolver call each time. On arm64 the thread's identity is one
- * register read (TPIDRRO_EL0, the TSD base, on Apple; TPIDR_EL0, the thread
- * pointer, on Linux), so each
- * context keeps the slot's address for the thread it last ran on and lifted
- * code goes through that (spu_lifter.py emits SPU_TRAMP_OF(ctx) at each exit). Same
- * variable, so mixing with direct accesses elsewhere is fine. */
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__)) && !defined(SPU_DRAIN_CALL_STUB)
-#  define SPU_TRAMP_FAST 1
-extern unsigned g_spu_tramp_epoch;                               /* spu_drain.c */
-void (**spu_tramp_slot_take(spu_context* c, uintptr_t owner))(spu_context*);   /* spu_drain.c */
-static inline void (**spu_tramp_slot(spu_context* c))(spu_context*)
-{
-    uintptr_t t;
-#if defined(__APPLE__)
-    __asm__("mrs %0, tpidrro_el0" : "=r"(t));
-#else
-    __asm__("mrs %0, tpidr_el0" : "=r"(t));   /* the thread pointer: one per live thread */
-#endif
-    /* A host thread that ends gives its TSD base back to libpthread, and a
-     * new thread can get the same one with its thread-locals somewhere else.
-     * Every thread that took a slot bumps g_spu_tramp_epoch as it exits
-     * (spu_tramp_slot_take), so a slot taken before that is taken again. The
-     * exit happens before the reuse (through libpthread's own lock and the new
-     * thread's creation), so a relaxed load sees the bump. */
-    if (__builtin_expect(c->tramp_owner != t ||
-                         c->tramp_epoch != __atomic_load_n(&g_spu_tramp_epoch, __ATOMIC_RELAXED), 0))
-        return spu_tramp_slot_take(c, t);
-    return c->tramp_slot;
-}
-#  define SPU_TRAMP_OF(c) (*spu_tramp_slot(c))
-#else
-#  define SPU_TRAMP_OF(c) g_spu_trampoline_fn
-#endif
+/* The pending transfer: NULL when none. */
+#define SPU_TRAMP_OF(c) ((c)->tramp_fn)
+void spu_drain_all(spu_context* ctx);   /* spu::run: runs queued transfers until none is left */
 #ifndef SPU_DRAIN_CALL_STUB   /* tests that supply their own spu_drain_call */
 static inline void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
@@ -1223,13 +1038,13 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc);   /* the test supplie
             (ctx)->steps && !g_spu_stack_reset_hint[(_dpc >> 2) & 1023u] &&    \
             !((ctx)->int_enable && ((ctx)->event_status & (ctx)->event_mask))) \
             __attribute__((musttail)) return FN(ctx);                         \
-        g_spu_trampoline_fn = FN;                                             \
+        SPU_TRAMP_OF(ctx) = FN;                                             \
         return;                                                               \
     } while (0)
 #else
 #define SPU_DIRECT(ctx, PC, FN) do {                                          \
         (ctx)->pc = (PC);                                                     \
-        g_spu_trampoline_fn = FN;                                             \
+        SPU_TRAMP_OF(ctx) = FN;                                             \
         return;                                                               \
     } while (0)
 #endif
@@ -1241,7 +1056,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc);   /* the test supplie
 #define SPU_RET(ctx) do {                                      \
         (ctx)->pc = (ctx)->gpr[0]._u32[0];                     \
         if ((ctx)->host_depth == 0)                            \
-            g_spu_trampoline_fn = spu_indirect_branch;         \
+            SPU_TRAMP_OF(ctx) = spu_indirect_branch;         \
         return;                                                \
     } while (0)
 
@@ -1251,7 +1066,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc);   /* the test supplie
  * the guest is going, and spu_drain_call's return-address check can then
  * never match -- it restarts dispatch from r0's stale value instead. Same
  * host-frame return as SPU_RET, publishing the register actually branched. */
-#define SPU_RET_REG(ctx, n) do {                                       (ctx)->pc = (ctx)->gpr[n]._u32[0];                             if ((ctx)->host_depth == 0)                                        g_spu_trampoline_fn = spu_indirect_branch;                 return;                                                    } while (0)
+#define SPU_RET_REG(ctx, n) do {                                       (ctx)->pc = (ctx)->gpr[n]._u32[0];                             if ((ctx)->host_depth == 0)                                        SPU_TRAMP_OF(ctx) = spu_indirect_branch;                 return;                                                    } while (0)
 
 #ifdef __cplusplus
 } /* extern "C" */

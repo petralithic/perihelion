@@ -114,32 +114,85 @@ impl Save<'_> {
             ("SUB_TITLE", TEXT, 128, self.subtitle),
             ("TITLE", TEXT, 128, self.title),
         ];
-        let (mut index, mut keys, mut values) = (Vec::new(), Vec::new(), Vec::new());
-        for (key, format, room, value) in entries {
-            let (key_at, value_at) = (keys.len() as u16, values.len() as u32);
-            keys.extend(key.bytes().chain([0]));
-            let kept = if format == TEXT {
-                &value[..value.len().min(room - 1)]
-            } else {
-                value
-            };
-            let len = kept.len() + usize::from(format == TEXT);
-            values.extend(kept);
-            values.resize(value_at as usize + room, 0);
-            index.extend(key_at.to_le_bytes());
-            index.extend(format.to_le_bytes());
-            for n in [len as u32, room as u32, value_at] {
-                index.extend(n.to_le_bytes());
-            }
-        }
-        keys.resize(keys.len().next_multiple_of(4), 0);
-        let keys_at = HEADER + index.len();
-        let mut file = [MAGIC, VERSION].concat();
-        for n in [keys_at, keys_at + keys.len(), entries.len()] {
-            file.extend((n as u32).to_le_bytes());
-        }
-        [file, index, keys, values].concat()
+        file_of(&entries)
     }
+}
+
+/// What a title says about a data folder it has made, which holds no program.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameData {
+    pub title: Vec<u8>,
+    /// The title in the system's languages, from Japanese on. An empty one is left out.
+    pub titles: Vec<Vec<u8>>,
+    pub id: Vec<u8>,
+    pub version: Vec<u8>,
+    pub parental_level: u32,
+    pub attribute: u32,
+    pub resolution: u32,
+    pub sound_format: u32,
+}
+
+impl GameData {
+    /// The folder's PARAM.SFO.
+    #[must_use]
+    pub fn to_psf(&self) -> Vec<u8> {
+        let ints = [
+            self.attribute,
+            self.parental_level,
+            self.resolution,
+            self.sound_format,
+        ]
+        .map(u32::to_le_bytes);
+        let keys: Vec<String> = (0..self.titles.len())
+            .map(|n| format!("TITLE_{n:02}"))
+            .collect();
+        let mut entries: Vec<Entry> = vec![
+            ("ATTRIBUTE", INT, 4, &ints[0]),
+            ("CATEGORY", TEXT, 4, b"GD"),
+            ("PARENTAL_LEVEL", INT, 4, &ints[1]),
+            ("RESOLUTION", INT, 4, &ints[2]),
+            ("SOUND_FORMAT", INT, 4, &ints[3]),
+            ("TITLE", TEXT, 128, &self.title),
+        ];
+        let named = keys.iter().zip(&self.titles).filter(|(_, t)| !t.is_empty());
+        entries.extend(named.map(|(k, t)| (k.as_str(), TEXT, 128, &t[..])));
+        entries.push(("TITLE_ID", TEXT, 16, &self.id));
+        entries.push(("VERSION", TEXT, 8, &self.version));
+        file_of(&entries)
+    }
+}
+
+/// Key, format, room and value.
+type Entry<'a> = (&'a str, u16, usize, &'a [u8]);
+
+/// A PARAM.SFO of `entries`, which are in the alphabetical order of their keys. Text too long for
+/// its room is cut.
+fn file_of(entries: &[Entry]) -> Vec<u8> {
+    let (mut index, mut keys, mut values) = (Vec::new(), Vec::new(), Vec::new());
+    for (key, format, room, value) in entries.iter().copied() {
+        let (key_at, value_at) = (keys.len() as u16, values.len() as u32);
+        keys.extend(key.bytes().chain([0]));
+        let kept = if format == TEXT {
+            &value[..value.len().min(room - 1)]
+        } else {
+            value
+        };
+        let len = kept.len() + usize::from(format == TEXT);
+        values.extend(kept);
+        values.resize(value_at as usize + room, 0);
+        index.extend(key_at.to_le_bytes());
+        index.extend(format.to_le_bytes());
+        for n in [len as u32, room as u32, value_at] {
+            index.extend(n.to_le_bytes());
+        }
+    }
+    keys.resize(keys.len().next_multiple_of(4), 0);
+    let keys_at = HEADER + index.len();
+    let mut file = [MAGIC, VERSION].concat();
+    for n in [keys_at, keys_at + keys.len(), entries.len()] {
+        file.extend((n as u32).to_le_bytes());
+    }
+    [file, index, keys, values].concat()
 }
 
 #[cfg(test)]
@@ -217,6 +270,32 @@ mod tests {
         assert_eq!(psf.int("ATTRIBUTE"), Some(1));
         assert_eq!(psf.text("ATTRIBUTE"), None);
         assert_eq!(psf.text("NONE"), None);
+    }
+
+    #[test]
+    fn a_data_folders_file_reads_back() {
+        let file = GameData {
+            title: b"Title".to_vec(),
+            titles: vec![Vec::new(), b"English".to_vec()],
+            id: b"BCES00301".to_vec(),
+            version: b"01.00".to_vec(),
+            resolution: 63,
+            ..GameData::default()
+        }
+        .to_psf();
+        let psf = Psf::parse(&file).unwrap();
+        for (key, want) in [
+            ("CATEGORY", Some(&b"GD"[..])),
+            ("TITLE", Some(b"Title")),
+            ("TITLE_00", None),
+            ("TITLE_01", Some(b"English")),
+            ("TITLE_ID", Some(b"BCES00301")),
+            ("VERSION", Some(b"01.00")),
+        ] {
+            assert_eq!(psf.text(key), want, "{key}");
+        }
+        assert_eq!(psf.int("RESOLUTION"), Some(63));
+        assert!(psf.entries.is_sorted_by_key(|e| e.0));
     }
 
     /// Every cut and every byte damaged: no panic, and never a value from outside the file.

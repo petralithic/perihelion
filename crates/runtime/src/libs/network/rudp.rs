@@ -7,6 +7,8 @@ use std::sync::{Mutex, PoisonError};
 use crate::hle::{CELL_OK, err, guest};
 use crate::libs::Lifecycle;
 
+pub mod setup;
+
 const NOT_INITIALIZED: i32 = err(0x8077_0001);
 const ALREADY_INITIALIZED: i32 = err(0x8077_0002);
 const INVALID_ARGUMENT: i32 = err(0x8077_0003);
@@ -154,9 +156,17 @@ mod tests {
         assert_eq!(guest::r32(0x14), IDLE);
         assert_eq!(cellRudpGetState(id, 0), INVALID_ARGUMENT);
         assert_eq!(cellRudpPoll(id, 1, 0x14, 0), CELL_OK);
+        assert_eq!(setup::cellRudpSetEventHandler(0x100, 0), CELL_OK);
+        assert_eq!(setup::cellRudpEnableInternalIOThread(0x4000, 1001), CELL_OK);
+        assert_eq!(setup::cellRudpSetOption(id, 1, 0x14, 4), CELL_OK);
+        assert_eq!(setup::cellRudpInitiate(id), NOT_CONNECTED);
+        assert_eq!(setup::cellRudpWrite(id), NOT_CONNECTED);
+        assert_eq!(setup::cellRudpTerminate(id), CELL_OK);
         assert_eq!(cellRudpDestroyContext(id), CELL_OK);
+        assert_eq!(setup::cellRudpInitiate(id), CTX_NOT_FOUND);
         assert_eq!(cellRudpBind(id, 0), CTX_NOT_FOUND);
         assert_eq!(cellRudpDestroyContext(id), CTX_NOT_FOUND);
         assert_eq!(cellRudpEnd(), CELL_OK);
+        assert_eq!(setup::cellRudpSetEventHandler(0x100, 0), NOT_INITIALIZED);
     }
 }

@@ -10,6 +10,8 @@ use super::sysutil;
 use crate::hle::{CELL_OK, guest};
 use std::sync::{Mutex, PoisonError};
 
+pub mod progress;
+
 const BUTTONS: u32 = 0x30;
 const YES_NO: u32 = 0x10;
 const OK: u32 = 0x20;
@@ -30,6 +32,7 @@ trait Panel {
     fn open(&self, kind: u32, text: &str, ask: bool) -> i32;
     fn answer(&self, id: i32) -> Option<i32>;
     fn close(&self, id: i32);
+    fn progress(&self, id: i32, bar: i32, percent: i32, text: Option<&str>);
 }
 
 /// The title's function to call with the button pressed.
@@ -48,6 +51,8 @@ struct Dialog {
     panel: i32,
     /// Who gets the player's answer, while the title waits for one.
     waiting: Option<Callback>,
+    /// Its progress bars, while a dialog that has them is up.
+    bars: Option<progress::Bars>,
 }
 
 impl Dialog {
@@ -55,6 +60,7 @@ impl Dialog {
         Self {
             panel: 0,
             waiting: None,
+            bars: None,
         }
     }
 
@@ -85,6 +91,7 @@ impl Dialog {
             self.panel = screen.open(kind, text, asks);
         }
         if bars {
+            self.bars = Some(progress::Bars::new(callback));
             return None; // Up until the title takes it down.
         }
         if !asks {
@@ -122,6 +129,9 @@ impl Panel for Window {
     }
     fn close(&self, id: i32) {
         crate::msg_dialog::close(id);
+    }
+    fn progress(&self, id: i32, bar: i32, percent: i32, text: Option<&str>) {
+        crate::msg_dialog::progress(id, bar, percent, text);
     }
 }
 
@@ -196,17 +206,17 @@ pub fn cellMsgDialogAbort() -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
     /// A window, or none, that notes what it is told.
     #[derive(Default)]
-    struct Screen {
+    pub struct Screen {
         window: bool,
         next: Cell<i32>,
-        answer: Cell<Option<i32>>,
-        log: RefCell<Vec<String>>,
+        pub answer: Cell<Option<i32>>,
+        pub log: RefCell<Vec<String>>,
     }
 
     impl Panel for Screen {
@@ -227,14 +237,18 @@ mod tests {
         fn close(&self, id: i32) {
             self.log.borrow_mut().push(format!("close {id}"));
         }
+        fn progress(&self, id: i32, bar: i32, percent: i32, text: Option<&str>) {
+            let line = format!("bar {id}.{bar} {percent}% {text:?}");
+            self.log.borrow_mut().push(line);
+        }
     }
 
-    const CB: Callback = Callback {
+    pub(super) const CB: Callback = Callback {
         opd: 0x100,
         userdata: 0x200,
     };
 
-    fn window() -> Screen {
+    pub fn window() -> Screen {
         Screen {
             window: true,
             ..Screen::default()

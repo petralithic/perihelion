@@ -6,6 +6,8 @@ use crate::hle::{CELL_EINVAL, CELL_OK, guest};
 use crate::local_time;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod calendar;
+
 const USEC: u64 = 1_000_000;
 /// Seconds from the PS3's epoch to Unix's.
 const EPOCH_GAP: u64 = 62_135_596_800;

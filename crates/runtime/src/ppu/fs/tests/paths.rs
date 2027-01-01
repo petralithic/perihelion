@@ -11,6 +11,7 @@ const HERE: Places = Places {
     flash: "/fw",
     usrdir: None,
     hdd_title: None,
+    relative: false,
 };
 
 fn at(p: &Places, guest: &str, files: &[&str]) -> String {
@@ -54,8 +55,8 @@ fn no_path_leaves_the_mounts() {
         ("/dev_hdd1/a/../../dev_hdd0/x", "/h0/x"),
         ("/dev_bdvd/PS3_GAME/USRDIR/../x", "/g/PS3_GAME/x"),
         ("/dev_flash/../../../etc/passwd", "/g/etc/passwd"),
-        ("../../etc/passwd", "/g/etc/passwd"),
-        ("..\\..\\etc", "/g/etc"),
+        ("/../../etc/passwd", "/g/etc/passwd"),
+        ("/..\\..\\etc", "/g/etc"),
         ("//etc/passwd", "/g/etc/passwd"),
         ("/dev_hdd0/home/../../../x", "/g/x"),
     ] {
@@ -91,7 +92,6 @@ fn both_shapes_of_a_game_folder_are_found() {
         ("/app_home/deep/USRDIR/a", "/g/USRDIR/a"),
         ("/dev_bdvd/PS3_GAME/USRDIR/a", "/g/extracted/USRDIR/a"),
         // A title's working folder is its USRDIR.
-        ("Data/first.xml", "/g/USRDIR/Data/first.xml"),
         ("/Data/first.xml", "/g/USRDIR/Data/first.xml"),
         ("/app_home/Data/a", "/g/PS3_GAME/USRDIR/Data/a"),
     ] {
@@ -143,4 +143,20 @@ fn windows_names_that_are_not_files_are_refused() {
     let same = "/dev_hdd0/Jeux vidéo (été)/console/com10/nul_1";
     assert_eq!(canonical(same, true).as_deref(), Some(same));
     assert_eq!(canonical("/a./b ", true).as_deref(), Some("/a/b"));
+}
+
+/// Into the Nexus asks for "packed/game/game.psarc" before its data is installed. It was found on
+/// the disc, and the installer waited for ever for the game to close it.
+#[test]
+fn a_path_without_a_slash_is_no_file() {
+    let file = "/g/PS3_GAME/USRDIR/packed/game/game.psarc";
+    let guest = "packed/game/game.psarc";
+    for guest in [guest, "", ".", "../../etc/passwd"] {
+        assert_eq!(resolve(&HERE, guest, |f| f == file), None, "{guest:?}");
+    }
+    let lenient = Places {
+        relative: true,
+        ..HERE
+    };
+    assert_eq!(at(&lenient, guest, &[file]), file);
 }

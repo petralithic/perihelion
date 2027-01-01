@@ -5,6 +5,7 @@ use crate::rsx::dispatch::Rsx;
 use crate::rsx::vertex_fetch::{NUM_ATTR, Regs};
 
 /// Elements `first..first + count` of the vertex arrays, or of the index array.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Batch {
     pub first: u32,
@@ -112,6 +113,30 @@ impl Group {
                 || self.inline.is_some_and(|i| i.bytes != 0)
                 || rsx.inline_dropped != self.dropped_at_begin);
         self.any && !self.broken && !mixed
+    }
+
+    /// Another's draw instead of its own.
+    pub fn set(
+        &mut self,
+        arrays: &[Batch],
+        indexed: &[Batch],
+        immediate: &[Immediate],
+        inline: Option<Inline>,
+    ) {
+        self.arrays.clear();
+        self.arrays.extend_from_slice(arrays);
+        self.indexed.clear();
+        self.indexed.extend_from_slice(indexed);
+        self.immediate.clear();
+        self.immediate.extend_from_slice(immediate);
+        self.inline = inline;
+    }
+
+    /// How many vertices the group names.
+    #[must_use]
+    pub fn vertices(&self) -> u64 {
+        let named = self.arrays.iter().chain(&self.indexed);
+        named.map(|b| u64::from(b.count)).sum::<u64>() + self.immediate.len() as u64
     }
 
     /// The first element the group names.

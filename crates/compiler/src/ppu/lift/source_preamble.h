@@ -59,20 +59,10 @@ static inline double ppu_fp_default_qnan(void)
  * order only matters once the result is known to be NaN. Same values. */
 static inline double ppu_fp_bin(double a, double b, double r)
 {
-#if defined(PPU_FASTMEM)
-    /* A NaN operand always makes the IEEE result NaN, so a non-NaN result
-     * proves both operands were numbers: one compare on the common path, and
-     * the operand order only matters once the result is known to be NaN. */
     if (__builtin_expect(r == r, 1)) return r;
     if (a != a) return ppu_fp_quiet(a);
     if (b != b) return ppu_fp_quiet(b);
     return ppu_fp_default_qnan();
-#else
-    if (a != a) return ppu_fp_quiet(a);
-    if (b != b) return ppu_fp_quiet(b);
-    if (r != r) return ppu_fp_default_qnan();
-    return r;
-#endif
 }
 #else
 static inline double ppu_fp_bin(double a, double b, double r) { (void)a; (void)b; return r; }
@@ -81,30 +71,31 @@ static inline double ppu_fadd(double a, double b) { return ppu_fp_bin(a, b, a + 
 static inline double ppu_fsub(double a, double b) { return ppu_fp_bin(a, b, a - b); }
 static inline double ppu_fmul(double a, double b) { return ppu_fp_bin(a, b, a * b); }
 static inline double ppu_fdiv(double a, double b) { return ppu_fp_bin(a, b, a / b); }
+/* -r, for r the result of an fma(). clang for arm64 turns the plain negation into one
+ * fnmadd, which negates the operands: where product and addend cancel that is +0, and
+ * Book I negates the rounded result, -0. The empty asm keeps the two apart. */
+static inline double ppu_fp_negate(double r)
+{
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__("" : "+w"(r));
+#endif
+    return -r;
+}
 /* FRT = (neg_res ? - : +)([FRA*FRC] + (neg_b ? -FRB : FRB)), fused.
  * NaN priority: FRA, FRB, FRC (negations never apply to propagated NaNs). */
 static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int neg_res)
 {
 #ifndef PPU_FAST_FP
-#if defined(PPU_FASTMEM)
     /* fma() of a NaN operand is NaN: a number result means none was (see ppu_fp_bin) */
     double r = fma(a, c, neg_b ? -b : b);
-    if (__builtin_expect(r == r, 1)) return neg_res ? -r : r;
+    if (__builtin_expect(r == r, 1)) return neg_res ? ppu_fp_negate(r) : r;
     if (a != a) return ppu_fp_quiet(a);
     if (b != b) return ppu_fp_quiet(b);
     if (c != c) return ppu_fp_quiet(c);
     return ppu_fp_default_qnan();
 #else
-    if (a != a) return ppu_fp_quiet(a);
-    if (b != b) return ppu_fp_quiet(b);
-    if (c != c) return ppu_fp_quiet(c);
     double r = fma(a, c, neg_b ? -b : b);
-    if (r != r) return ppu_fp_default_qnan();
-    return neg_res ? -r : r;
-#endif
-#else
-    double r = fma(a, c, neg_b ? -b : b);
-    return neg_res ? -r : r;
+    return neg_res ? ppu_fp_negate(r) : r;
 #endif
 }
 /* Round to single: the result must be representable in single format, NaNs
@@ -268,7 +259,7 @@ extern "C" void ppu_straight_run(ppu_context* ctx, uint32_t start, uint32_t end)
  * name the lifted code has always used. It was a thread-local, and on macOS
  * every read of one goes through the TLV getter: DRAIN_TRAMPOLINE reads it
  * after every call. Code outside the lifted functions drains a context with
- * ppu_tramp_drain (ppu_loader.cpp). */
+ * ppu_tramp_drain (crates/runtime ppu/dispatch.rs). */
 #define g_trampoline_fn (ctx->tramp)
 
 /* Drain pending trampolines after any call that might set g_trampoline_fn.

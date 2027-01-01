@@ -15,13 +15,12 @@
 //!   of its own; the general ones are in [`Diag`], read once, behind one flag.
 //! - Nothing allocates per command.
 //!
-//! C reaches it through `spu_dma.h`, which keeps only the inline field reads and writes of the
-//! channel interface (a tag status update and read is one AND and a load, and costs less than
-//! a call) and declares the rest, which is here under the C names.
+//! The channels ([`super::io`]) drive it. `spu_dma.h` declares the few functions C still calls.
 
 mod cmd;
-pub(crate) mod ctx;
+pub mod ctx;
 mod diag;
+pub mod direct;
 mod host;
 mod list;
 mod repeat;
@@ -29,63 +28,52 @@ mod xfer;
 
 use std::ffi::c_int;
 use std::ptr::NonNull;
+use std::time::Duration;
 
 pub use cmd::{Command, Kind};
 pub use ctx::{Spu, SpuCtx};
 pub use diag::Diag;
-pub use host::{CHost, CopyHook, Host, XferHook, g_spu_get_copy_hook_size};
+pub use host::{
+    CHost, CopyHook, Host, XferHook, g_spu_get_copy_hook_size, guest, line_committed,
+    range_committed,
+};
 pub use list::Cursor;
 pub use repeat::{Backoff, Policy, Repeat, Step};
-pub use xfer::{MAX_SIZE, Rejected, malformed};
+pub use xfer::{MAX_SIZE, Rejected, malformed, prefetch_line as prefetch};
 
 use crate::spu::ls::LS_SIZE;
 
 const MASK: u32 = LS_SIZE as u32 - 1;
 
-/// The repeat episode being reported (`SPU_DMA_REPEAT_LOG`): where and when it started, and the
-/// repeated transfer's size.
+/// The repeat episode being reported (`SPU_DMA_REPEAT_LOG`): where it started, and the repeated
+/// transfer's size.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Episode {
-    pub start_ms: u64,
     pub pc: u32,
     pub size: u32,
 }
 
-/// One SPU context's MFC (`mfc_engine` in `spu_dma.h`, which C sizes and embeds).
+/// One SPU context's MFC, which lives in the context. All zeroes is a fresh one.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MfcEngine {
-    /// Bit `t`: tag group `t` has no transfer outstanding.
-    pub tag_completed: u32,
-    /// Commands in flight: always 0, since every command completes as it is issued. C reports
-    /// `MFC_Cmd`'s channel count from it.
-    pub queue_count: u32,
+    /// Bit `t`: a command of tag group `t` is not done: its list is parked, or it was refused.
+    pub busy: u32,
     pub repeat: Repeat,
     pub episode: Episode,
 }
 
 const _: () = assert!(size_of::<MfcEngine>() == 48 && align_of::<MfcEngine>() == 8);
 
-impl Default for MfcEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MfcEngine {
     /// Every tag group idle.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            tag_completed: u32::MAX,
-            queue_count: 0,
+            busy: 0,
             repeat: Repeat::new(0, 0),
-            episode: Episode {
-                start_ms: 0,
-                pc: 0,
-                size: 0,
-            },
+            episode: Episode { pc: 0, size: 0 },
         }
     }
 
@@ -93,10 +81,10 @@ impl MfcEngine {
     /// update type (immediate, any, all) answers at once, since nothing is ever in flight.
     #[must_use]
     pub const fn tag_status(&self, mask: u32) -> u32 {
-        self.tag_completed & mask
+        !self.busy & mask
     }
 
-    /// An `MFC_Cmd` write (`mfc_submit`): runs the command in the MFC registers and completes its
+    /// An `MFC_Cmd` write: runs the command in the MFC registers and completes its
     /// tag group (unless a list parked in it, or an SDCRZ was refused). Returns the C interface's
     /// code: 0, or -1 for a refused transfer.
     pub fn submit<H: Host>(&mut self, h: &H, spu: Spu, raw: u32) -> c_int {
@@ -106,13 +94,16 @@ impl MfcEngine {
         let step = self
             .repeat
             .step(r.ea as u32, r.lsa, d.repeat, || h.now_ms());
-        if step.backoff != Backoff::None || step.ended.is_some() {
-            self.back_off(h, d, spu, step, r.size);
+        if let Some(run) = step.ended {
+            self.report_run(h, d, spu, run);
+        }
+        if step.backoff != Backoff::None {
+            self.back_off(h, d, spu, step, r, cmd);
         }
         let bit = 1u32 << r.tag;
-        self.tag_completed &= !bit;
+        self.busy |= bit;
         if cmd.kind == Kind::Order {
-            self.tag_completed |= bit;
+            self.busy &= !bit;
             return 0;
         }
         if spu.policy_mode() {
@@ -133,32 +124,47 @@ impl MfcEngine {
         } else {
             xfer::transfer(h, d, spu, r.lsa, r.ea, r.size, cmd).map_or_else(Rejected::rc, |()| 0)
         };
+        if d.repeat.data
+            && self.repeat.waiting()
+            && !cmd.list
+            && rc == 0
+            && matches!(cmd.kind, Kind::Get | Kind::Put)
+        {
+            self.compare(h, d, spu, r);
+        }
         if d.on {
             trace_after(h, d, spu, r, raw);
         }
         if !spu.is_parked(r.tag) && (cmd.kind != Kind::Sdcrz || rc == 0) {
-            self.tag_completed |= bit;
+            self.busy &= !bit;
         }
         rc
     }
 
-    /// `MFC_WrListStallAck` (`mfc_list_stall_ack`): resumes the tag's parked list, completing
+    /// `MFC_WrListStallAck`: resumes the tag's parked list, completing
     /// the tag group when it runs to the end.
     pub fn stall_ack<H: Host>(&mut self, h: &H, spu: Spu, tag: u32) -> c_int {
         let (rc, done) = list::resume(h, Diag::get(), spu, tag);
         if done {
-            self.tag_completed |= 1 << (tag & 31);
+            self.busy &= !(1 << (tag & 31));
         }
         rc
     }
 
-    /// The watchdog's slow path: the episode reports and the wait.
+    /// Past the limit: whether the transfer just done moved what the one before it did. (A list's
+    /// data isn't looked at.)
     #[cold]
-    fn back_off<H: Host>(&mut self, h: &H, d: &Diag, spu: Spu, step: Step, size: u32) {
-        if let Some(run) = step.ended
-            && d.repeat_log != 0
-            && Diag::first(&d.n.repeat_log, d.repeat_log)
-        {
+    fn compare<H: Host>(&mut self, h: &H, d: &Diag, spu: Spu, r: ctx::Regs) {
+        let at = (r.lsa & MASK) as usize;
+        if let Some(run) = self.repeat.moved(&spu.ls()[at..at + r.size as usize]) {
+            self.report_run(h, d, spu, run);
+        }
+    }
+
+    /// `SPU_DMA_REPEAT_LOG`: a run that had reached the limit is over.
+    #[cold]
+    fn report_run<H: Host>(&self, h: &H, d: &Diag, spu: Spu, run: Repeat) {
+        if d.repeat_log != 0 && Diag::first(&d.n.repeat_log, d.repeat_log) {
             eprintln!(
                 "[dma-repeat] spu={} img={} pc=0x{:05X} ea=0x{:08X} lsa=0x{:05X} size={} \
                  repeats={} ms={}",
@@ -169,15 +175,25 @@ impl MfcEngine {
                 run.last_lsa,
                 self.episode.size,
                 run.rep,
-                h.now_ms().saturating_sub(self.episode.start_ms)
+                h.now_ms().saturating_sub(run.since_ms)
             );
         }
+    }
+
+    /// The watchdog's slow path: the warning and the wait.
+    #[cold]
+    fn back_off<H: Host>(
+        &mut self,
+        h: &H,
+        d: &Diag,
+        spu: Spu,
+        step: Step,
+        r: ctx::Regs,
+        cmd: Command,
+    ) {
+        let (ea, size) = (r.ea as u32, r.size);
         if step.began {
-            self.episode = Episode {
-                start_ms: self.repeat.since_ms,
-                pc: spu.pc(),
-                size,
-            };
+            self.episode = Episode { pc: spu.pc(), size };
         }
         if step.warn {
             eprintln!(
@@ -190,9 +206,30 @@ impl MfcEngine {
                 h.now_ms().saturating_sub(self.repeat.since_ms) / 1000
             );
         }
-        if step.backoff != Backoff::None {
-            h.backoff(step.backoff);
+        let limit = match step.backoff {
+            // For a store the runtime isn't told of: no longer than the sleep this replaces.
+            Backoff::Nap(_) => Duration::from_millis(1),
+            Backoff::Sleep => Duration::from_millis(4),
+            b => return h.backoff(b),
+        };
+        let watched = d.repeat.wake
+            && cmd.kind == Kind::Get
+            && !cmd.list
+            && self.repeat.data != 0
+            && (1..=128 - (ea & 127)).contains(&size)
+            && !xfer::LANES.contains(&ea)
+            && h.committed(ea, size);
+        if !watched {
+            return h.backoff(step.backoff);
         }
+        h.until_written(spu, ea, limit, || {
+            let mut now = [0; 128];
+            // SAFETY: committed guest memory, and at most a line.
+            unsafe {
+                xfer::copy(h.guest().wrapping_add(ea as usize), now.as_mut_ptr(), size);
+            }
+            !self.repeat.same(&now[..size as usize])
+        });
     }
 }
 
@@ -330,52 +367,6 @@ fn trace_after<H: Host>(h: &H, d: &Diag, spu: Spu, r: ctx::Regs, raw: u32) {
 unsafe fn spu(p: *mut SpuCtx) -> Option<Spu> {
     // SAFETY: as this function's.
     NonNull::new(p).map(|p| unsafe { Spu::new(p) })
-}
-
-/// `void mfc_engine_init(mfc_engine*)`: every tag group idle.
-///
-/// # Safety
-///
-/// `m` is null or points to a writable `mfc_engine`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mfc_engine_init(m: *mut MfcEngine) {
-    // SAFETY: as this function's.
-    if let Some(m) = unsafe { m.as_mut() } {
-        *m = MfcEngine::new();
-    }
-}
-
-/// `int mfc_submit(mfc_engine*, spu_context*, uint32_t cmd)`: an `MFC_Cmd` write.
-///
-/// # Safety
-///
-/// `m` is the context's engine and `spu` a live context, both used only by the calling thread
-/// (or null: -1).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mfc_submit(m: *mut MfcEngine, spu: *mut SpuCtx, cmd: u32) -> c_int {
-    // SAFETY: as this function's.
-    match unsafe { (m.as_mut(), self::spu(spu)) } {
-        (Some(m), Some(s)) => m.submit(&CHost, s, cmd),
-        _ => -1,
-    }
-}
-
-/// `int mfc_list_stall_ack(mfc_engine*, spu_context*, uint32_t tag)`.
-///
-/// # Safety
-///
-/// As [`mfc_submit`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mfc_list_stall_ack(
-    m: *mut MfcEngine,
-    spu: *mut SpuCtx,
-    tag: u32,
-) -> c_int {
-    // SAFETY: as this function's.
-    match unsafe { (m.as_mut(), self::spu(spu)) } {
-        (Some(m), Some(s)) => m.stall_ack(&CHost, s, tag),
-        _ => -1,
-    }
 }
 
 /// `int mfc_do_transfer(spu_context*, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)`:

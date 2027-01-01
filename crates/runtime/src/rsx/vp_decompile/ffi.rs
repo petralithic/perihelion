@@ -3,7 +3,7 @@
 
 use std::ffi::{CStr, c_char, c_int};
 
-use super::{BRANCH, Options};
+use super::Options;
 
 /// `max_bytes` of microcode at `ucode` (empty when null).
 ///
@@ -58,12 +58,6 @@ pub unsafe extern "C" fn rsx_vp_uses_branch_bits(ucode: *const u8, max_bytes: u3
     c_int::from(super::uses_branch_bits(unsafe { code(ucode, max_bytes) }))
 }
 
-/// `void rsx_vp_set_branch_bits(u32 bits)`: for the next decompiles on this thread.
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_vp_set_branch_bits(bits: u32) {
-    BRANCH.with(|b| b.set((b.get().0, bits)));
-}
-
 /// `rsx_vp_input_analysis`.
 #[repr(C)]
 pub struct InputAnalysis {
@@ -115,12 +109,10 @@ unsafe fn decompile(
     if ucode.is_null() || out.is_null() || out_size < 256 {
         return -1;
     }
-    let (branch_base, branch_bits) = BRANCH.with(std::cell::Cell::get);
     let o = Options {
         vtex_mask,
         inputs,
-        branch_base,
-        branch_bits,
+        ..Options::default()
     };
     // SAFETY: the caller's contract.
     let (text, n) = super::decompile(unsafe { code(ucode, max_bytes) }, &o);

@@ -8,26 +8,17 @@ use super::displays::Info;
 use super::pump::{FLIP, VBLANK, wake};
 use super::{DISPLAYS, FLIPS, HANDLERS, MAP, PUMP, RING, USER};
 use crate::lv2::cell::env_num;
-use c::{rsx_draw_engine_enabled, rsx_draw_engine_note_flip, rsx_draw_engine_set_display_buffer};
+use crate::rsx::draw::engine::ffi::{
+    rsx_draw_engine_enabled, rsx_draw_engine_note_flip, rsx_draw_engine_set_display_buffer,
+};
 
 #[cfg(not(test))]
 mod c {
-    use std::ffi::{c_int, c_void};
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     unsafe extern "C" {
-        // The draw engine.
-        pub safe fn rsx_draw_engine_enabled() -> c_int;
-        pub safe fn rsx_draw_engine_set_display_buffer(
-            id: u32,
-            location: u32,
-            offset: u32,
-            pitch: u32,
-            width: u32,
-            height: u32,
-        );
-        pub safe fn rsx_draw_engine_note_flip(id: u32);
-        /// Called after every SPU transfer (`spu_channels.c`), null for none.
+        /// Called after every SPU transfer (`spu::mfc`), null for none.
         static g_spu_put_hook: AtomicPtr<c_void>;
     }
 
@@ -183,22 +174,4 @@ pub extern "C" fn cellGcm_flip_request_count() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn cellGcm_take_flip_pending() -> c_int {
     c_int::from(FLIPS.take_unpresented())
-}
-
-/// No draw engine.
-#[cfg(test)]
-mod c {
-    pub const fn rsx_draw_engine_enabled() -> i32 {
-        0
-    }
-    pub const fn rsx_draw_engine_set_display_buffer(
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-    ) {
-    }
-    pub const fn rsx_draw_engine_note_flip(_: u32) {}
 }

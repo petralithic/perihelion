@@ -1,5 +1,5 @@
 //! The GPU tracer on a real Vulkan device, headless: the device made through
-//! [`super::ph_rt_vk_rq_create_device`], frames of one triangle traced by the shadow pass and
+//! [`super::create_device`], frames of one triangle traced by the shadow pass and
 //! the visibility bits checked, in ray-space mode and in world mode (kept bottom levels, the
 //! instance level, GI with DDGI probes and materials). With
 //! `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (and synchronization validation on through
@@ -12,7 +12,6 @@ use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ash::vk;
-use ash::vk::Handle;
 
 /// Validation messages at warning level or above.
 static REPORTED: AtomicU32 = AtomicU32::new(0);
@@ -131,33 +130,10 @@ impl Rig {
             .queue_family_index(fam)
             .queue_priorities(&prio)];
         let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci);
-        let gipa = entry.static_fn().get_instance_proc_addr as *mut c_void;
-        let instance = inst.handle().as_raw() as *mut c_void;
-        let mut raw = vk::Device::null();
-        // SAFETY: the loader's own vkGetInstanceProcAddr and vkCreateDevice, a live instance.
-        let r = unsafe {
-            super::ph_rt_vk_rq_create_device(
-                gipa,
-                instance,
-                phys,
-                &raw const dci,
-                std::ptr::null(),
-                &raw mut raw,
-                inst.fp_v1_0().create_device,
-            )
-        };
-        assert_eq!(r, vk::Result::SUCCESS);
-        // SAFETY: the device just made.
-        let dev = unsafe { ash::Device::load(inst.fp_v1_0(), raw) };
+        // SAFETY: a live instance and its physical device, and a valid create info.
+        let dev = unsafe { super::create_device(&inst, phys, &dci) }.expect("a device");
         // SAFETY: live handles of this instance.
-        let t = unsafe {
-            super::start(
-                gipa,
-                instance,
-                phys.as_raw() as *mut c_void,
-                raw.as_raw() as *mut c_void,
-            )
-        };
+        let t = unsafe { super::start(&inst, phys, &dev) };
         // SAFETY: a live device.
         let pool = unsafe {
             dev.create_command_pool(

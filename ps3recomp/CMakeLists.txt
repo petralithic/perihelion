@@ -36,26 +36,13 @@ file(GLOB_RECURSE HLE_SOURCES
 # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
 list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
 
-# The Vulkan RSX backend is opt-in while it grows (stage V0: clear + present).
-# It loads libvulkan at run time, so building needs only the Vulkan headers --
-# no target-architecture libvulkan, which keeps cross-compiling simple.
-option(PS3RECOMP_RSX_VULKAN "Build the Vulkan RSX backend" OFF)
+# The renderer is Rust's (Perihelion crates/runtime/src/rsx/vulkan), and finds the Vulkan loader at run time, so
+# building needs neither its library nor its headers. The option says so to a game's own sources.
+option(PS3RECOMP_RSX_VULKAN "Draw with the Vulkan RSX backend" OFF)
 # The GPU replay bench (Perihelion crates/gpu-replay): rsx-gpu-replay, the walker, draw
 # engine and Vulkan backend fed from a capture with no game. Needs PS3RECOMP_RSX_VULKAN; its
 # Rust static library stands in for crates/ffi (it carries the same runtime functions).
 option(PS3RECOMP_GPU_REPLAY "Build rsx-gpu-replay (needs PS3RECOMP_RSX_VULKAN)" OFF)
-list(FILTER HLE_SOURCES EXCLUDE REGEX "rsx_vulkan_backend\\.c$")
-if(PS3RECOMP_RSX_VULKAN)
-    find_path(PS3RECOMP_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
-    if(NOT PS3RECOMP_VULKAN_INCLUDE_DIR)
-        message(FATAL_ERROR "Vulkan headers not found. Debian/Ubuntu: "
-            "libvulkan-dev, Fedora: vulkan-headers -- or pass "
-            "-DPS3RECOMP_VULKAN_INCLUDE_DIR=<dir containing vulkan/vulkan.h>")
-    endif()
-    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_backend.c")
-    # HLSL -> SPIR-V for guest programs: a stub unless glslang is found below.
-    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp")
-endif()
 
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
@@ -114,6 +101,39 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
+
+# ---------------------------------------------------------------------------
+# Guest shaders: HLSL -> SPIR-V, with glslang 16.6 or later
+#   macOS: brew install glslang    Debian: apt install glslang-dev glslang-tools
+# The Rust runtime calls its C interface (crates/runtime/src/rsx/glslang.rs), in a build with the
+# feature `glslang`. The Vulkan backend does not start without it. A parent that
+# sets PS3RECOMP_RUST_LIB turns the feature on in its own library.
+# ---------------------------------------------------------------------------
+set(PS3RECOMP_SPIRV_TRANSLATION OFF)
+set(PS3RECOMP_GLSLANG "")
+if(PS3RECOMP_RSX_VULKAN)
+    # A parent that built glslang from source (Android, Windows) provides the
+    # targets; only look for an installed package otherwise.
+    if(TARGET glslang::glslang AND TARGET glslang::SPIRV)
+        set(glslang_FOUND TRUE)
+    elseif(UNIX)
+        find_package(glslang CONFIG QUIET)
+        if(glslang_FOUND AND glslang_VERSION VERSION_LESS 16.6)
+            message(STATUS "  Vulkan:       glslang ${glslang_VERSION} is too old, 16.6 is needed")
+            set(glslang_FOUND FALSE)
+        endif()
+    endif()
+    if(glslang_FOUND AND TARGET glslang::glslang AND TARGET glslang::SPIRV)
+        set(PS3RECOMP_GLSLANG glslang::glslang glslang::SPIRV)
+        if(TARGET glslang::glslang-default-resource-limits)
+            list(APPEND PS3RECOMP_GLSLANG glslang::glslang-default-resource-limits)
+        endif()
+        set(PS3RECOMP_SPIRV_TRANSLATION ON)
+        message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION})")
+    else()
+        message(STATUS "  Vulkan:       glslang not found; the backend cannot run the guest's programs and will not start")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Perihelion's Rust side of the runtime: C functions that have moved to Rust
@@ -215,6 +235,9 @@ else()
     string(REPLACE "-" "_" _phf_stem "${_phf_pkg}")
     set(_phf_args build --release --locked --quiet -p ${_phf_pkg}
         --manifest-path "${_phf_root}/Cargo.toml" --target-dir "${_phf_dir}")
+    if(PS3RECOMP_SPIRV_TRANSLATION)
+        list(APPEND _phf_args --features glslang)
+    endif()
     set(_phf_out "${_phf_dir}/release")
     if(_phf_triple)
         list(APPEND _phf_args --target ${_phf_triple})
@@ -231,6 +254,18 @@ else()
     elseif(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
         list(APPEND _phf_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
+    # The replay has C code of its own (zstd). On Windows its build script may find no compiler. One
+    # that is a word of another program (`zig cc`) can't be named so: then the environment has
+    # to, as it may for any.
+    if(PS3RECOMP_GPU_REPLAY AND WIN32 AND _phf_triple)
+        string(REPLACE "-" "_" _phf_cc "${_phf_triple}")
+        if(NOT CMAKE_C_COMPILER_ARG1 AND NOT DEFINED ENV{CC_${_phf_cc}})
+            list(APPEND _phf_env "CC_${_phf_cc}=${CMAKE_C_COMPILER}")
+            if(CMAKE_AR AND NOT DEFINED ENV{AR_${_phf_cc}})
+                list(APPEND _phf_env "AR_${_phf_cc}=${CMAKE_AR}")
+            endif()
+        endif()
+    endif()
     # Cargo decides what is out of date, so it runs on every build (a no-op
     # when nothing changed).
     add_custom_target(perihelion_ffi_build ALL
@@ -245,7 +280,19 @@ else()
     # What Rust's std needs from the system in a static library
     # (`--print native-static-libs`, Rust 1.100).
     if(WIN32)
-        set(_phf_sys kernel32 ntdll userenv ws2_32 dbghelp synchronization)
+        # WaitOnAddress and its like. zig's MinGW has them only by the name of their API set.
+        include(CheckLibraryExists)
+        # Toolchain files may have the checks stop short of linking, which finds every library.
+        set(_phf_try "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+        check_library_exists(synchronization WaitOnAddress "" PS3RECOMP_LINKS_SYNCHRONIZATION)
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_phf_try}")
+        if(MSVC OR PS3RECOMP_LINKS_SYNCHRONIZATION)
+            set(_phf_sync synchronization)
+        else()
+            set(_phf_sync api-ms-win-core-synch-l1-2-0)
+        endif()
+        set(_phf_sys kernel32 ntdll userenv ws2_32 dbghelp ${_phf_sync})
         if(NOT MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
             list(APPEND _phf_sys unwind)
         endif()
@@ -255,8 +302,15 @@ else()
     elseif(UNIX AND NOT APPLE)
         set_property(TARGET perihelion_ffi PROPERTY INTERFACE_LINK_LIBRARIES pthread dl m rt util gcc_s)
     endif()
+    if(PS3RECOMP_SPIRV_TRANSLATION)
+        set_property(TARGET perihelion_ffi APPEND PROPERTY INTERFACE_LINK_LIBRARIES ${PS3RECOMP_GLSLANG})
+    endif()
     target_link_libraries(ps3recomp_runtime PUBLIC perihelion_ffi)
     add_dependencies(ps3recomp_runtime perihelion_ffi)
+endif()
+# The Rust library comes first on the link line, as it is what calls glslang.
+if(PS3RECOMP_SPIRV_TRANSLATION)
+    target_link_libraries(ps3recomp_runtime PUBLIC ${PS3RECOMP_GLSLANG})
 endif()
 # What a test target links for the runtime's Rust functions.
 if(PS3RECOMP_RUST_LIB)
@@ -283,6 +337,7 @@ if(WIN32)
             find_package(SDL2 REQUIRED CONFIG)
         endif()
         target_link_libraries(ps3recomp_runtime PUBLIC SDL2::SDL2)
+        set(_ps3_sdl2 SDL2::SDL2)
         target_compile_definitions(ps3recomp_runtime PUBLIC
             PS3RECOMP_PAD_USE_SDL2)
         message(STATUS "  SDL2:         Windows pad/audio/window via SDL2")
@@ -299,11 +354,12 @@ else()
     endif()
     if(SDL2_FOUND)
         if(TARGET SDL2::SDL2)
-            target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
+            set(_ps3_sdl2 SDL2::SDL2)
         else()
             target_include_directories(ps3recomp_runtime PRIVATE ${SDL2_INCLUDE_DIRS})
-            target_link_libraries(ps3recomp_runtime PRIVATE ${SDL2_LIBRARIES})
+            set(_ps3_sdl2 ${SDL2_LIBRARIES})
         endif()
+        target_link_libraries(ps3recomp_runtime PRIVATE ${_ps3_sdl2})
         message(STATUS "  SDL2:         found (input + audio backends enabled)")
     else()
         message(FATAL_ERROR
@@ -322,6 +378,11 @@ else()
     endif()
 endif()
 
+# The Rust library opens the window with SDL2, so SDL2 has to come after it on the link line.
+if(TARGET perihelion_ffi AND _ps3_sdl2)
+    set_property(TARGET perihelion_ffi APPEND PROPERTY INTERFACE_LINK_LIBRARIES ${_ps3_sdl2})
+endif()
+
 if(APPLE)
     target_link_libraries(ps3recomp_runtime PUBLIC
         "-framework Metal"
@@ -337,62 +398,9 @@ if(APPLE)
 endif()
 
 if(PS3RECOMP_RSX_VULKAN)
-    target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
-    if(APPLE)
-        find_library(PS3RECOMP_VULKAN_LOADER NAMES vulkan vulkan.1
-            HINTS "$ENV{VULKAN_SDK}" PATH_SUFFIXES lib)
-        if(PS3RECOMP_VULKAN_LOADER)
-            target_compile_definitions(ps3recomp_runtime PRIVATE
-                PS3RECOMP_VULKAN_LOADER_PATH="${PS3RECOMP_VULKAN_LOADER}")
-        endif()
-    endif()
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_RSX_VULKAN)
     target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
-    message(STATUS "  Vulkan:       RSX backend enabled (rsx_vulkan_backend.c, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR})")
-endif()
-
-# ---------------------------------------------------------------------------
-# Guest shaders: HLSL -> SPIR-V, with glslang
-#   macOS: brew install glslang    Debian: apt install glslang-dev glslang-tools
-# ---------------------------------------------------------------------------
-# Without glslang
-# libs/video/rsx_shader_spirv.cpp is a stub and the Vulkan backend stays on
-# its fixed-function path.
-if(PS3RECOMP_RSX_VULKAN)
-    # A parent that built glslang from source (Android, Windows) provides the
-    # targets; only look for an installed package otherwise.
-    if(TARGET glslang::glslang AND TARGET glslang::SPIRV)
-        set(glslang_FOUND TRUE)
-    elseif(UNIX)
-        find_package(glslang CONFIG QUIET)
-    endif()
-    if(glslang_FOUND AND TARGET glslang::glslang AND TARGET glslang::SPIRV)
-        # Keep unchanged translations cached across builds. The per-file
-        # cache header records the glslang version separately.
-        set(_spirv_sources libs/video/rsx_shader_spirv.cpp libs/video/rsx_shader_spirv.h)
-        set(_spirv_text "")
-        foreach(f IN LISTS _spirv_sources)
-            file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${f}" _h)
-            string(APPEND _spirv_text "${_h}")
-        endforeach()
-        string(SHA256 _spirv_id "${_spirv_text}")
-        string(SUBSTRING "${_spirv_id}" 0 23 _spirv_id)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_spirv_sources})
-        set_source_files_properties(
-            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
-            PROPERTIES COMPILE_DEFINITIONS
-                "PS3RECOMP_HAVE_SPIRV_TRANSLATION=1;PS3RECOMP_SPIRV_TRANSLATOR_ID=\"${_spirv_id}\"")
-        target_link_libraries(ps3recomp_runtime PRIVATE glslang::glslang glslang::SPIRV)
-        if(TARGET glslang::glslang-default-resource-limits)
-            target_link_libraries(ps3recomp_runtime PRIVATE
-                glslang::glslang-default-resource-limits)
-        endif()
-        set(PS3RECOMP_SPIRV_TRANSLATION ON)
-        message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
-                       "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
-    else()
-        message(STATUS "  Vulkan:       glslang not found; guest programs unavailable")
-    endif()
+    message(STATUS "  Vulkan:       RSX backend enabled")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -514,16 +522,6 @@ if(PS3RECOMP_BUILD_TESTS)
             target_compile_options(test_spu_float_vector_scalar PRIVATE -msse4.1 -ffp-contract=off)
         endif()
 
-        # The interpreter's op/immediate decode at the opcode-width and
-        # immediate-form boundaries, against ISA-layout encodings.
-        add_executable(test_spu_decode
-            runtime/spu/tests/test_spu_decode.c)
-        target_include_directories(test_spu_decode PRIVATE include runtime/spu)
-        target_compile_options(test_spu_decode PRIVATE -UNDEBUG)
-        target_link_libraries(test_spu_decode PRIVATE m)
-        add_test(NAME spu_decode COMMAND test_spu_decode)
-        set_tests_properties(spu_decode PROPERTIES TIMEOUT 30)
-
         # fi and cflts (NEON on ARM64) against their scalar references, in the
         # default FPCR and under round-toward-zero plus flush-to-zero.
         add_executable(test_spu_fi_cflts_neon
@@ -533,22 +531,6 @@ if(PS3RECOMP_BUILD_TESTS)
         target_link_libraries(test_spu_fi_cflts_neon PRIVATE m)
         add_test(NAME spu_fi_cflts_neon COMMAND test_spu_fi_cflts_neon)
         set_tests_properties(spu_fi_cflts_neon PROPERTIES TIMEOUT 300)
-
-        add_executable(test_spu_lockline_wait
-            runtime/spu/tests/test_spu_lockline_wait.c)
-        target_include_directories(test_spu_lockline_wait PRIVATE include)
-        target_compile_options(test_spu_lockline_wait PRIVATE -UNDEBUG)
-        target_link_libraries(test_spu_lockline_wait PRIVATE Threads::Threads)
-        add_test(NAME spu_lockline_wait COMMAND test_spu_lockline_wait)
-        set_tests_properties(spu_lockline_wait PROPERTIES TIMEOUT 15)
-
-        add_executable(test_spu_lockline_unregister
-            runtime/spu/tests/test_spu_lockline_unregister.c)
-        target_include_directories(test_spu_lockline_unregister PRIVATE include)
-        target_compile_options(test_spu_lockline_unregister PRIVATE -UNDEBUG)
-        target_link_libraries(test_spu_lockline_unregister PRIVATE Threads::Threads)
-        add_test(NAME spu_lockline_unregister COMMAND test_spu_lockline_unregister)
-        set_tests_properties(spu_lockline_unregister PROPERTIES TIMEOUT 60)
 
     endif()
     # vmx_fmaf (fused multiply-add without a libm call per lane) against fmaf.
@@ -573,22 +555,20 @@ endif()
 # Shader translation tests
 # ---------------------------------------------------------------------------
 if(UNIX AND NOT ANDROID)
-    # The HLSL -> SPIR-V translation cache, memory and disk. Needs glslang
-    # only, no GPU.
+    # HLSL -> SPIR-V through glslang. The cache in front of it is tested in
+    # crates/runtime. Needs no GPU.
     if(PS3RECOMP_SPIRV_TRANSLATION)
+        # As crates/ctests links: the runtime calls a game's hooks, and what calls them is dropped.
         add_executable(test_shader_spirv
             libs/video/tests/test_shader_spirv.c
-            libs/video/rsx_shader_spirv.cpp
-        )
+            tests/aphelion_link_fixture.c)
         target_include_directories(test_shader_spirv PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
             "${CMAKE_CURRENT_SOURCE_DIR}/include"
         )
-        target_link_libraries(test_shader_spirv PRIVATE glslang::glslang glslang::SPIRV)
-        if(TARGET glslang::glslang-default-resource-limits)
-            target_link_libraries(test_shader_spirv PRIVATE
-                glslang::glslang-default-resource-limits)
-        endif()
+        target_link_libraries(test_shader_spirv PRIVATE ps3recomp_runtime)
+        target_link_options(test_shader_spirv PRIVATE
+            "$<IF:$<PLATFORM_ID:Darwin>,LINKER:-dead_strip,LINKER:--gc-sections>")
         set_target_properties(test_shader_spirv PROPERTIES LINKER_LANGUAGE CXX)
     endif()
 endif()
@@ -644,16 +624,20 @@ endfunction()
 
 # ---------------------------------------------------------------------------
 # rsx-gpu-replay: the GPU replay bench (Perihelion crates/gpu-replay). Its Rust static
-# library brings main() and vm_base and stands in for crates/ffi; host_stubs.c covers the
-# PPU loader symbols the HLE modules reference.
+# library brings main() and vm_base and stands in for crates/ffi.
 # ---------------------------------------------------------------------------
 if(PS3RECOMP_GPU_REPLAY)
     if(NOT PS3RECOMP_RSX_VULKAN OR PS3RECOMP_RUST_LIB)
         message(FATAL_ERROR "PS3RECOMP_GPU_REPLAY needs PS3RECOMP_RSX_VULKAN and the built-in Rust runtime")
     endif()
-    add_executable(rsx-gpu-replay runtime/host/host_stubs.c)
+    # CMake wants a source file, and there is nothing to put in it.
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rsx-gpu-replay.cpp" CONTENT "")
+    add_executable(rsx-gpu-replay "${CMAKE_CURRENT_BINARY_DIR}/rsx-gpu-replay.cpp")
     # zlib: the runtime's archive readers, which a game binary otherwise links.
-    target_link_libraries(rsx-gpu-replay PRIVATE ps3recomp_runtime z)
+    target_link_libraries(rsx-gpu-replay PRIVATE ps3recomp_runtime)
+    if(NOT WIN32)
+        target_link_libraries(rsx-gpu-replay PRIVATE z)
+    endif()
     set_target_properties(rsx-gpu-replay PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 

@@ -383,7 +383,8 @@ impl Kbm {
             if mb & 4 != 0 || wh < 0 {
                 btns |= ctrl::R1;
             }
-        } else {
+        } else if o.r1_toggle == 0 {
+            // Not with fire as a toggle, where each of these presses would turn it over.
             // A click of fire is one aimed shot from an automatic weapon and a hold is full auto;
             // a Force Touch trackpad's click fires and its force click is the full pull.
             let now = h.now_ms();
@@ -525,5 +526,50 @@ mod wheel_tests {
         );
         h.now.store(1061, Ordering::Relaxed);
         assert!(!cross(&mut k));
+    }
+
+    /// The left mouse button held on an automatic weapon: one shot, then full auto from 200 ms.
+    struct Auto(AtomicU64);
+
+    impl Host for Auto {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn keyboard_focus(&self) -> bool {
+            true
+        }
+        fn video(&self) -> bool {
+            true
+        }
+        fn mouse_take(&self) -> (i32, i32, i32, u32, bool) {
+            (0, 0, 0, 1, true)
+        }
+        fn kbm_fire(&self, _held: bool, now_ms: u64) -> i32 {
+            if (1080..1200).contains(&now_ms) { 0 } else { 2 }
+        }
+    }
+
+    #[test]
+    fn fire_as_a_toggle_stays_on_through_a_held_click() {
+        let mut k = Kbm::new(Binds::parse(|_| None, |_| 0, |_| {}), true);
+        let mut toggles = crate::hold::Toggles::default();
+        let h = Auto(AtomicU64::new(1000));
+        let o = HostOptions {
+            kbm: 1,
+            r1_toggle: 1,
+            ..HostOptions::default()
+        };
+        for t in (1000..1600).step_by(20) {
+            h.0.store(t, Ordering::Relaxed);
+            let mut p = Port::RELEASED;
+            k.poll(&h, &mut p, &o, false);
+            let mut s = crate::hold::Shoulders {
+                buttons: p.buttons,
+                held: 0,
+                pressure: [0; 4],
+            };
+            toggles.apply(0b1000, true, &mut s);
+            assert_ne!(s.buttons & ctrl::R1, 0, "still firing at {t} ms");
+        }
     }
 }

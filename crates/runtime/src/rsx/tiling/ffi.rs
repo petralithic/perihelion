@@ -17,6 +17,19 @@ pub struct TiledMem {
     user: *mut c_void,
 }
 
+impl TiledMem {
+    /// Memory that `ptr` finds, written like any other.
+    pub(crate) const fn new(
+        ptr: unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> *mut u8,
+    ) -> Self {
+        Self {
+            ptr: Some(ptr),
+            store: None,
+            user: std::ptr::null_mut(),
+        }
+    }
+}
+
 impl Guest for &TiledMem {
     #[inline]
     fn ptr(&mut self, location: u32, offset: u32, len: u32) -> Option<*mut u8> {
@@ -65,12 +78,6 @@ pub extern "C" fn rsx_tiling_set(
     super::set(index, location, offset, size, pitch, bank);
 }
 
-/// `int rsx_tiling_active(void)`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_tiling_active() -> c_int {
-    c_int::from(super::active())
-}
-
 /// `int rsx_tiling_find(u32 location, u32 offset, u32 len, rsx_tile* out)`: 1 and the tile in
 /// `*out`, or 0.
 ///
@@ -92,32 +99,6 @@ pub unsafe extern "C" fn rsx_tiling_find(
         *o = t;
     }
     1
-}
-
-/// `int rsx_tiling_footprint(u32 location, u32 offset, u32 len, u32* lo, u32* span)`.
-///
-/// # Safety
-///
-/// `lo` and `span` are null or point to writable `u32`s.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_tiling_footprint(
-    location: u32,
-    offset: u32,
-    len: u32,
-    lo: *mut u32,
-    span: *mut u32,
-) -> c_int {
-    let (any, l, s) = super::footprint(location, offset, len);
-    // SAFETY: the caller's contract.
-    unsafe {
-        if let Some(lo) = lo.as_mut() {
-            *lo = l;
-        }
-        if let Some(span) = span.as_mut() {
-            *span = s;
-        }
-    }
-    c_int::from(any)
 }
 
 /// `int rsx_tiled_read(const rsx_tiled_mem* mem, u32 location, u32 offset, void* dst, u32 len)`.

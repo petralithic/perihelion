@@ -4,6 +4,8 @@
 
 use crate::hle::{CELL_OK, err, guest};
 
+pub mod select;
+
 const ERROR_PARAM: i32 = err(0x8002_B203);
 const ERROR_NOUSER: i32 = err(0x8002_B204);
 

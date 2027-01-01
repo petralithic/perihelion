@@ -4,6 +4,9 @@
 //! ps3-tools ppu-loader ELF [--output DIR]
 //! ps3-tools lift-prx PRX [--base ADDR] [--output DIR]
 //! ps3-tools extract-spu-images ELF [--output DIR]
+//! ps3-tools lift-jobmods ELF --list
+//! ps3-tools lift-jobmods ELF --out DIR [--register FILE] [--by-signature] [--symbol-prefix P]
+//!     [--extra-funcs A,B] [--merge-chunks | --regions] [--reg-cache] [--fx-blocks] [--st-fuse]
 //! ps3-tools wrap-spu-elf RAW --out ELF [--base ADDR] [--entry ADDR]
 //! ps3-tools spu-lifter ...            (spu_lifter.py's arguments)
 //! ps3-tools spu-disasm ...            (spu_disasm.py's)
@@ -20,12 +23,13 @@
 //!     [--header-name H] [--source-name C] [--single-file] [--chunk-lines N] [--chunks N]
 //!     [--weak] [--little-endian] [--compat]
 //! ```
-//! Addresses take `0x` hex or decimal. extract-spu-images exits 1 when it finds no image, as
-//! the Python did.
+//! Addresses take `0x` hex or decimal. extract-spu-images and lift-jobmods exit 1 when they find
+//! nothing, as the Python did.
 
 use perihelion_compiler::ppu::{disasm, find_functions, ghidra_names, lift, locals};
 use perihelion_compiler::tools::{
-    hle_nids, ppu_loader, prx, spu_disasm, spu_functions, spu_image, spu_lifter, spu_workloads,
+    hle_nids, ppu_loader, prx, spu_disasm, spu_functions, spu_image, spu_jobmods, spu_lifter,
+    spu_workloads,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -388,6 +392,70 @@ fn ghidra_names(rest: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
+/// The WWS job modules of a program: listed, or lifted with the source that registers them.
+fn lift_jobmods(rest: &[String]) -> Result<u8, String> {
+    let valued = [
+        "--out",
+        "-o",
+        "--register",
+        "--symbol-prefix",
+        "--extra-funcs",
+    ];
+    let cli = Cli::parse(rest, &valued)?;
+    let mut known = valued.to_vec();
+    known.extend([
+        "--list",
+        "--by-signature",
+        "--merge-chunks",
+        "--regions",
+        "--reg-cache",
+        "--fx-blocks",
+        "--st-fuse",
+    ]);
+    cli.check(&known)?;
+    let [input] = cli.positional.as_slice() else {
+        return Err("usage: ps3-tools lift-jobmods ELF (--list | --out DIR [options])".into());
+    };
+    let list = cli.has(&["--list"]);
+    let out = match cli.value(&["--out", "-o"]) {
+        Some(dir) => dir.into(),
+        None if list => PathBuf::new(),
+        None => return Err("--out is required".into()),
+    };
+    let extra_funcs = cli
+        .value(&["--extra-funcs"])
+        .unwrap_or("")
+        .split(',')
+        .filter(|a| !a.trim().is_empty())
+        .map(|a| number(a).and_then(|n| u32::try_from(n).map_err(|e| format!("{a}: {e}"))))
+        .collect::<Result<_, _>>()?;
+    let n = spu_jobmods::run(&spu_jobmods::Args {
+        input: input.into(),
+        out,
+        list,
+        register_file: cli.value(&["--register"]).map(PathBuf::from),
+        register: if cli.has(&["--by-signature"]) {
+            spu_jobmods::Register::Signature
+        } else {
+            spu_jobmods::Register::Address
+        },
+        symbol_prefix: cli
+            .value(&["--symbol-prefix"])
+            .unwrap_or("port")
+            .to_string(),
+        extra_funcs,
+        lift: spu_lifter::cli::Args {
+            merge_chunks: cli.has(&["--merge-chunks"]),
+            regions: cli.has(&["--regions"]),
+            reg_cache: cli.has(&["--reg-cache"]),
+            fx_blocks: cli.has(&["--fx-blocks"]),
+            st_fuse: cli.has(&["--st-fuse"]),
+            ..spu_lifter::cli::Args::default()
+        },
+    })?;
+    Ok(u8::from(n == 0))
+}
+
 /// The ps3recomp tree this binary was built from, the default `--root`.
 const PS3RECOMP_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ps3recomp");
 
@@ -413,6 +481,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         "ghidra-names" => return ghidra_names(rest),
         "ppu-locals" => return ppu_locals(rest),
         "gen-hle-nids" => return gen_hle_nids(rest),
+        "lift-jobmods" => return lift_jobmods(rest),
         _ => {}
     }
     let mut input = None;

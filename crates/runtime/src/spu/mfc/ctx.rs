@@ -5,154 +5,15 @@
 //! fields past the MFC state (the lockstep gate's counters, the stop state). `spu_dma.h` checks
 //! the MFC offsets with `_Static_assert` on LP64 targets, so a change to `spu_context` that
 //! moves them fails the C build; the rest are checked below against clang's layout.
-//! `spu_channel` holds a C `long`, so the mirror uses [`c_long`] and keeps the right layout on
+//! `spu_channel` holds a C `long`, which [`Channel`] mirrors, keeping the right layout on
 //! Windows (LLP64) as well.
 
-use std::ffi::{c_int, c_long, c_void};
+use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
+use crate::spu::channel::Channel;
 use crate::spu::ls::LS_SIZE;
-
-/// `SPU_CHANNEL_CAP`.
-const CHANNEL_CAP: usize = 64;
-
-/// `spu_channel`: a mailbox or a signal register, between the SPU's own thread and the others.
-#[repr(C)]
-pub(crate) struct Channel {
-    pub(crate) value: u32,
-    pub(crate) count: u32,
-    q: [u32; CHANNEL_CAP],
-    head: u32,
-    lock: c_long,
-}
-
-/// A channel's words, oldest first.
-struct Queued {
-    words: [u32; CHANNEL_CAP],
-    len: usize,
-}
-
-/// C's `volatile long`.
-#[cfg(any(windows, target_pointer_width = "32"))]
-type Lock = std::sync::atomic::AtomicI32;
-#[cfg(not(any(windows, target_pointer_width = "32")))]
-type Lock = std::sync::atomic::AtomicI64;
-
-impl Channel {
-    /// Runs `f` on the queue under the channel's lock, as `SPU_CH_LOCK` takes it: the writer is a
-    /// PPU thread or lv2, the reader the SPU's own thread, and both change `count`.
-    ///
-    /// # Safety
-    /// `ch` is a channel of a live context.
-    unsafe fn locked<R>(ch: *mut Self, f: impl FnOnce(&mut Queued) -> R) -> R {
-        // SAFETY: the caller's contract. The lock and the count, which C reads without the lock,
-        // are only ever reached as atomics; the rest is ours while the lock is held.
-        unsafe {
-            let lock = Lock::from_ptr(&raw mut (*ch).lock);
-            while lock.swap(1, Ordering::Acquire) != 0 {
-                while lock.load(Ordering::Relaxed) != 0 {
-                    std::thread::yield_now();
-                }
-            }
-            let count = AtomicU32::from_ptr(&raw mut (*ch).count);
-            let (value, words, head) = ((*ch).value, (*ch).q, (*ch).head as usize);
-            let mut q = Queued {
-                words: std::array::from_fn(|i| {
-                    if i == 0 {
-                        value
-                    } else {
-                        words[(head + i) % CHANNEL_CAP]
-                    }
-                }),
-                len: (count.load(Ordering::Relaxed) as usize).min(CHANNEL_CAP),
-            };
-            let r = f(&mut q);
-            (*ch).head = 0;
-            (*ch).value = q.words[0];
-            (*ch).q = q.words;
-            count.store(q.len as u32, Ordering::Release);
-            lock.store(0, Ordering::Release);
-            r
-        }
-    }
-
-    /// How many words wait.
-    ///
-    /// # Safety
-    /// As [`Self::locked`].
-    pub(crate) unsafe fn len(ch: *mut Self) -> usize {
-        // SAFETY: the caller's contract.
-        unsafe { AtomicU32::from_ptr(&raw mut (*ch).count).load(Ordering::Acquire) as usize }
-    }
-
-    /// Queues `v` if fewer than `depth` words wait.
-    ///
-    /// # Safety
-    /// As [`Self::locked`].
-    pub(crate) unsafe fn push(ch: *mut Self, v: u32, depth: usize) -> bool {
-        // SAFETY: the caller's contract.
-        unsafe {
-            Self::locked(ch, |q| {
-                let room = q.len < depth.min(CHANNEL_CAP);
-                if room {
-                    q.words[q.len] = v;
-                    q.len += 1;
-                }
-                room
-            })
-        }
-    }
-
-    /// Takes every word that waits.
-    ///
-    /// # Safety
-    /// As [`Self::locked`].
-    pub(crate) unsafe fn take_all(ch: *mut Self) -> Vec<u32> {
-        // SAFETY: the caller's contract.
-        unsafe {
-            Self::locked(ch, |q| {
-                let words = q.words[..q.len].to_vec();
-                q.len = 0;
-                words
-            })
-        }
-    }
-
-    /// Takes the oldest word.
-    ///
-    /// # Safety
-    /// As [`Self::locked`].
-    pub(crate) unsafe fn pop(ch: *mut Self) -> Option<u32> {
-        // SAFETY: the caller's contract.
-        unsafe {
-            Self::locked(ch, |q| {
-                let v = (q.len > 0).then_some(q.words[0])?;
-                q.words.copy_within(1..q.len, 0);
-                q.len -= 1;
-                Some(v)
-            })
-        }
-    }
-
-    /// Makes `merge(what waits)` the one word that waits: a signal notification register.
-    ///
-    /// # Safety
-    /// As [`Self::locked`].
-    pub(crate) unsafe fn set(ch: *mut Self, merge: impl FnOnce(Option<u32>) -> u32) {
-        // SAFETY: the caller's contract.
-        unsafe {
-            Self::locked(ch, |q| {
-                q.words[0] = merge((q.len > 0).then_some(q.words[0]));
-                q.len = 1;
-            });
-        }
-    }
-}
-
-/// `resv_line`, 16-byte aligned as C declares it.
-#[repr(C, align(16))]
-struct Line([u8; 128]);
 
 /// A tag group's list parked at a stall-and-notify element, kept per tag (`list_stall_*`).
 #[repr(C)]
@@ -182,21 +43,21 @@ pub struct SpuCtx {
     pub ls: *mut u8,
     pub pc: u32,
     pub(crate) status: u32,
-    pub(crate) stop_code: u32,
+    pub stop_code: u32,
     pub spu_id: u32,
     pub(crate) spu_group_id: u32,
     pub image_id: c_int,
-    park_on_empty_inmbox: c_int,
-    decrementer: u32,
-    dec_base_ns: u64,
-    srr0: u32,
+    pub(crate) park_on_empty_inmbox: c_int,
+    pub(crate) decrementer: u32,
+    pub(crate) dec_base_ns: u64,
+    pub(crate) srr0: u32,
     /// Raised from other threads too (`SPU_EVENT_SET` is an atomic fetch-or).
     pub event_status: AtomicU32,
-    event_mask: u32,
+    pub event_mask: u32,
     pub(crate) ch_out_mbox: Channel,
     pub(crate) ch_in_mbox: Channel,
     rcv_evt: [u32; 4],
-    rcv_evt_n: c_int,
+    pub(crate) rcv_evt_n: c_int,
     rcv_evt_i: c_int,
     pub(crate) ch_out_intr_mbox: Channel,
     pub(crate) ch_sig_notify: [Channel; 2],
@@ -207,48 +68,49 @@ pub struct SpuCtx {
     pub mfc_tag: u32,
     pub mfc_tag_mask: u32,
     pub mfc_tag_status: u32,
-    resv_ea: u32,
-    resv_valid: c_int,
+    pub(crate) resv_ea: AtomicU32,
+    pub(crate) resv_valid: AtomicI32,
     pub atomic_stat: u32,
     dbg_getllar: u64,
-    resv_line: Line,
+    /// The reserved line as GETLLAR read it.
+    pub(crate) resv_line: crate::spu::lockline::Line,
     pub policy_mode: c_int,
-    resident_ovl: c_int,
-    resident_code: [[u32; 7]; 4],
-    reloc_delta: i32,
-    dcache_id: u32,
-    dcache_residency: u32,
-    resident_task: c_int,
-    host_depth: u32,
-    steps: u32,
-    module_img_a00: c_int,
+    pub(crate) resident_ovl: c_int,
+    /// Code streamed into local store ([`crate::spu::code::source`]).
+    pub(crate) resident_code: [crate::spu::code::source::Region; 4],
+    pub(crate) reloc_delta: i32,
+    pub(crate) dcache_id: u32,
+    pub(crate) dcache_residency: u32,
+    /// The taskset task that owns the task region of local store, 0 without one.
+    pub(crate) resident_task: c_int,
+    pub host_depth: u32,
+    pub steps: u32,
+    pub(crate) module_img_a00: c_int,
     pub(crate) lockstep_quantum_ctr: u64,
     pub(crate) lockstep_release_tb: u64,
     pub(crate) dec_start_tb: u64,
-    ch_wait_cv: *mut c_void,
-    ch_wait_lock: *mut c_void,
-    int_enable: u32,
-    irq_frame: *mut c_void,
+    pub int_enable: u32,
+    pub(crate) irq_frame: *mut c_void,
     pub parked: Parked,
-    irq_saved: c_int,
-    irq_resume_pc: u32,
-    irq_gpr: [[u32; 4]; 128],
-    drain_ret_pc: u32,
-    drain_ret_sp: u32,
-    ls_delta: u32,
+    pub(crate) irq_saved: c_int,
+    pub(crate) irq_resume_pc: u32,
+    pub(crate) irq_gpr: [[u32; 4]; 128],
+    pub(crate) drain_ret_pc: u32,
+    pub(crate) drain_ret_sp: u32,
+    /// How far the relocatable code running now is from where it was lifted.
+    pub(crate) ls_delta: u32,
     /// Set by another host thread to stop this SPU (C `volatile int`).
     pub(crate) stop_request: c_int,
-    coh_listed: c_int,
-    ll_wake_refs: u32,
-    tramp_owner: usize,
-    tramp_epoch: u32,
-    tramp_slot: *mut c_void,
-    tramp_recent: *mut c_void,
-    mfc_engine: *mut c_void,
-    mfc_engine_for: *mut c_void,
-    mfc_engine_generation: u64,
-    chan_override: *const c_void,
-    chan_user: *mut c_void,
+    pub(crate) coh_listed: c_int,
+    /// The transfer a lifted function queued for the loop that called it (`SPU_TRAMP_OF`).
+    pub tramp_fn: Option<unsafe extern "C-unwind" fn(*mut Self)>,
+    /// The MFC's tag groups and watchdog.
+    pub(crate) mfc: super::MfcEngine,
+    /// Null, or what answers a private context's channels ([`crate::spu::private`]).
+    pub(crate) chan_override: *const c_void,
+    pub(crate) chan_user: *mut c_void,
+    /// The running thread's step history (`spu::steps`), from the start of a run to its end.
+    pub(crate) recent: *mut c_void,
 }
 
 /// The offsets `spu_dma.h` asserts on LP64 targets.
@@ -264,9 +126,9 @@ const _: () = {
     assert!(offset_of!(SpuCtx, mfc_tag_status) == 0x4_0DE8);
     assert!(offset_of!(SpuCtx, atomic_stat) == 0x4_0DF4);
     assert!(offset_of!(SpuCtx, policy_mode) == 0x4_0E80);
-    assert!(offset_of!(SpuCtx, parked) == 0x4_0F50);
-    assert!(offset_of!(SpuCtx, parked) + offset_of!(Parked, ea_base) == 0x4_10D8);
-    assert!(offset_of!(SpuCtx, parked) + offset_of!(Parked, cmd) == 0x4_11D8);
+    assert!(offset_of!(SpuCtx, parked) == 0x4_0F40);
+    assert!(offset_of!(SpuCtx, parked) + offset_of!(Parked, ea_base) == 0x4_10C8);
+    assert!(offset_of!(SpuCtx, parked) + offset_of!(Parked, cmd) == 0x4_11C8);
     // The rest, measured from spu_context.h with clang on macOS arm64 (LP64), so the whole
     // context can be sized and reset from Rust (`spu_context_init`).
     assert!(offset_of!(SpuCtx, status) == 0x4_080C);
@@ -274,15 +136,36 @@ const _: () = {
     assert!(offset_of!(SpuCtx, ch_out_mbox) == 0x4_0840);
     assert!(offset_of!(SpuCtx, lockstep_quantum_ctr) == 0x4_0F18);
     assert!(offset_of!(SpuCtx, dec_start_tb) == 0x4_0F28);
-    assert!(offset_of!(SpuCtx, irq_saved) == 0x4_1258);
-    assert!(offset_of!(SpuCtx, irq_gpr) == 0x4_1260);
-    assert!(offset_of!(SpuCtx, drain_ret_pc) == 0x4_1A60);
-    assert!(offset_of!(SpuCtx, stop_request) == 0x4_1A6C);
-    assert!(offset_of!(SpuCtx, tramp_owner) == 0x4_1A78);
-    assert!(offset_of!(SpuCtx, mfc_engine_generation) == 0x4_1AA8);
-    assert!(offset_of!(SpuCtx, chan_user) == 0x4_1AB8);
+    assert!(offset_of!(SpuCtx, irq_saved) == 0x4_1248);
+    assert!(offset_of!(SpuCtx, irq_gpr) == 0x4_1250);
+    assert!(offset_of!(SpuCtx, drain_ret_pc) == 0x4_1A50);
+    assert!(offset_of!(SpuCtx, stop_request) == 0x4_1A5C);
+    assert!(offset_of!(SpuCtx, tramp_fn) == 0x4_1A68);
+    assert!(offset_of!(SpuCtx, mfc) == 0x4_1A70);
+    assert!(offset_of!(SpuCtx, recent) == 0x4_1AB0);
     assert!(size_of::<SpuCtx>() == 0x4_1AC0);
 };
+
+impl SpuCtx {
+    /// Leaves such a reply.
+    pub(crate) const fn answer(&mut self, words: [u32; 4]) {
+        self.rcv_evt = words;
+        self.rcv_evt_n = 4;
+        self.rcv_evt_i = 0;
+    }
+
+    /// The next word of a reply to `sys_spu_thread_receive_event`, which the program reads from
+    /// its inbound mailbox ahead of any word there.
+    pub(crate) fn next_reply(&mut self) -> Option<u32> {
+        if self.rcv_evt_n <= 0 {
+            return None;
+        }
+        let v = self.rcv_evt[self.rcv_evt_i as usize & 3];
+        self.rcv_evt_i += 1;
+        self.rcv_evt_n -= 1;
+        Some(v)
+    }
+}
 
 /// The MFC registers a command reads (`MFC_LSA`, `MFC_EAH`, `MFC_EAL`, `MFC_Size`, `MFC_TagID`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
