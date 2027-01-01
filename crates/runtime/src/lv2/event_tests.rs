@@ -27,6 +27,18 @@ fn alone() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Creates queues until one has the id `q`, which was destroyed.
+fn again(q: u32) {
+    for _ in 0..queue::MAX {
+        let new = queue::create(0, 8).unwrap();
+        if new == q {
+            return;
+        }
+        assert_eq!(queue::destroy(new, false), OK);
+    }
+    panic!("queue {q}'s id never came back");
+}
+
 const fn ev(source: u64, d1: u64) -> Event {
     Event {
         source,
@@ -75,7 +87,7 @@ fn destroy_is_busy_under_receivers_and_force_cancels_them() {
     assert_eq!(port::disconnect(p), ENOTCONN);
 
     // A queue that takes the slot gets nothing from the old connection.
-    assert_eq!(queue::create(0, 8), Ok(q));
+    again(q);
     assert_eq!(port::send(p, [1, 2, 3]), ENOTCONN);
     assert_eq!(queue::receive(q, 1000), Err(ETIMEDOUT));
     assert_eq!(port::connect(p, q), OK);
@@ -83,6 +95,46 @@ fn destroy_is_busy_under_receivers_and_force_cancels_them() {
     assert_eq!(port::destroy(p), OK);
     assert_eq!(port::destroy(p), ESRCH);
     assert_eq!(queue::destroy(q, false), OK);
+}
+
+/// A receiver that was busy with an event while its queue went, and a sender that was late, are told
+/// so and don't reach what was made next.
+#[test]
+fn the_next_object_gets_another_id() {
+    let _one = alone();
+    let q = queue::create(0, 4).unwrap();
+    let p = port::create(1).unwrap();
+    let f = flag::create(0).unwrap();
+    assert_eq!(queue::destroy(q, true), OK);
+    assert_eq!(port::destroy(p), OK);
+    assert_eq!(flag::destroy(f), OK);
+    let (q2, p2) = (queue::create(0, 4).unwrap(), port::create(2).unwrap());
+    let f2 = flag::create(0).unwrap();
+    assert_eq!(port::connect(p2, q2), OK);
+    assert_eq!(queue::push(q2, ev(1, 1)), Ok(()));
+    assert_eq!(queue::receive(q, 0), Err(ESRCH));
+    assert_eq!(port::send(p, [0; 3]), ESRCH);
+    assert_eq!(flag::set(f, 1), ESRCH);
+    assert_eq!(queue::try_receive(q2, 8), Ok(vec![ev(1, 1)]));
+    assert_eq!(flag::destroy(f2), OK);
+    assert_eq!(port::destroy(p2), OK);
+    assert_eq!(queue::destroy(q2, false), OK);
+}
+
+/// Two threads that make and destroy queues never find the table full.
+#[test]
+fn creates_do_not_chase_each_other_round_the_table() {
+    let _one = alone();
+    thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..20_000 {
+                    let q = queue::create(0, 1).expect("a free slot");
+                    assert_eq!(queue::destroy(q, false), OK);
+                }
+            });
+        }
+    });
 }
 
 /// The C handed back only the slot, so a connection made before a destroy and a create that it
@@ -95,7 +147,7 @@ fn a_queue_that_reuses_the_slot_is_not_the_old_one() {
     let r = thread::spawn(move || queue::receive(q, 0));
     parked(q, 1);
     assert_eq!(queue::destroy(q, true), OK);
-    assert_eq!(queue::create(0, 8), Ok(q));
+    again(q);
     assert_eq!(queue::push(q, ev(1, 1)), Ok(()));
     assert_eq!(
         r.join().unwrap(),

@@ -1,35 +1,17 @@
 //! The [`World`] the 2D and copy engines work on in a game: guest memory and the draw engine.
 
-use std::ffi::c_int;
-
 use super::MAP;
 use super::transfer::{Area, Rect, World};
+use crate::rsx::draw::engine::ffi::copied;
+use crate::rsx::draw::engine::ffi::{
+    rsx_draw_engine_blit_pitched, rsx_draw_engine_enabled, rsx_draw_engine_guest_read,
+    rsx_draw_engine_guest_wrote, rsx_draw_engine_sync_range,
+};
+use crate::rsx::draw::geometry::{ahead, guest::pieces, streams::Range};
 use crate::rsx::tiling::LOCATION_MAIN;
+use crate::rsx::writewatch;
 
-unsafe extern "C" {
-    // The draw engine, `rsx_draw_engine.h`.
-    safe fn rsx_draw_engine_enabled() -> c_int;
-    safe fn rsx_draw_engine_blit_pitched(
-        src_loc: u32,
-        src_off: u32,
-        src_pitch: u32,
-        sx: u32,
-        sy: u32,
-        sw: u32,
-        sh: u32,
-        dst_loc: u32,
-        dst_off: u32,
-        dst_pitch: u32,
-        dx: u32,
-        dy: u32,
-        dw: u32,
-        dh: u32,
-    ) -> c_int;
-    safe fn rsx_draw_engine_guest_read(location: u32, offset: u32, pitch: u32, w: u32, h: u32);
-    safe fn rsx_draw_engine_guest_wrote(location: u32, offset: u32, pitch: u32, w: u32, h: u32);
-    safe fn rsx_draw_engine_sync_range(location: u32, offset: u32, bytes: u32) -> c_int;
-}
-
+/// On the walker's thread, whose the engine is.
 pub struct Game;
 
 impl World for Game {
@@ -55,6 +37,7 @@ impl World for Game {
 
     #[cfg(not(test))]
     unsafe fn store(&mut self, dst: *mut u8, src: *const u8, len: u32) {
+        settle(len);
         // SAFETY: the trait's contract.
         unsafe { crate::spurs::guest::copy(guest(dst), dst, src, len) };
     }
@@ -66,6 +49,7 @@ impl World for Game {
 
     #[cfg(test)]
     unsafe fn store(&mut self, dst: *mut u8, src: *const u8, len: u32) {
+        settle(len);
         // SAFETY: the trait's contract.
         unsafe { std::ptr::copy(src, dst, len as usize) };
     }
@@ -75,34 +59,68 @@ impl World for Game {
     }
 
     fn gpu_blit(&mut self, from: &Area, to: &Area) -> bool {
-        rsx_draw_engine_blit_pitched(
-            from.location,
-            from.offset,
-            from.pitch,
-            from.x,
-            from.y,
-            from.w,
-            from.h,
-            to.location,
-            to.offset,
-            to.pitch,
-            to.x,
-            to.y,
-            to.w,
-            to.h,
-        ) != 0
+        // SAFETY: the 2D engine runs on the walker's thread.
+        let copied = unsafe {
+            rsx_draw_engine_blit_pitched(
+                from.location,
+                from.offset,
+                from.pitch,
+                from.x,
+                from.y,
+                from.w,
+                from.h,
+                to.location,
+                to.offset,
+                to.pitch,
+                to.x,
+                to.y,
+                to.w,
+                to.h,
+            )
+        };
+        copied != 0
     }
 
     fn reads(&mut self, r: &Rect) {
-        rsx_draw_engine_guest_read(r.location, r.offset, r.pitch, r.w, r.h);
+        // SAFETY: as in `gpu_blit`.
+        unsafe { rsx_draw_engine_guest_read(r.location, r.offset, r.pitch, r.w, r.h) };
     }
 
     fn wrote(&mut self, r: &Rect) {
-        rsx_draw_engine_guest_wrote(r.location, r.offset, r.pitch, r.w, r.h);
+        // SAFETY: as in `gpu_blit`.
+        unsafe { rsx_draw_engine_guest_wrote(r.location, r.offset, r.pitch, r.w, r.h) };
     }
 
     fn copies(&mut self, location: u32, offset: u32, len: u32) {
-        rsx_draw_engine_sync_range(location, offset, len);
+        // SAFETY: as in `gpu_blit`.
+        unsafe { rsx_draw_engine_sync_range(location, offset, len) };
+    }
+
+    fn changed(&mut self, location: u32, offset: u32, len: u32) {
+        let r = Range {
+            location,
+            offset,
+            len,
+        };
+        // SAFETY: as in `gpu_blit`.
+        unsafe { copied(r) };
+        // Geometry goes by the write watch, whose next look is after the draws that follow. Not for
+        // a shader's constants, which come as words by the thousand.
+        if len > 4 && r.sound() {
+            for x in pieces(r) {
+                if let Some(p) = self.host(self.ea(location, x.offset), x.len) {
+                    writewatch::written_now(p, x.len);
+                }
+            }
+        }
+    }
+}
+
+/// Before a copy over what draws still to be read may name. Not for a shader's constants, as in
+/// [`World::changed`]: they come a word at a time between draws, where no vertices are.
+fn settle(len: u32) {
+    if len > 4 {
+        ahead::settle();
     }
 }
 

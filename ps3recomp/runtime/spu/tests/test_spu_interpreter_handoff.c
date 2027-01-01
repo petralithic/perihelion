@@ -3,14 +3,13 @@
  * The lifted functions below use the same call/drain/return ABI as generated C.
  * No game data, DMA, service, GPU, or runtime dispatcher mocks are involved. */
 #include "../spu_helpers.h"
-#include "../spu_interp.h"
+#include "spu_interp.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 uint8_t* vm_base;
-uint32_t ppu_vm_size;
 extern void spu_begin_image(int);
 extern void spu_register_function(uint32_t, void (*)(spu_context*));
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
@@ -36,14 +35,14 @@ static void wrong_continuation(spu_context* c) {
     finish(c);
 }
 static void tail_entry(spu_context* c) {
-    c->pc = 0x4000; g_spu_trampoline_fn = spu_indirect_branch;
+    c->pc = 0x4000; SPU_TRAMP_OF(c) = spu_indirect_branch;
 }
 static int queued_call;
 static void nested_entry(spu_context* c) {
     c->gpr[0] = spu_link(0x204);
     c->host_depth++;
     c->pc = 0x4000;
-    if (queued_call) g_spu_trampoline_fn = spu_indirect_branch;
+    if (queued_call) SPU_TRAMP_OF(c) = spu_indirect_branch;
     else spu_indirect_branch(c);
     spu_drain_call(c, 0x204);
     c->host_depth--;
@@ -63,10 +62,10 @@ int main(int argc, char** argv) {
         spu_register_function(0x204, wrong_continuation);
     spu_register_function(0x240, finish);
     if (!strcmp(mode, "top-zero")) spu_register_function(0, finish);
-    if (!strcmp(mode, "negative-stepcap")) {
+    if (!strcmp(mode, "no-image")) {
         ctx.image_id = -1;
         spu_begin_image(0);
-        spu_register_function(0x4004, finish); /* wildcard ignored by pure interpretation */
+        spu_register_function(0x4008, finish); /* another image's: must NOT run */
     }
     word(0x4000, 0x04000082); /* ori $2,$1,0: force full interpreter */
     void (*entry)(spu_context*) = tail_entry;
@@ -93,6 +92,12 @@ int main(int argc, char** argv) {
         word(0x4004, 0x00002123); /* stop 0x2123 */
     } else if (!strcmp(mode, "halt")) {
         word(0x4004, 0x7F000102); /* heqi $2,0: ori copied initial zero */
+    } else if (!strcmp(mode, "run-into-loop")) {
+        /* Runs into a lifted loop: its first turn is interpreted, and the jump
+         * back finds the lifted code. */
+        spu_register_function(0x4004, finish);
+        word(0x4004, 0x1C004B16); /* ai $22,$22,1 */
+        word(0x4008, 0x30080080); /* bra 0x4004 */
     } else if (!strcmp(mode, "smc")) {
         word(0x4000, 0x40812003); /* il $3,0x240 (microstep supported) */
         word(0x4004, 0x35000180); /* bi $3 */
@@ -113,14 +118,14 @@ int main(int argc, char** argv) {
         word(0x400C, 0x30FE0007); /* lqa  $7,0x3F000 */
         word(0x4010, 0x34008088); /* lqd  $8,0x20($1) */
         word(0x4014, 0x35000180); /* bi   $3 */
-    } else if (!strcmp(mode, "stepcap") || !strcmp(mode, "negative-stepcap")) {
-        word(0x4004, 0x04000082);
-        word(0x4008, 0x30004800);
+    } else if (!strcmp(mode, "no-image")) {
+        word(0x4004, 0x32000080); /* br 0x4008 */
+        word(0x4008, 0x00002123); /* stop 0x2123 */
     } else if (!strcmp(mode, "pure-interpreter")) {
         word(0x4004, 0x30004800);
         uint32_t pc = spu_interp_run_until(&ctx, 0x4000, 0);
         assert(pc == 0x240 && ctx.status == SPU_STATUS_RUNNING);
-        assert(g_spu_trampoline_fn == NULL); /* adapter owns scheduling */
+        assert(SPU_TRAMP_OF(&ctx) == NULL); /* adapter owns scheduling */
         puts("pure-interpreter PASS"); return 0;
     } else { fprintf(stderr, "unknown mode\n"); return 2; }
     int halted = spu_run_with_halt(entry, &ctx);
@@ -128,13 +133,8 @@ int main(int argc, char** argv) {
            mode, halted, ctx.status, ctx.pc, ctx.gpr[10]._u32[0],
            ctx.gpr[11]._u32[0], ctx.gpr[20]._u32[0], ctx.gpr[21]._u32[0]);
     fflush(stdout);
-    if (!strcmp(mode, "stepcap") || !strcmp(mode, "negative-stepcap")) {
-        assert(halted == 0 && ctx.status == SPU_STATUS_RUNNING);
-        assert(ctx.pc == 0x4004 && ctx.gpr[11]._u32[0] == 0);
-        assert(g_spu_trampoline_fn == NULL);
-        puts("PASS"); return 0;
-    }
     assert(ctx.gpr[21]._u32[0] == 0);
+    assert(ctx.gpr[22]._u32[0] == (!strcmp(mode, "run-into-loop") ? 1u : 0u));
     if (!strncmp(mode, "smc-ldst", 8)) {
         for (int k = 0; k < 4; k++) {
             const uint32_t v5 = ctx.gpr[5]._u32[k], v6 = ctx.gpr[6]._u32[k];
@@ -146,16 +146,17 @@ int main(int argc, char** argv) {
             assert(ctx.gpr[7]._u32[k] == v5 && ctx.gpr[8]._u32[k] == v6);
         }
     }
-    if (!strncmp(mode, "stop", 4) || !strcmp(mode, "nested-stop") || !strcmp(mode, "halt")) {
+    const int stops = !strcmp(mode, "stop-code") || !strcmp(mode, "no-image");
+    if (stops || !strcmp(mode, "stop-zero") || !strcmp(mode, "nested-stop") || !strcmp(mode, "halt")) {
         /* Baseline-equivalence controls, not assertions of architectural stop
          * correctness. The adapter's inherited numeric-stop-code behavior is
          * deliberately outside this narrowly scoped rejoin fix. */
         assert(ctx.gpr[11]._u32[0] == 0 && ctx.gpr[20]._u32[0] == 0);
         assert(halted == (!strcmp(mode, "nested-stop") ? 1 : 0));
-        assert(ctx.status == (!strcmp(mode, "stop-code") ?
+        assert(ctx.status == (stops ?
                SPU_STATUS_STOPPED_BY_STOP : SPU_STATUS_STOPPED_BY_HALT));
         assert(ctx.stop_code == (!strcmp(mode, "halt") ? 0x1000u :
-               !strcmp(mode, "stop-code") ? 0x2123u : 0u));
+               stops ? 0x2123u : 0u));
         puts("PASS (legacy stop/halt baseline unchanged)"); return 0;
     }
     assert(halted == 1 && ctx.status == SPU_STATUS_STOPPED_BY_STOP);
@@ -166,16 +167,13 @@ int main(int argc, char** argv) {
 }
 
 /* Link-only boundaries outside this CPU-only fixture. Fail if any is reached. */
-/* spu_workload.c can retain the LV2 runner's publication calls at link time;
+/* The runtime can retain the LV2 runner's publication calls at link time;
  * this fixture runs its own context directly, without an LV2 SPU thread. */
 void ppu_resv_break_store(uint64_t ea) { (void)ea; abort(); }
 void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; abort(); }
-unsigned long long ps3_ms_now(void) { abort(); }
 uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi;
 int g_resv_store_active;
-uint32_t g_barrier_sync_watch;
 uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
 void ydkj_wake_all_event_flags(void) { abort(); }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d) {
     (void)c; (void)a; (void)b; (void)d; abort();

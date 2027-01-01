@@ -1,7 +1,7 @@
 //! Whole draws kept, through [`Geometry`] without blocks.
 
 use super::super::table::{Entry, Table};
-use super::super::{Drawn, Geometry};
+use super::super::{Config, Drawn, Geometry};
 use super::*;
 
 const POINTS: u32 = 1;
@@ -21,7 +21,12 @@ type Corners = (Vec<f32>, bool);
 impl Game {
     fn new(attributes: u32) -> Self {
         Self {
-            geometry: Geometry::new(true, false, true),
+            geometry: Geometry::new(Config {
+                caches: true,
+                blocks: false,
+                same: true,
+                resets: true,
+            }),
             heap: Box::default(),
             layout: Layout::new(attributes),
             frame: 0,

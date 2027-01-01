@@ -9,20 +9,18 @@
 //! region, and asks for an IO page of main memory at a time: two pages next to each other in
 //! the RSX's view need not be so in the game's.
 
-use std::ffi::c_int;
-
 use crate::rsx::be_proxy::backend::{Backend, Enum};
 use crate::rsx::texture::layout::{log2_ceil, swizzle_offset};
 use crate::rsx::tiling::{self, Guest};
 
 /// `RSX_BE_FMT_R8G8B8A8`.
-const BE_RGBA8: Enum = 3;
+pub const BE_RGBA8: Enum = 3;
 /// `RSX_BE_FMT_R16G16B16A16F`.
-const BE_FP16: Enum = 10;
+pub const BE_FP16: Enum = 10;
 /// `RSX_BE_FLUSH_GUEST_REFERENCE`.
 const FLUSH_GUEST_REFERENCE: u32 = 1;
 /// `SURFACE_FORMAT`'s type of a swizzled surface.
-const SWIZZLED: u32 = 2;
+pub(super) const SWIZZLED: u32 = 2;
 /// No target is larger; a span past it is a register that holds something else.
 const MAX_SPAN: u64 = 64 << 20;
 /// Main memory is mapped for the RSX in pages of this size.
@@ -191,7 +189,7 @@ impl Image {
 }
 
 /// `[offset, offset + len)` in pieces that lie in one piece in the host's memory.
-fn pieces(location: u32, offset: u32, len: u32) -> impl Iterator<Item = (u32, u32)> {
+pub(super) fn pieces(location: u32, offset: u32, len: u32) -> impl Iterator<Item = (u32, u32)> {
     let end = u64::from(offset) + u64::from(len);
     let mut at = u64::from(offset);
     std::iter::from_fn(move || {
@@ -267,7 +265,7 @@ fn read_back(be: &Backend, image: &Image, [x, y, w, h]: [u32; 4], px: &mut [u8])
 }
 
 /// `n` bytes of the kept buffer. What they hold is left over from another call.
-fn room(buffer: &mut Vec<u8>, n: usize) -> &mut [u8] {
+pub(super) fn room(buffer: &mut Vec<u8>, n: usize) -> &mut [u8] {
     if buffer.len() < n {
         buffer.resize(n, 0);
     }
@@ -481,13 +479,85 @@ pub fn load_rect(
     };
 }
 
-/// [`Stored`] as C has it (`RSX_STORED_*`).
-impl From<Stored> for c_int {
-    fn from(s: Stored) -> Self {
-        match s {
-            Stored::Nothing => 0,
-            Stored::Part => 1,
-            Stored::All => 2,
+/// The `h` rows of `w` 32-bit words, `pitch` bytes apart, that a 2D transfer wrote.
+#[derive(Clone, Copy, Debug)]
+pub struct Rows {
+    pub offset: u32,
+    pub pitch: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// [`load_rect`] for a swizzled target. The bytes of a row are pixels from all over it, so the whole
+/// target is written: from guest memory, or where the GPU has `newer` pixels, those with the
+/// transfer's bytes put in.
+pub fn load_swizzled(
+    be: &Backend,
+    mem: &mut impl Memory,
+    image: &Image,
+    rows: &Rows,
+    newer: bool,
+    argb_as_rgba: bool,
+    buffer: &mut Vec<u8>,
+) {
+    let span = image.span() as usize;
+    let (Some(write), Some(pixel)) = (be.color_target_write, image.pixel(argb_as_rgba)) else {
+        return;
+    };
+    if !image.swizzled() || span == 0 {
+        return;
+    }
+    let (px, morton) = room(buffer, 2 * span).split_at_mut(span);
+    if newer && image.rows != 0 {
+        if !read_back(be, image, [0, 0, image.w, image.h], px) {
+            return;
+        }
+        pixel.to_guest(px);
+        swizzle(image.w, image.h, px, morton);
+        for y in 0..rows.h {
+            let at = u64::from(rows.offset) + u64::from(y) * u64::from(rows.pitch);
+            let first = at.saturating_sub(u64::from(image.offset));
+            let Some(n) = (span as u64).checked_sub(first).filter(|&n| n != 0) else {
+                break;
+            };
+            let n = n.min(u64::from(rows.w) * 4);
+            #[allow(clippy::cast_possible_truncation)] // inside the target's span
+            let (at, piece) = (at as u32, first as usize..(first + n) as usize);
+            if !tiling::read(mem, image.location, at, &mut morton[piece]) {
+                return;
+            }
+        }
+    } else if !tiling::read(mem, image.location, image.offset, morton) {
+        return;
+    }
+    unswizzle(image.w, image.h, morton, px);
+    pixel.to_host(px);
+    // SAFETY: `px` has `h` rows of `w` 32-bit pixels.
+    unsafe {
+        write(
+            be.user,
+            image.handle,
+            0,
+            0,
+            image.w,
+            image.h,
+            px.as_ptr().cast(),
+            image.w * 4,
+        );
+    };
+}
+
+/// Back from [`swizzle`].
+fn unswizzle(w: u32, h: u32, morton: &[u8], rows: &mut [u8]) {
+    let (l2w, l2h) = (log2_ceil(w), log2_ceil(h));
+    let morton = morton.as_chunks::<4>().0;
+    let across = swizzle_offset(w - 1, 0, l2w, l2h);
+    for (row, y) in rows.chunks_exact_mut(w as usize * 4).zip(0..) {
+        let first = swizzle_offset(0, y, l2w, l2h);
+        let mut x = 0u32;
+        for px in row.as_chunks_mut::<4>().0 {
+            *px = morton[(first | x) as usize];
+            x = x.wrapping_sub(across) & across;
         }
     }
 }

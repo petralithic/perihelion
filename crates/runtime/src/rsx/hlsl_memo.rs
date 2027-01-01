@@ -4,29 +4,22 @@
 //! microcode) into HLSL the first time a draw uses it, about 0.2 ms a pair on an M1 Pro. A new
 //! area brings around a hundred at once: a 21 ms share of a 48 ms frame on a warm 2x run of A
 //! Crack in Time, with every shader and pipeline already in the caches (2026-12-10). The start's
-//! program-list rescan (`vk_rg_scan`) already generates that same text for every recorded pair,
+//! program-list rescan ([`super::vulkan::lists::regen`]) already generates that same text for every recorded pair,
 //! so it keeps the result here and the draw engine looks it up before generating.
 //!
 //! The text is a function of the inputs and the two programs' bytes alone (the program list's
 //! regenerate step relies on the same fact). `RSX_HLSL_MEMO=0` turns the lookup off;
 //! `RSX_HLSL_MEMO=check` generates anyway on each hit and logs any difference.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::ffi::{CStr, c_char};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
-struct Entry {
-    vs: Box<[u8]>,
-    ps: Box<[u8]>,
-    vi: i32,
-    fi: i32,
-    nconst: u32,
-    dbz: u32,
-}
+use super::draw::programs::text::Text;
 
-fn table() -> &'static Mutex<HashMap<u64, Entry>> {
-    static T: OnceLock<Mutex<HashMap<u64, Entry>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(HashMap::new()))
+fn table() -> &'static Mutex<HashMap<u64, Text>> {
+    static T: OnceLock<Mutex<HashMap<u64, Text>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::default()))
 }
 
 /// 0 off, 1 on (the default), 2 check.
@@ -40,7 +33,8 @@ fn mode() -> u8 {
 }
 
 /// FNV-1a over the three parts, each preceded by its length so parts can't run together.
-fn key(parts: [&[u8]; 3]) -> u64 {
+#[must_use]
+pub fn key(parts: [&[u8]; 3]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for p in parts {
         for b in (p.len() as u64).to_le_bytes().iter().chain(p) {
@@ -105,90 +99,50 @@ pub unsafe extern "C" fn rsx_hlsl_memo_put(
         return;
     }
     // SAFETY: the caller's contract.
-    let (vs, ps) = unsafe { (CStr::from_ptr(vs), CStr::from_ptr(ps)) };
-    let entry = Entry {
-        vs: vs.to_bytes_with_nul().into(),
-        ps: ps.to_bytes_with_nul().into(),
-        vi,
-        fi,
-        nconst,
-        dbz,
-    };
-    table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(key)
-        .or_insert(entry);
+    let [vs, ps] = [vs, ps].map(|p| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+    put(
+        key,
+        Text {
+            vs,
+            ps,
+            vi,
+            fi,
+            constants: nconst,
+            bounds: dbz,
+        },
+    );
 }
 
-/// Copies the text kept for `key` into the caller's buffers and its outputs into the four
-/// out-pointers: 1 when found (2 when `RSX_HLSL_MEMO=check`, so the caller generates as well and
-/// calls [`rsx_hlsl_memo_check`]), 0 when not kept or a buffer is too small.
-///
-/// # Safety
-/// `vs_out` and `ps_out` are valid for their sizes; the out-pointers are valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_hlsl_memo_get(
-    key: u64,
-    vs_out: *mut c_char,
-    vs_size: u32,
-    ps_out: *mut c_char,
-    ps_size: u32,
-    vi: *mut i32,
-    fi: *mut i32,
-    nconst: *mut u32,
-    dbz: *mut u32,
-) -> i32 {
-    let m = mode();
-    if m == 0 {
-        return 0;
+/// Keeps `text` for `key`, unless the memo is off or has one.
+pub fn put(key: u64, text: Text) {
+    if mode() != 0 {
+        let mut table = table().lock().unwrap_or_else(PoisonError::into_inner);
+        table.entry(key).or_insert(text);
     }
-    let t = table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(e) = t.get(&key) else { return 0 };
-    if e.vs.len() > vs_size as usize || e.ps.len() > ps_size as usize {
-        return 0;
-    }
-    // SAFETY: sizes checked above; the caller's contract for the out-pointers.
-    unsafe {
-        std::ptr::copy_nonoverlapping(e.vs.as_ptr().cast(), vs_out, e.vs.len());
-        std::ptr::copy_nonoverlapping(e.ps.as_ptr().cast(), ps_out, e.ps.len());
-        *vi = e.vi;
-        *fi = e.fi;
-        *nconst = e.nconst;
-        *dbz = e.dbz;
-    }
-    if m == 2 { 2 } else { 1 }
 }
 
-/// Check mode: compares freshly generated text with what the memo returned for `key`; logs the
-/// first differences. 1 when they match.
-///
-/// # Safety
-/// `vs` and `ps` are NUL-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_hlsl_memo_check(
-    key: u64,
-    vs: *const c_char,
-    ps: *const c_char,
-    vi: i32,
-    fi: i32,
-    nconst: u32,
-    dbz: u32,
-) -> i32 {
+/// The text kept for `key`.
+#[must_use]
+pub fn get(key: u64) -> Option<Text> {
+    if mode() == 0 {
+        return None;
+    }
+    let t = table().lock().unwrap_or_else(PoisonError::into_inner);
+    t.get(&key).cloned()
+}
+
+/// `RSX_HLSL_MEMO=check`: kept text is generated all the same, for [`check`].
+#[must_use]
+pub fn checking() -> bool {
+    mode() == 2
+}
+
+/// Compares text just generated with what is kept for `key`, and logs the first differences.
+pub fn check(key: u64, text: &Text) -> bool {
     use std::sync::atomic::{AtomicU32, Ordering};
     static HITS: AtomicU32 = AtomicU32::new(0);
     static BAD: AtomicU32 = AtomicU32::new(0);
-    let t = table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(e) = t.get(&key) else { return 0 };
-    // SAFETY: the caller's contract.
-    let (vs, ps) = unsafe { (CStr::from_ptr(vs), CStr::from_ptr(ps)) };
-    let same = *e.vs == *vs.to_bytes_with_nul()
-        && *e.ps == *ps.to_bytes_with_nul()
-        && (e.vi, e.fi, e.nconst, e.dbz) == (vi, fi, nconst, dbz);
+    let same = get(key).is_some_and(|kept| kept == *text);
     // Relaxed: plain counters for the log line, nothing else is ordered by them.
     let hits = HITS.fetch_add(1, Ordering::Relaxed) + 1;
     let bad = BAD.fetch_add(u32::from(!same), Ordering::Relaxed) + u32::from(!same);
@@ -198,7 +152,7 @@ pub unsafe extern "C" fn rsx_hlsl_memo_check(
     if hits.is_power_of_two() {
         eprintln!("[hlsl-memo] check: {hits} hits, {bad} different");
     }
-    i32::from(same)
+    same
 }
 
 #[cfg(test)]
@@ -208,42 +162,20 @@ mod tests {
     #[test]
     fn keeps_and_returns_text() {
         let k = key([b"in", b"vp", b"fp"]);
-        // SAFETY: NUL-terminated literals and local out-buffers.
-        unsafe {
-            rsx_hlsl_memo_put(k, c"vs text".as_ptr(), c"ps text".as_ptr(), 1, 2, 3, 4);
-            let (mut vs, mut ps) = ([0 as c_char; 16], [0 as c_char; 16]);
-            let (mut vi, mut fi, mut nc, mut dz) = (0, 0, 0, 0);
-            let got = rsx_hlsl_memo_get(
-                k,
-                vs.as_mut_ptr(),
-                16,
-                ps.as_mut_ptr(),
-                16,
-                &raw mut vi,
-                &raw mut fi,
-                &raw mut nc,
-                &raw mut dz,
-            );
-            assert_eq!(got, 1);
-            assert_eq!(CStr::from_ptr(vs.as_ptr()), c"vs text");
-            assert_eq!(CStr::from_ptr(ps.as_ptr()), c"ps text");
-            assert_eq!((vi, fi, nc, dz), (1, 2, 3, 4));
-            // Too small a buffer: not found rather than cut short.
-            assert_eq!(
-                rsx_hlsl_memo_get(
-                    k,
-                    vs.as_mut_ptr(),
-                    4,
-                    ps.as_mut_ptr(),
-                    16,
-                    &raw mut vi,
-                    &raw mut fi,
-                    &raw mut nc,
-                    &raw mut dz
-                ),
-                0
-            );
-        }
+        // SAFETY: NUL-terminated literals.
+        unsafe { rsx_hlsl_memo_put(k, c"vs text".as_ptr(), c"ps text".as_ptr(), 1, 2, 3, 4) };
+        let text = Text {
+            vs: "vs text".into(),
+            ps: "ps text".into(),
+            vi: 1,
+            fi: 2,
+            constants: 3,
+            bounds: 4,
+        };
+        assert_eq!(get(k).as_ref(), Some(&text));
+        assert!(check(k, &text));
+        assert!(!check(k, &Text::default()));
+        assert_eq!(get(k + 1), None);
     }
 
     #[test]

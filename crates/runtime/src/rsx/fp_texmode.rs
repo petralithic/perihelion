@@ -20,7 +20,7 @@
 //!
 //! The arithmetic of each class is the one `rsx_texmode` runs for those modes, so a
 //! specialised program computes what the dynamic one does. The Vulkan backend
-//! (`rsx_vulkan_backend.c`) builds the specialised pipeline on first use (in the background
+//! (`vulkan::programs`) builds the specialised pipeline on first use (in the background
 //! when its builders run, drawing with the dynamic one until it is ready) and uses it only
 //! for draws whose classes match it.
 

@@ -224,6 +224,11 @@ impl Blit {
                 }
             }
         }
+        if w.draws()
+            && let (Ok(first), Ok(end)) = (u32::try_from(first), u32::try_from(last))
+        {
+            w.changed(self.location, first, end - first + row.n * bpp);
+        }
         if bpp == 4 && w.draws() {
             let (x, y) = (self.out.0 + xs.start, self.out.1 + ys.start);
             w.wrote(&Rect {
@@ -303,6 +308,9 @@ impl Blit {
         }
         if direct.is_none() {
             write(w, self.location, at, &picture);
+        }
+        if w.draws() {
+            w.changed(self.location, self.offset, len);
         }
     }
 }

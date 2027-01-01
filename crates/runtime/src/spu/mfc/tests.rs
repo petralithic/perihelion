@@ -10,7 +10,7 @@ use super::*;
 const GUEST: usize = 1 << 20;
 
 /// A 1 MiB guest, a reservation set, and a log of what the engine asked of its host.
-struct Fake {
+pub(super) struct Fake {
     _buf: Vec<u8>,
     base: *mut u8,
     null_guest: Cell<bool>,
@@ -22,6 +22,9 @@ struct Fake {
     soft: RefCell<Vec<(u32, u32)>>,
     clock: Cell<u64>,
     backoffs: RefCell<Vec<Backoff>>,
+    /// The sleeps until a line is written: its address, the limit in ms, and whether the data had
+    /// moved already.
+    sleeps: RefCell<Vec<(u32, u128, bool)>>,
     gets: Cell<u32>,
     puts: Cell<u32>,
     /// A title PUT hook: `Some(drop)`.
@@ -33,7 +36,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut buf = vec![0u8; GUEST];
         let base = buf.as_mut_ptr();
         Self {
@@ -47,6 +50,7 @@ impl Fake {
             soft: RefCell::default(),
             clock: Cell::new(1_000),
             backoffs: RefCell::default(),
+            sleeps: RefCell::default(),
             gets: Cell::new(0),
             puts: Cell::new(0),
             skip: Cell::new(None),
@@ -55,7 +59,7 @@ impl Fake {
         }
     }
 
-    fn mem(&self, ea: u32, n: usize) -> &[u8] {
+    pub(super) fn mem(&self, ea: u32, n: usize) -> &[u8] {
         // SAFETY: inside the buffer; nothing writes it during the borrow.
         unsafe { std::slice::from_raw_parts(self.base.add(ea as usize), n) }
     }
@@ -65,9 +69,28 @@ impl Fake {
         unsafe { self.base.add(ea as usize).write_bytes(v, n) };
     }
 
-    fn write(&self, ea: u32, b: &[u8]) {
+    pub(super) fn write(&self, ea: u32, b: &[u8]) {
         // SAFETY: inside the buffer.
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.base.add(ea as usize), b.len()) };
+    }
+}
+
+/// For [`super::direct`]'s tests.
+impl Fake {
+    pub(super) fn gets(&self) -> u32 {
+        self.gets.get()
+    }
+    pub(super) fn puts(&self) -> u32 {
+        self.puts.get()
+    }
+    pub(super) fn reserve(&self, line: u32) {
+        self.reserved.borrow_mut().insert(line);
+    }
+    pub(super) fn reserve_in_copy(&self, line: u32) {
+        self.reserve_during_copy.set(Some(line));
+    }
+    pub(super) fn told(&self) -> Vec<u32> {
+        self.notified.borrow().clone()
     }
 }
 
@@ -139,6 +162,17 @@ unsafe impl Host for Fake {
     fn backoff(&self, b: Backoff) {
         self.backoffs.borrow_mut().push(b);
     }
+    fn until_written(
+        &self,
+        _: Spu,
+        ea: u32,
+        limit: std::time::Duration,
+        moved: impl FnOnce() -> bool,
+    ) {
+        self.sleeps
+            .borrow_mut()
+            .push((ea, limit.as_millis(), moved()));
+    }
 }
 
 fn pattern(n: usize, seed: u8) -> Vec<u8> {
@@ -163,7 +197,7 @@ fn issue(
     tag: u32,
 ) -> c_int {
     c.regs(lsa, ea, size, tag);
-    m.tag_completed &= !(1 << tag);
+    m.busy |= 1 << tag;
     m.submit(h, c.spu(), cmd)
 }
 
@@ -332,7 +366,7 @@ fn a_stalled_list_parks_then_resumes_on_acknowledgement() {
             c.ls_mut()[0x1000..0x1020].copy_from_slice(&p);
             h.fill(ea, 32, 0xA5);
             c.ctx().parked.mask = other;
-            m.tag_completed &= !bit;
+            m.busy |= bit;
             c.put32(0x100, 0x8000_0000);
             c.put32(0x104, 0);
             let mut count = 1;
@@ -385,7 +419,6 @@ fn a_stalled_list_parks_then_resumes_on_acknowledgement() {
                 "the acknowledgement clears only its tag"
             );
             assert_eq!(m.tag_status(bit), bit, "a drained list completes its tag");
-            assert_eq!(m.queue_count, 0);
             match mode {
                 0 => {
                     assert_eq!(&c.ls()[0x1000..0x1020], &p[..]);
@@ -408,9 +441,9 @@ fn a_stalled_list_parks_then_resumes_on_acknowledgement() {
 #[test]
 fn an_acknowledgement_with_nothing_parked_does_nothing() {
     let (h, mut m, mut c) = (Fake::new(), MfcEngine::new(), Owned::new(1));
-    m.tag_completed = 0;
+    m.busy = u32::MAX;
     assert_eq!(m.stall_ack(&h, c.spu(), 7), 0);
-    assert_eq!(m.tag_completed, 0);
+    assert_eq!(m.busy, u32::MAX);
 }
 
 #[test]
@@ -536,12 +569,19 @@ fn a_polling_job_backs_off_warns_once_and_is_never_halted() {
         get(&h, &mut m, &mut c);
     }
     assert!(waits(&h).iter().all(|&b| b == Backoff::Yield));
-    // Past the 2 ms window: a millisecond's sleep per repeat.
+    let sleeps = |h: &Fake| std::mem::take(&mut *h.sleeps.borrow_mut());
+    // Past the 2 ms window: asleep until the line is written.
     h.clock.set(h.clock.get() + 2);
     for _ in 0..20 {
         get(&h, &mut m, &mut c);
     }
-    assert_eq!(waits(&h), [Backoff::Sleep; 20]);
+    assert_eq!(sleeps(&h), [(0x2_0000, 1, false); 20]);
+    // Past 100 ms: with a longer limit.
+    h.clock.set(h.clock.get() + 98);
+    for _ in 0..20 {
+        get(&h, &mut m, &mut c);
+    }
+    assert_eq!(sleeps(&h), [(0x2_0000, 4, false); 20]);
     // Past 30 s: the warning, once, and the polling goes on backing off; nothing halts.
     h.clock.set(h.clock.get() + 30_000);
     get(&h, &mut m, &mut c);
@@ -550,12 +590,23 @@ fn a_polling_job_backs_off_warns_once_and_is_never_halted() {
     for _ in 0..20 {
         get(&h, &mut m, &mut c);
     }
-    assert_eq!(waits(&h), [Backoff::Sleep; 21]);
+    assert_eq!(sleeps(&h), [(0x2_0000, 4, false); 21]);
+    assert!(waits(&h).is_empty());
     // The producer finally writes the polled value: the next poll sees it.
     h.write(0x2_0000, &[0xD0; 16]);
     get(&h, &mut m, &mut c);
     assert_eq!(&c.ls()[0x1000..0x1010], &[0xD0; 16]);
-    waits(&h);
+    assert_eq!(sleeps(&h), [(0x2_0000, 4, true)]);
+    // That was the end of the wait. The next one yields once and sleeps again.
+    for _ in 0..255 {
+        get(&h, &mut m, &mut c);
+    }
+    assert!(waits(&h).is_empty());
+    get(&h, &mut m, &mut c);
+    assert_eq!(waits(&h), [Backoff::Yield]);
+    get(&h, &mut m, &mut c);
+    assert_eq!(sleeps(&h), [(0x2_0000, 1, false)]);
+    assert!(waits(&h).is_empty());
     // A different transfer ends the episode and re-arms the watchdog.
     assert_eq!(issue(&h, &mut m, &mut c, 0x40, 0x2000, 0x2_0100, 128, 3), 0);
     assert_eq!(m.repeat, Repeat::new(0x2_0100, 0x2000));
@@ -563,6 +614,47 @@ fn a_polling_job_backs_off_warns_once_and_is_never_halted() {
         assert_eq!(issue(&h, &mut m, &mut c, 0x40, 0x2000, 0x2_0100, 128, 3), 0);
     }
     assert!(waits(&h).is_empty());
+}
+
+#[test]
+fn a_job_that_keeps_moving_new_data_through_one_address_is_not_slowed() {
+    for cmd in [0x40, 0x20] {
+        let (h, mut m, mut c) = (Fake::new(), MfcEngine::new(), Owned::new(5));
+        h.fill(0x2_0000, 0x200, 0);
+        for i in 0..5_000u32 {
+            h.clock.set(h.clock.get() + 1);
+            if cmd == 0x40 {
+                h.write(0x2_000C, &i.to_be_bytes());
+            } else {
+                c.put32(0x100C, i);
+            }
+            assert_eq!(issue(&h, &mut m, &mut c, cmd, 0x1000, 0x2_0000, 16, 3), 0);
+        }
+        // Two yields each time the count reaches the limit (the second finds new data), no sleep.
+        let waits = h.backoffs.borrow();
+        assert!(waits.len() <= 40 && waits.iter().all(|&b| b == Backoff::Yield));
+    }
+}
+
+/// What the store watch doesn't cover naps instead.
+#[test]
+fn a_put_or_a_read_across_lines_naps() {
+    for (cmd, ea, size) in [
+        (0x20, 0x2_0000, 16),
+        (0x40, 0x2_0000, 256),
+        (0x40, 0x2_0070, 32),
+    ] {
+        let (h, mut m, mut c) = (Fake::new(), MfcEngine::new(), Owned::new(5));
+        h.fill(0x2_0000, 0x200, 0);
+        for i in 0..300 {
+            if i == 280 {
+                h.clock.set(h.clock.get() + 2);
+            }
+            assert_eq!(issue(&h, &mut m, &mut c, cmd, 0x1000, ea, size, 3), 0);
+        }
+        assert!(h.sleeps.borrow().is_empty());
+        assert_eq!(h.backoffs.borrow().last(), Some(&Backoff::Nap(20)));
+    }
 }
 
 #[test]
@@ -577,15 +669,9 @@ fn the_episode_names_the_repeated_transfer_not_the_one_that_ended_it() {
 }
 
 #[test]
-fn engine_layout_matches_the_c_declaration() {
-    assert_eq!(size_of::<MfcEngine>(), 48);
-    assert_eq!(std::mem::offset_of!(MfcEngine, tag_completed), 0);
-    assert_eq!(std::mem::offset_of!(MfcEngine, queue_count), 4);
-    let mut m = MfcEngine {
-        tag_completed: 0,
-        ..MfcEngine::new()
-    };
-    // SAFETY: a valid engine.
-    unsafe { mfc_engine_init(&raw mut m) };
+fn a_zeroed_engine_is_a_fresh_one() {
+    // SAFETY: integers.
+    let m: MfcEngine = unsafe { std::mem::zeroed() };
     assert_eq!(m, MfcEngine::new());
+    assert_eq!(m.tag_status(u32::MAX), u32::MAX);
 }

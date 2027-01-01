@@ -116,8 +116,7 @@ const BUCKETS: u32 = 1;
 fn rebuild_every() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("PH_RT_REBUILD")
-            .ok()
+        super::setting("PH_RT_REBUILD")
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(REBUILD_EVERY)
     })
@@ -141,6 +140,8 @@ pub struct State {
     req: Option<Buffer>,
     req_cap: u32,
     vis: Option<Buffer>,
+    /// Its own, never `MoltenVK`'s: a trace can be committed before the work it waits for, and on one queue that work
+    /// would never start.
     queue: Option<Queue>,
     kernel: Option<Kernel>,
     args_kernel: Option<Kernel>,
@@ -624,8 +625,7 @@ impl State {
         let mut meshes = GpuMeshes::new(device.clone());
         meshes.set_rebuild_every(rebuild_every());
         meshes.set_buckets(
-            std::env::var("PH_RT_BUCKETS")
-                .ok()
+            super::setting("PH_RT_BUCKETS")
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(BUCKETS),
         );
@@ -638,7 +638,7 @@ impl State {
                     // Through the runtime's table, where a game can set it at start (crate::env::set).
                     w.set_static_only(env_is("PH_RT_WORLD_STATIC", "1"));
                     // PH_RT_WORLD_SHARED=0: a bottom level per copy instead of one per mesh.
-                    w.set_shared(!std::env::var("PH_RT_WORLD_SHARED").is_ok_and(|v| v == "0"));
+                    w.set_shared(!super::setting("PH_RT_WORLD_SHARED").is_some_and(|v| v == "0"));
                     w
                 })
         });
@@ -691,11 +691,6 @@ impl State {
     /// then wait for and signal it on the GPU instead of waiting on the CPU.
     pub fn set_event(&mut self, event: Event) {
         self.event = Some(event);
-    }
-
-    /// The backend's own command queue: traces go on it, behind the Vulkan work.
-    pub fn set_queue(&mut self, queue: Queue) {
-        self.queue = Some(queue);
     }
 
     /// Waits for every command buffer this state committed (for the backend replacing its

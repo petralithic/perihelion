@@ -8,14 +8,8 @@
 
 extern "C" {
 uint8_t* vm_base;
-extern uint32_t ppu_vm_size;   /* ppu_loader.cpp */
-uint32_t ppu_hle_inject_base = 0x20000000u;
+extern uint32_t ppu_vm_size;   /* crates/runtime ppu/memory.rs */
 uint32_t ppu_load_elf(const char*);
-/* These subsystems are inactive in a loader-only fixture. */
-int spu_coh_is_reserved(uint32_t) { return 0; }
-void spu_coh_notify_write(uint32_t) { std::abort(); }
-void spu_lockline_lock(void) { std::abort(); }
-void spu_lockline_unlock(void) { std::abort(); }
 void sys_memory_init(lv2_syscall_table*);   /* crates/runtime lv2/memory.rs */
 }
 struct func_entry { uint32_t addr; void (*func)(ppu_context*); const char* name; };
@@ -74,8 +68,11 @@ int main(int argc, char** argv)
     CHECK(reserve(0x200000) == CELL_OK);
     uint32_t reservation = output();
     CHECK(reservation == 0x40300000u);
+    ppu_context shared{};
+    shared.gpr[4] = 0x100000; shared.gpr[6] = 0x10000;
+    CHECK(table.handlers[SYS_MMAPPER_ALLOCATE_SHARED_MEMORY](&shared) == CELL_OK);
     ppu_context c{};
-    c.gpr[3] = reservation; c.gpr[6] = 0x10000;
+    c.gpr[3] = reservation; c.gpr[4] = output(); c.gpr[6] = 0x10000;
     CHECK(table.handlers[SYS_MMAPPER_SEARCH_AND_MAP](&c) == CELL_OK);
     uint32_t block = output();
     CHECK(block == reservation);

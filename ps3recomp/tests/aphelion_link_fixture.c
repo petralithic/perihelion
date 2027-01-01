@@ -18,7 +18,6 @@
 #include <time.h>
 #include <sched.h>
 #include "../libs/video/rsx_host_ui.h"
-#include "../include/ps3emu/ps3_ftrace.h"   /* g_ps3_ft, the span buffer the Rust runtime shares */
 #ifdef __cplusplus
 /* Some fixtures are C++ and pass this file to the C++ compiler. */
 #define FIX_ATOMIC(t) t
@@ -47,8 +46,6 @@ FIX unsigned ps3_tl_tix(void) { return 1; }
 FIX int aph_short_spins(void) { return 0; }
 /* The game's APH_FPS_CAP parser (the Rust host UI reads it): no cap. */
 FIX int aph_fps_cap_parse(const char* text) { (void)text; return 0; }
-/* Settings > Graphics > CPU usage (spu_channels.c): the default spin. */
-FIX volatile int g_aph_spu_spin_us = 30;
 FIX unsigned aph_spin_count(unsigned legacy, unsigned ns) { (void)ns; return legacy; }
 FIX uint64_t ps3_guest_clock_ns(void) { return fixture_now_ns(); }
 
@@ -60,19 +57,12 @@ FIX int cellGcm_display_buffer_info(uint32_t id, uint32_t* offset, uint32_t* pit
 FIX uint32_t cellGcmGetCurrentDisplayBufferId(void) { return 0; }
 FIX unsigned cellGcm_flip_request_count(void) { return 0; }
 
-/* ---- libs/spurs/cellSpurs.c: SPURS signal-notification values, edge zlib ---- */
-FIX int spurs_hle_get_snr(uint32_t spurs_ea, uint32_t spu, uint32_t num, uint32_t* out)
-{ (void)spurs_ea; (void)spu; (void)num; (void)out; return 0; }
-
-
-/* ---- runtime/spu/spu_channels.c: SPU_MISS_DIAG, off ---- */
-FIX void spu_lookup_explain(const void* ctx, uint32_t addr) { (void)ctx; (void)addr; }
-/* The PPU reservation-line bitmap (ppu_loader.cpp) the coherency layer marks; no PPU here. */
+/* The PPU reservation-line bitmap (crates/runtime ppu/reserve.rs) the coherency layer marks; no PPU here. */
 FIX uint8_t ppu_resv_line_g[1u << 22];
 /* The replay recorder's DMA hook (spu_dma.h calls it after each GET and PUT): none. */
 FIX void (*g_spu_xfer_hook)(const void* spu, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t size);
-/* The MFC engine itself (mfc_submit and the rest of spu_dma.h) is Rust: a test that
- * builds spu_channels.c links the perihelion-ffi static library for it. */
+/* The MFC engine itself (spu_dma.h) is Rust: a test that
+ * needs it links the perihelion-ffi static library. */
 
 /* ---- runtime/spu/spu_coherency.c, spu_context.h ---- */
 FIX unsigned long g_ppu_coh_stores;
@@ -90,30 +80,13 @@ FIX void stbi_image_free(void* data) { (void)data; }
 /* ---- crates/runtime/src/platform ---- */
 FIX void ps3_yield(void) { sched_yield(); }
 
-/* ---- runtime/ppu/ppu_loader.cpp: 0 / NULL sends the caller element by element ---- */
-FIX uint8_t* vm_plain_span(uint32_t ea, uint32_t n, int write) { (void)ea; (void)n; (void)write; return NULL; }
-FIX int vm_plain_copy(uint32_t dst, uint32_t src, uint32_t n) { (void)dst; (void)src; return n == 0; }
-
 /* ---- game/menu_archive.cpp: no path rewrites ---- */
 FIX void aph_menu_archive_path(char* path, size_t capacity, int read_only)
 { (void)path; (void)capacity; (void)read_only; }
 
-/* ---- libs/video/rsx_commands.c and rsx_draw_engine.c: no engine ---- */
-FIX volatile unsigned long g_eng_tex_uploads, g_eng_tex_upload_bytes;
+/* ---- libs/video/rsx_commands.c ---- */
 FIX void rsx_stats_add(uint32_t methods, uint32_t draws, uint32_t clears) { (void)methods; (void)draws; (void)clears; }
 FIX void rsx_stats_count(uint32_t method) { (void)method; }
-FIX void rsx_draw_engine_methods(uint32_t method, const uint8_t* be, uint32_t count, int incrementing)
-{ (void)method; (void)be; (void)count; (void)incrementing; }
-FIX int rsx_draw_engine_sync_range(uint32_t loc, uint32_t off, uint32_t bytes) { (void)loc; (void)off; (void)bytes; return 0; }
-FIX void rsx_draw_engine_frame_mark(unsigned long long frame_us) { (void)frame_us; }
-FIX int rsx_draw_engine_blit_pitched(uint32_t src_loc, uint32_t src_off, uint32_t src_pitch, uint32_t sx, uint32_t sy,
-                                     uint32_t sw, uint32_t sh, uint32_t dst_loc, uint32_t dst_off, uint32_t dst_pitch,
-                                     uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
-{
-    (void)src_loc; (void)src_off; (void)src_pitch; (void)sx; (void)sy; (void)sw; (void)sh;
-    (void)dst_loc; (void)dst_off; (void)dst_pitch; (void)dx; (void)dy; (void)dw; (void)dh;
-    return 0;
-}
 
 /* ---- libs/video/rsx_writewatch.c: the write watch off, as in its own stub build ---- */
 FIX unsigned long long g_rsx_ww_poll_us, g_rsx_ww_polls, g_rsx_ww_pages;
@@ -189,15 +162,7 @@ FIX void rsx_capture_present(void) {}
 FIX int  rsx_frame_output_wanted(void) { return 0; }
 FIX void rsx_frame_output(const unsigned char* rgba, uint32_t w, uint32_t h, uint32_t pitch)
 { (void)rgba; (void)w; (void)h; (void)pitch; }
-FIX void rsx_draw_engine_capture_reset(const void* dispatch, uint32_t bytes) { (void)dispatch; (void)bytes; }
-FIX const void* rsx_draw_engine_capture_dispatch(uint32_t* bytes) { if (bytes) *bytes = 0; return NULL; }
 FIX void rsx_be_proxy_sync(void) {}
-/* The draw engine's switches and display buffers the capture's variable table names. */
-FIX int g_aph_bloom = 1;
-FIX volatile int g_rsx_vram_tight, g_rsx_vram_pressure;
-FIX void rsx_draw_engine_set_display_buffer(uint32_t buffer_id, uint32_t location, uint32_t offset,
-                                            uint32_t pitch, uint32_t width, uint32_t height)
-{ (void)buffer_id; (void)location; (void)offset; (void)pitch; (void)width; (void)height; }
 /* The up-front shader compile (crates/runtime prewarm): never holding the pad. */
 FIX int phl_prewarm_input_held(void) { return 0; }
 FIX void phl_prewarm_request_skip(void) {}

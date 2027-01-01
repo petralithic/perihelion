@@ -457,6 +457,8 @@ pub fn menu(d: &mut Draw<'_>, screen: (f32, f32), touch: bool) {
         return;
     };
     let v = menu::view(&super::Own);
+    let asks = v.sub == Some(Sub::Ask);
+    let below = menu::below(&super::Own);
     let u = unit(screen, touch);
     UNIT.store(u.to_bits(), Ordering::Relaxed);
     let mut p = Pen {
@@ -465,31 +467,72 @@ pub fn menu(d: &mut Draw<'_>, screen: (f32, f32), touch: bool) {
         u,
         areas: Vec::with_capacity(64),
     };
-    let q = plan(&p, screen, &v, touch);
-    backdrop(&mut p, &q);
+    if !asks || below.is_some() {
+        page(&mut p, screen, below.as_ref().unwrap_or(&v), touch);
+    }
+    if asks {
+        // Nothing under it can be pressed.
+        p.areas.clear();
+        question(&mut p, screen, &v, touch);
+    }
+    let areas = p.areas;
+    *AREAS.lock().unwrap_or_else(PoisonError::into_inner) = areas;
+}
+
+/// A question over what is there: its name, its text and its buttons.
+fn question(p: &mut Pen<'_, '_>, screen: (f32, f32), v: &View, touch: bool) {
+    let mut q = plan(p, screen, v, touch);
+    p.fade([0.0, 0.0, q.w, q.h], alpha(BAND, 0.72), alpha(BAND, 0.72));
+    let half = ((q.w - 80.0) * 0.5).min(470.0);
+    (q.x0, q.x1) = (q.w * 0.5 - half + 40.0, q.w * 0.5 + half - 40.0);
+    let text = p.wrap(Style::Help, &v.help, q.x1 - q.x0);
+    let sizes: Vec<(f32, bool)> = v.rows.iter().map(|r| height(p, &q, r)).collect();
+    #[allow(clippy::cast_precision_loss, reason = "a few lines")]
+    let head = 96.0 + text.len() as f32 * HELP_LINE + 20.0;
+    let tall = sizes.iter().map(|s| s.0).sum::<f32>() + head + 26.0;
+    let top = ((q.h - tall) * 0.5).max(8.0);
+    let edge = [q.x0 - 42.0, top - 2.0, q.x1 + 42.0, top + tall + 2.0];
+    p.round(edge, 6.0, alpha(GREY, 0.55));
+    let inside = [edge[0] + 2.0, top, edge[2] - 2.0, top + tall];
+    p.round(inside, 5.0, NIGHT);
+    p.text(Style::Title, q.x0, top + 66.0, &capitals(&v.title), CYAN);
+    let mut y = top + 96.0;
+    for l in &text {
+        p.text(Style::Help, q.x0, y + 26.0, l, WHITE);
+        y += HELP_LINE;
+    }
+    y = top + head;
+    for (i, (r, &(h, two))) in v.rows.iter().zip(&sizes).enumerate() {
+        row(p, &q, r, i, (y, h, two), (i == v.sel, 1.0));
+        y += h;
+    }
+}
+
+/// The page and what is around it.
+fn page(p: &mut Pen<'_, '_>, screen: (f32, f32), v: &View, touch: bool) {
+    let q = plan(p, screen, v, touch);
+    backdrop(p, &q);
     if q.narrow {
         if !q.tight {
-            names_block(&mut p, &q, &v);
+            names_block(p, &q, v);
         }
     } else {
-        names_list(&mut p, &q, &v);
+        names_list(p, &q, v);
     }
-    heading(&mut p, &q, &v);
+    heading(p, &q, v);
     match v.sub {
-        Some(Sub::Trophies) => older(&mut p, &q, |d, x0, x1, y0, y1, pad| {
+        Some(Sub::Trophies) => older(p, &q, |d, x0, x1, y0, y1, pad| {
             crate::host_trophies::draw_page(d, x0, x1, y0, y1, pad);
         }),
-        Some(Sub::Sync) => older(&mut p, &q, |d, x0, x1, y0, y1, _| {
+        Some(Sub::Sync) => older(p, &q, |d, x0, x1, y0, y1, _| {
             crate::host_overlays::draw_sync_page(d, x0, x1, y0, y1);
         }),
         _ => {
-            rows(&mut p, &q, &v);
-            foot(&mut p, &q, &v);
+            rows(p, &q, v);
+            foot(p, &q, v);
         }
     }
-    hints(&mut p, &q, &v);
-    let areas = p.areas;
-    *AREAS.lock().unwrap_or_else(PoisonError::into_inner) = areas;
+    hints(p, &q, v);
 }
 
 /// A page the host UI draws in its own way, with the menu's letters.
@@ -625,7 +668,7 @@ fn names_list(p: &mut Pen<'_, '_>, q: &Plan, v: &View) {
 }
 
 /// Whose names the hints have: none for the keyboard's keys.
-fn hands() -> Option<Names> {
+pub(crate) fn hands() -> Option<Names> {
     #[cfg(test)]
     if let Some(h) = *HANDS.lock().unwrap_or_else(PoisonError::into_inner) {
         return Some(h);
@@ -932,7 +975,10 @@ fn row(
                 x -= 10.0;
             }
         }
-        Kind::Open => p.arrow(x1, mid, true, vc),
+        Kind::Open => {
+            p.arrow(x1, mid, true, vc);
+            p.text_to(Style::Row, x1 - 34.0, value, &shown, vc);
+        }
         _ => p.text_to(Style::Row, x1, value, &shown, vc),
     }
     p.area(whole, Target::Row(i));

@@ -1,0 +1,15 @@
+[package]
+name = "upscale-link"
+version = "0.1.0"
+edition = "2024"
+# Not the workspace's: an upscaler under any licence may use it.
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+description = "How a game and an upscaler in a program of its own talk"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+[lints.cargo]
+unused_dependencies = "warn"

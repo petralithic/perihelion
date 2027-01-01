@@ -11,7 +11,7 @@
  * never tells anyone it wrote. The service sleeps through the signal.
  *
  * This is the missing half. Every line an SPU reserves is marked in a bitmap;
- * the PPU store paths (runtime/ppu/ppu_memory.h and runtime/ppu/ppu_loader.cpp)
+ * the PPU store paths (runtime/ppu/ppu_memory.h and crates/runtime ppu/memory.rs)
  * check the bitmap, and on a hit commit the store under the same lock-line lock
  * the SPU's GETLLAR/PUTLLC transaction takes, then notify. That does two things
  * at once: the store can no longer land inside a PUTLLC's compare/commit window
@@ -58,7 +58,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea);
  * instead. On 1 the caller copies the line, also without the lock. */
 int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea);
 
-/* Soft lines (spu_coherency.c, "Soft lines"). A title that wants the PPU's
+/* Soft lines (spu::coherency, "Soft lines"). A title that wants the PPU's
  * stores into some 16-byte quads of a line under the lock-line lock, through
  * g_coh_write_hook, marks just those quads; the line's other stores stay
  * lock-free. The first SPU reservation of the line (any spu_coh_reserve)
@@ -82,7 +82,7 @@ extern unsigned long g_ppu_coh_soft_stores;
 /* Is `addr`'s line marked? The PPU store fast path -- a range-free O(1) bitmap
  * lookup guarded by a global that is zero until the first GETLLAR. */
 /* Has any SPU ever reserved this 128-byte line? Lock-free read of the bitmap
- * spu_coherency.c maintains; inline because it runs on every PPU store. */
+ * spu::coherency maintains; inline because it runs on every PPU store. */
 extern unsigned char spu_coh_bitmap_g[];
 extern volatile int spu_coh_armed_g;
 int spu_coh_is_reserved(uint32_t addr);

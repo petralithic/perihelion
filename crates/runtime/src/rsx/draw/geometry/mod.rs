@@ -6,21 +6,25 @@
 //! - [`build`]: a draw converted from guest memory.
 //! - [`elements`]: a draw's indices as elements of the arrays.
 //! - [`blocks`]: arrays converted once and kept on the GPU, for every draw that reads them.
+//! - [`runs`]: what is known of the guest's index runs, and [`lists`]: which the backend keeps.
 //! - [`kept`]: whole draws converted once, those no block serves.
 //! - [`table`], [`heap`]: where both keep what they keep.
 //! - [`levels`]: when to let all of it go.
+//! - [`ahead`]: all of it on a thread of its own.
 //!
 //! [`Geometry`] is all of it for the engine.
 
+pub mod ahead;
 pub mod blocks;
 pub mod build;
 pub mod elements;
-mod ffi;
 pub mod group;
 pub mod guest;
 pub mod heap;
 pub mod kept;
 pub mod levels;
+pub mod lists;
+pub mod runs;
 pub mod streams;
 pub mod table;
 #[cfg(test)]
@@ -28,7 +32,7 @@ mod tests;
 
 use std::ffi::c_int;
 
-use crate::rsx::be_proxy::backend::Backend;
+use crate::rsx::be_proxy::backend::{Backend, Enum};
 use crate::rsx::dispatch::Rsx;
 use crate::rsx::draw::diag::counts::count;
 use crate::rsx::vertex_fetch::Layout;
@@ -39,6 +43,7 @@ use guest::Host;
 use heap::Use;
 use kept::Kept;
 use levels::Levels;
+use lists::{Lists, Name};
 use streams::Streams;
 
 /// One draw to make.
@@ -85,9 +90,59 @@ pub enum Source {
 /// The indices of a draw from a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum List {
-    /// Big-endian 16-bit ones where the guest wrote them.
-    Guest(*const u8),
+    /// Big-endian 16-bit ones where the guest wrote them, and their name if the backend keeps them.
+    Guest(*const u8, Option<Name>),
     Elements(*const u32),
+}
+
+impl Drawn {
+    /// Hands the draw to the backend.
+    ///
+    /// # Safety
+    ///
+    /// It is [`Geometry::get`]'s last answer, and `be` the backend it was given.
+    unsafe fn issue(&self, be: &Backend, topology: Enum, stride: u32, lists: Option<&mut Lists>) {
+        let (vertices, n) = (self.vertices, self.draw);
+        // SAFETY: the live backend's functions with its own `user`; the caller's contract for the
+        // rest.
+        unsafe {
+            match self.source {
+                Source::Memory {
+                    vertices: from,
+                    indices,
+                } => {
+                    let n = if indices.is_null() { 0 } else { n };
+                    if let Some(f) = be.draw {
+                        f(be.user, topology, from.cast(), vertices, stride, indices, n);
+                    }
+                }
+                Source::Whole { gpu, indexed } => {
+                    let n = if indexed { n } else { 0 };
+                    if let Some(f) = be.draw_cached {
+                        f(be.user, topology, gpu, vertices, stride, n);
+                    }
+                }
+                Source::Block { gpu, base, indices } => match indices {
+                    List::Elements(p) => {
+                        if let Some(f) = be.draw_cached_vi {
+                            f(be.user, topology, gpu, vertices, stride, p, n, base);
+                        }
+                    }
+                    List::Guest(p, name) => {
+                        let named = name.zip(lists);
+                        if let Some((f, (name, lists))) = be.draw_cached_kept16.zip(named) {
+                            let bytes = std::slice::from_raw_parts(p, n as usize * 2);
+                            let sent = lists.send(name, bytes);
+                            let p = if sent { std::ptr::null() } else { p };
+                            f(be.user, gpu, vertices, stride, p, n, base, name.get());
+                        } else if let Some(f) = be.draw_cached_vi16 {
+                            f(be.user, gpu, vertices, stride, p, n, base);
+                        }
+                    }
+                },
+            }
+        }
+    }
 }
 
 /// The draw `builder` has just converted.
@@ -107,8 +162,20 @@ fn fresh(builder: &Builder, built: &Built) -> Drawn {
     }
 }
 
-/// `RSX_ENG_GEOM_CACHE=0` leaves out both caches, `RSX_ENG_VBLOCK=0` the blocks. They hold
-/// handles of the backend, so [`Self::clear`] comes before the end of either.
+/// What is kept from draw to draw.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// `RSX_ENG_GEOM_CACHE=0` leaves out both caches.
+    pub caches: bool,
+    /// `RSX_ENG_VBLOCK=0`: no blocks.
+    pub blocks: bool,
+    /// `RSX_ENG_VBLOCK_SAME=0`: a block seen written is made again though its bytes stayed.
+    pub same: bool,
+    /// `RSX_GEO_AUTO_RESET=0`: nothing goes when the game leaves a level.
+    pub resets: bool,
+}
+
+/// The caches hold handles of the backend, so [`Self::clear`] comes before the end of either.
 pub struct Geometry {
     pub group: Group,
     builder: Builder,
@@ -120,11 +187,17 @@ pub struct Geometry {
 
 impl Geometry {
     #[must_use]
-    pub fn new(caches: bool, blocks: bool, resets: bool) -> Self {
+    pub fn new(config: Config) -> Self {
+        let Config {
+            caches,
+            blocks,
+            same,
+            resets,
+        } = config;
         Self {
             group: Group::default(),
             builder: Builder::default(),
-            blocks: (caches && blocks).then(Blocks::default),
+            blocks: (caches && blocks).then(|| Blocks::new(!same)),
             kept: caches.then(Kept::default),
             levels: resets.then(Levels::default),
         }
@@ -184,6 +257,17 @@ impl Geometry {
         let built =
             unsafe { builder.build(rsx, group, layout, primitive, triangles, host, |_| ()) }?;
         Ok(fresh(builder, &built))
+    }
+
+    /// Hands `drawn` to the backend.
+    ///
+    /// # Safety
+    ///
+    /// It is [`Self::get`]'s last answer, and `be` the backend that was given.
+    pub unsafe fn issue(&mut self, drawn: &Drawn, be: &Backend, topology: Enum, stride: u32) {
+        let lists = self.blocks.as_mut().map(Blocks::lists);
+        // SAFETY: the caller's contract.
+        unsafe { drawn.issue(be, topology, stride, lists) }
     }
 
     /// Bytes held for whole draws, and in blocks.

@@ -70,6 +70,16 @@ pub fn cellSysmoduleUnloadModule(id: u16) -> i32 {
     r
 }
 
+/// PSL1GHT's `sysmodule.h` has this take ids from the firmware's own list; which are on it isn't
+/// known here, so it takes what `LoadModule` takes.
+pub fn cellSysmoduleLoadModuleEx(id: u16) -> i32 {
+    cellSysmoduleLoadModule(id)
+}
+
+pub fn cellSysmoduleUnloadModuleEx(id: u16) -> i32 {
+    cellSysmoduleUnloadModule(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

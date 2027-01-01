@@ -3,7 +3,9 @@
 use super::build::Indices;
 use super::group::Group;
 use super::guest::{Host, Memory};
-use crate::rsx::index::{self, BoundsMemo};
+use super::lists::{Lists, Name};
+use super::runs::{Run, Runs};
+use crate::rsx::index;
 
 /// More indices than this are a broken draw.
 const MOST: u64 = 1 << 26;
@@ -17,6 +19,8 @@ pub struct Elements {
     /// The guest's own big-endian 16-bit indices, still without the base index; null when the
     /// elements are in [`Reader::list`].
     pub be16: *const u8,
+    /// Their name, when the backend keeps them.
+    pub name: Option<Name>,
 }
 
 /// Reads indices. Its lists keep their room from draw to draw.
@@ -24,7 +28,8 @@ pub struct Elements {
 pub struct Reader {
     list: Vec<u32>,
     cuts: Vec<u32>,
-    bounds: BoundsMemo,
+    runs: Runs,
+    pub(super) lists: Lists,
 }
 
 impl Reader {
@@ -77,19 +82,43 @@ impl Reader {
             return None;
         };
         let r = ix.run(b).filter(|_| u64::from(b.count) <= MOST)?;
-        let p = mem.fetch(r)?;
-        // SAFETY: `fetch` gave `r.len` readable bytes.
-        let run = unsafe { std::slice::from_raw_parts(p, r.len as usize) };
         let host = mem.host();
-        // Without a watch nothing is kept: an answer from then would read as unwritten once the
-        // watch starts. A copy is no guest memory at all.
-        let (lo, hi) = match host.epoch().filter(|_| !mem.copied()) {
-            Some(now) => {
-                let unwritten = |epoch| !host.written_since(p, r.len, epoch);
-                self.bounds.get(run, ix.restart, now, unwritten)
-            }
-            None => index::bounds16(run, ix.restart),
-        }?;
+        // Both before the bytes are found and read: a change from here on is seen by the next draw.
+        let watch = host.epoch().map(|now| (now, host.arrangement()));
+        let restart = ix.restart.map_or(u64::MAX, u64::from);
+        let known = watch.and_then(|(now, arranged)| {
+            let run = self.runs.find(r, restart).filter(|run| {
+                run.arranged == arranged
+                    && (run.clean_at == now || !host.written_since(run.at, r.len, run.epoch))
+            })?;
+            run.clean_at = now;
+            Some(run)
+        });
+        let (at, lo, hi, known) = if let Some(run) = known {
+            (run.at, run.lo, run.hi, Some(&mut run.name))
+        } else {
+            let at = mem.fetch(r)?;
+            // SAFETY: `fetch` gave `r.len` readable bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(at, r.len as usize) };
+            let (lo, hi) = index::bounds16(bytes, ix.restart)?;
+            // Without a watch nothing is kept: an answer from then would read as unwritten once
+            // the watch starts. A copy is no guest memory at all.
+            let kept = watch.filter(|_| !mem.copied()).map(|(now, arranged)| {
+                let run = Run {
+                    range: r,
+                    restart,
+                    at,
+                    arranged,
+                    epoch: now,
+                    clean_at: now,
+                    lo,
+                    hi,
+                    name: Name::NONE,
+                };
+                &mut self.runs.keep(run).name
+            });
+            (at, lo, hi, kept)
+        };
         // Metal restarts at 0xFFFF whatever the pipeline says.
         if hi == u16::MAX {
             return None;
@@ -100,7 +129,8 @@ impl Reader {
             n: b.count,
             lo: ix.base + u32::from(lo),
             hi,
-            be16: p,
+            be16: at,
+            name: known.and_then(|known| self.lists.name(known, r.len)),
         })
     }
 
@@ -146,6 +176,7 @@ impl Reader {
             lo,
             hi,
             be16: std::ptr::null(),
+            name: None,
         })
     }
 }

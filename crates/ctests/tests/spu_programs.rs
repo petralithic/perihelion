@@ -4,13 +4,12 @@
 //!
 //! The harness plays the PPU side: it defines the channel functions the lifted code calls, so it
 //! serves the mailboxes itself and hands MFC commands to the Rust DMA engine. The rest of the SPU
-//! layer (trampoline drain, halts, workload dispatch) is the runtime's.
+//! layer (trampoline drain, halts) is the runtime's.
 #![cfg(unix)]
 
 use perihelion_compiler::tools::{
     spu_image::{Symbol, wrap},
     spu_lifter::cli,
-    spu_workloads::fnv1a64,
 };
 use perihelion_ctests::{Build, Run, Scratch, harness};
 use std::collections::HashMap;
@@ -228,8 +227,8 @@ fn elf_main(code: &[u8]) -> Vec<u8> {
     elf(code, &[("main", 0, size)])
 }
 
-/// The channel functions a harness defines in place of `spu_channels.c`'s. That file is built
-/// with its own renamed, so both link: the lifted code and the harness see the harness's.
+/// What a harness answers for the lifted code: `spu_x` is built as a call of the harness's
+/// `program_x`, and the runtime keeps its own.
 const HARNESS_OWNED: [&str; 8] = [
     "spu_rdch",
     "spu_rchcnt",
@@ -259,31 +258,20 @@ fn run(name: &str, elf: &[u8], header: Option<(&str, String)>) {
     let includes = ["runtime/spu", "runtime/platform"];
     let renames: Vec<String> = HARNESS_OWNED
         .iter()
-        .map(|f| format!("-D{f}=runtime_{f}"))
+        .map(|f| format!("-D{f}={}", f.replacen("spu_", "program_", 1)))
         .collect();
-    let channels = Build::c()
+    let program = Build::c()
         .opt("-O2")
         .inc(&includes)
         .arg(&renames.iter().map(String::as_str).collect::<Vec<_>>())
-        .src(&["runtime/spu/spu_channels.c"])
-        .object(&s.join("channels.o"));
+        .path(s.join("spu_recomp.c"))
+        .object(&s.join("program.o"));
     let exe = Build::c()
         .opt("-O2")
         .inc(&includes)
         .inc_path(s.path())
-        .path(s.join("spu_recomp.c"))
+        .path(program)
         .path(harness(&format!("spu_programs/{name}.c")))
-        .path(harness("spu_programs/ppu_side.c"))
-        .path(channels)
-        .src(&[
-            "runtime/spu/spu_drain.c",
-            "runtime/spu/spu_coherency.c",
-            "runtime/spu/spu_workload.c",
-            "runtime/spu/spurs_policy.c",
-            "runtime/spu/spu_tsp_weak.c",
-            "runtime/spu/spurs_policy_blob_weak.c",
-            "runtime/spu/spu_interp.c",
-        ])
         .fixture()
         .rust()
         .build(&s.join("test"));
@@ -386,62 +374,6 @@ fn taskset() {
     p.wrch(WR_OUT_INTR_MBOX, 11);
     p.stop();
     run("taskset", &elf_main(&p.finish()), None);
-}
-
-/// `spu_run_lifted_job`: the job finds its argument's address in r3, copies the 16 bytes there
-/// to 0x40 past it and raises the event.
-#[test]
-fn adapter() {
-    let mut p = Asm::default();
-    p.ai(10, 3, 0);
-    p.il(3, 0x200);
-    p.il(4, 0);
-    p.ai(5, 10, 0);
-    p.il(6, 16);
-    p.il(7, 0);
-    p.il(8, GET);
-    p.mfc_issue();
-    p.ai(5, 10, 0x40);
-    p.il(8, PUT);
-    p.mfc_issue();
-    p.il(11, 0x0ADA);
-    p.wrch(WR_OUT_INTR_MBOX, 11);
-    p.stop();
-    run("adapter", &elf_main(&p.finish()), None);
-}
-
-/// `spu_workload.c`: an image is found by its fingerprint, loaded into the local store and run
-/// with its argument in r3. The job PUTs r3 and a marker word that is only in the image.
-#[test]
-fn workload() {
-    const MARKER: u32 = 0xCAFE_F00D;
-    let mut p = Asm::default();
-    p.il(0, 0);
-    p.lqd(11, 0, 0x80);
-    p.stqd(3, 0, 0x100);
-    p.stqd(11, 0, 0x110);
-    p.mfc_params(0x100, MAIN, 32, PUT);
-    p.mfc_issue();
-    p.stop();
-    let mut code = p.finish();
-    assert!(code.len() <= 0x80, "the marker goes at 0x80");
-    code.resize(0x80, 0);
-    code.extend_from_slice(&MARKER.to_be_bytes());
-    code.resize(0x90, 0);
-    let image = elf_main(&code);
-
-    let mut h = format!(
-        "#define kWorkloadElfSize {}u\n#define kWorkloadFP 0x{:016X}ULL\n\
-         #define kWorkloadMarker 0x{MARKER:08X}u\n\
-         static const unsigned char kWorkloadElf[kWorkloadElfSize] = {{\n",
-        image.len(),
-        fnv1a64(&image)
-    );
-    for b in &image {
-        let _ = write!(h, "{b},");
-    }
-    h.push_str("\n};\n");
-    run("workload", &image, Some(("workload_image.h", h)));
 }
 
 /// Sends the marker word `v` through r4.
@@ -547,4 +479,78 @@ fn torture() {
         &elf(&p.finish(), &[("main", 0, 0)]),
         Some(("torture_expected.h", h)),
     );
+}
+
+/// A module that can be loaded anywhere calls another one through a register, both away from where
+/// they were lifted and by different amounts. The call comes back to the caller's own code with its
+/// host frames in place, not through a restart of the run.
+#[test]
+fn moved_call() {
+    const BISL: u32 = 0x1A9;
+    // Lifted at 0x4000: calls r5 and adds 1 to what comes back.
+    let mut a = Asm::default();
+    a.stqd(0, 1, 16);
+    a.rr(BISL, 0, 5, 0);
+    a.ai(3, 3, 1);
+    a.lqd(0, 1, 16);
+    a.bi(0);
+    // Lifted at 0x6000: adds 100.
+    let mut b = Asm::default();
+    b.ai(3, 3, 60);
+    b.ai(3, 3, 40);
+    b.bi(0);
+    b.stop();
+
+    let s = Scratch::new(TMP, "spu_program_moved_call");
+    let mut bytes = String::new();
+    let mut lifted = Vec::new();
+    let renames = ["-Dspu_indirect_branch=program_indirect_branch"];
+    for (name, base, code) in [("a", 0x4000, a.finish()), ("b", 0x6000, b.finish())] {
+        let size = u32::try_from(code.len()).expect("program size");
+        let main = Symbol {
+            name: "main".into(),
+            addr: base,
+            size,
+        };
+        let out = s.join(name);
+        std::fs::create_dir_all(&out).expect("folder");
+        let args = cli::Args {
+            auto_functions: Some(s.write(&format!("{name}.elf"), wrap(&code, base, 0, &[main]))),
+            output: out.clone(),
+            symbol_prefix: format!("{name}_"),
+            reloc: true,
+            ..cli::Args::default()
+        };
+        let done = cli::run(&args).expect("lift");
+        assert_eq!(done.unsupported, 0, "{}", done.stderr);
+        let list: Vec<String> = code.iter().map(u8::to_string).collect();
+        let list = list.join(", ");
+        writeln!(
+            bytes,
+            "static const unsigned char {name}_code[] = {{ {list} }};"
+        )
+        .expect("a String");
+        lifted.push(
+            Build::c()
+                .opt("-O2")
+                .inc(&["runtime/spu", "runtime/platform"])
+                .arg(&renames)
+                .path(out.join("spu_recomp.c"))
+                .object(&s.join(&format!("{name}.o"))),
+        );
+    }
+    s.write("moved_code.h", bytes);
+    let mut build = Build::c()
+        .opt("-O2")
+        .inc(&["runtime/spu", "runtime/platform"])
+        .inc_path(s.path());
+    for object in lifted {
+        build = build.path(object);
+    }
+    let exe = build
+        .path(harness("spu_programs/moved_call.c"))
+        .fixture()
+        .rust()
+        .build(&s.join("test"));
+    Run::new(&exe).cwd(s.path()).timeout(30).ok();
 }

@@ -115,7 +115,7 @@ mod imp {
         std::env::var(name).ok().filter(|v| !v.is_empty())
     }
 
-    /// `ps3_ft_now`: CLOCK_MONOTONIC in nanoseconds.
+    /// CLOCK_MONOTONIC in nanoseconds.
     fn now() -> u64 {
         let mut ts = libc::timespec {
             tv_sec: 0,
@@ -124,18 +124,6 @@ mod imp {
         // SAFETY: a valid out-pointer.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-    }
-
-    /// The `PS3_FTRACE` base (`g_ps3_ft.base`, a weak C global from `ps3_ftrace.h`), looked up
-    /// by name so a binary without the C runtime still links; 0 when it isn't there.
-    fn ftrace_base() -> u64 {
-        // SAFETY: a symbol lookup in the running image.
-        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"g_ps3_ft".as_ptr()) };
-        if p.is_null() {
-            return 0;
-        }
-        // SAFETY: `ps3_ft_state` begins with two ints and three u32s, then `base` at 24.
-        unsafe { std::ptr::read_volatile(p.cast::<u8>().add(24).cast::<u64>()) }
     }
 
     fn shared() -> Option<&'static Shared> {
@@ -329,7 +317,7 @@ mod imp {
             )
         };
         let (self_lo, self_hi) = main_text();
-        let base = ftrace_base();
+        let base = crate::ftrace::base();
         let mut names: std::collections::HashMap<usize, Option<String>> =
             std::collections::HashMap::new();
         let mut s = format!(

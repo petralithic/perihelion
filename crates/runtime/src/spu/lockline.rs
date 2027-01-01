@@ -1,86 +1,61 @@
-//! The MFC lock-line commands (GETLLAR, PUTLLC, PUTLLUC and PUTQLLUC) without the C path's
-//! diagnostics.
+//! The MFC's lock-line commands: GETLLAR, PUTLLC, PUTLLUC and PUTQLLUC, on 128-byte lines.
 //!
-//! ps3recomp's `spu_mfc_atomic_run` (`runtime/spu/spu_channels.c`, MIT, Copyright (c) 2026 Ned
-//! Heller / sp00nznet and contributors, notice in `ps3recomp/LICENSE`) runs every lock-line
-//! command past about a dozen diagnostics, each gated on an environment variable read into a
-//! static of its own, plus a thread-local spin counter (a call on Darwin) on every GETLLAR. An
-//! SPU job that syncs its lanes through a lock line pays all of that on every poll.
-//! [`spu_mfc_atomic_plain`] is that function with no diagnostic switched on: the same
-//! reservation protocol (the lock-free fast reservation or the locked one), the same copies,
-//! the same compare and commit of only the bytes the SPU changed, the same notices, hooks and
-//! idle backoff, in the same order. Anything it doesn't take (a diagnostic on, uncommitted
-//! guest memory) goes to the C path unchanged. Left out: the C path's `[spu-spin]` report after
-//! four million GETLLARs of one line in a row, which is a message only.
+//! What a console guarantees, and how it holds here:
+//!
+//! - GETLLAR reads the line in one step and reserves it. The line and the reservation's snapshot
+//!   are one copy: guest memory is read once. Two reads could straddle a store, leaving the SPU an
+//!   old line and a new snapshot, and then nothing would ever tell it that the line had changed.
+//! - PUTLLC stores only if nobody wrote the line since. The compare, the store and the notice to
+//!   other holders are one step under the lock-line lock, which coherent PPU stores and the DMA
+//!   PUTs that touch reserved lines take too.
+//! - PUTLLC writes only the bytes the SPU changed. A PPU store that saw no reservation takes no
+//!   lock and can land between the compare and the store; a console would fail the PUTLLC. Here
+//!   the store survives, unless it hit a byte that the SPU changed as well.
+//! - Every line write ends every other reservation on the line. A PUTLLC uses up the SPU's own
+//!   reservation first, so that the SPU isn't told it lost it. PUTLLUC ends its own as well.
+//! - After the lock is free, a committed line is announced: to the taskset emulation, then to the
+//!   title's hook. Both may take locks of their own.
+//!
+//! Based on ps3recomp's `spu_mfc_atomic` (`runtime/spu/spu_channels.c`, MIT, Copyright (c) 2026
+//! Ned Heller / sp00nznet and contributors, notice in `ps3recomp/LICENSE`).
 
-use std::ffi::{c_int, c_void};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
-const LINE: usize = 128;
+use super::coherency::{self, reserve_fast, spu_coh_notify_write, spu_coh_reserve};
+use super::lockstep::yz_lockstep_tick;
+use super::ls::LS_SIZE;
+use super::mfc::{SpuCtx, guest, line_committed};
+use super::{hooks, idle, watch};
 
-/// What the runtime hands over for one lock-line command (`spu_mfc_atomic_args` in
-/// `spu_channels.c`): the issuing context's state the command reads and writes, and the hooks
-/// as they are now.
-#[repr(C)]
-pub struct AtomicArgs {
-    pub spu: *mut c_void,
-    /// The SPU's local store, 256 KiB.
-    pub ls: *mut u8,
-    pub vm_base: *mut u8,
-    /// `g_vm_page_bitmap` (8 KiB).
-    pub committed: *const u8,
-    /// `ctx->resv_line`: the line as GETLLAR read it.
-    pub resv_line: *mut u8,
-    pub resv_ea: *mut u32,
-    pub resv_valid: *mut c_int,
-    pub atomic_stat: *mut u32,
-    pub dbg_getllar: *mut u64,
-    /// `g_spu_coh_soft_enter_fn`.
-    pub soft_enter: Option<unsafe extern "C" fn(ea: u32, n: u32)>,
-    /// `g_spu_line_commit_hook`.
-    pub line_commit_hook: Option<unsafe extern "C" fn(line: u32)>,
-    /// `g_spu_xfer_hook`.
-    pub xfer_hook: Option<super::mfc::XferHook>,
-    pub cmd: u32,
-    pub lsa: u32,
-    pub eal: u32,
+pub const GETLLAR: u32 = 0xD0;
+pub const PUTLLC: u32 = 0xB4;
+pub const PUTLLUC: u32 = 0xB0;
+pub const PUTQLLUC: u32 = 0xB8;
+
+/// Bytes in a line.
+pub const LINE: u32 = 128;
+
+/// A line's bytes, as eight quadwords in host order.
+pub type Line = [u128; 8];
+
+/// `MFC_RdAtomicStat` after each command. A PUTLLC that failed reads 1.
+const DONE_PUTLLC: u32 = 0;
+const FAILED_PUTLLC: u32 = 1;
+const DONE_PUTLLUC: u32 = 2;
+const DONE_GETLLAR: u32 = 4;
+
+pub const fn is_lock_line(cmd: u32) -> bool {
+    matches!(cmd, GETLLAR | PUTLLC | PUTLLUC | PUTQLLUC)
 }
 
-unsafe extern "C" {
-    fn spu_coh_reserve_fast(ctx: *mut c_void, ea: u32) -> c_int;
-    fn spu_coh_reserve(ctx: *mut c_void, ea: u32);
-    fn spu_lockline_lock();
-    fn spu_lockline_unlock();
-    fn spu_coh_notify_write(ea: u32);
-    fn spu_getllar_idle_backoff(ctx: *const c_void, ea: u32, line: *const u8);
-    fn yz_lockstep_tick(ctx: *mut c_void);
-    fn spu_taskset_line_committed(line: u32);
-}
-
-/// The environment variables whose diagnostics sit on the lock-line path. With any set, the C
-/// path takes every lock-line command. `SPU_ATOMIC_C` is this path's own switch.
-const DIAG_ENV: &str = "SPU_POLLTRACE SPU_ATOMTRACE SPU_ATOM_EA SPU_LLARWATCH SPU_PUTLLC_WHY \
-    SPU_LINEWATCH SPU_LOCKGUARD SPU_ATOMIC_C";
-
-fn quiet() -> bool {
-    static QUIET: OnceLock<bool> = OnceLock::new();
-    *QUIET.get_or_init(|| {
-        DIAG_ENV
-            .split_whitespace()
-            .all(|v| std::env::var_os(v).is_none())
-    })
-}
-
-/// The 128-byte line at `p`, read as eight 16-byte words. Guest memory can change under a
-/// lock-free PPU store while it is read, as in the C path; a torn read only makes a compare
-/// fail, which the protocol allows.
+/// The line at `p`. Guest memory can change under a lock-free PPU store while it is read; a
+/// torn read only makes a compare fail, which the protocol allows.
 ///
 /// # Safety
 ///
 /// `p` is valid for 128 bytes.
 #[inline(always)]
-unsafe fn load(p: *const u8) -> [u128; 8] {
+pub unsafe fn load(p: *const u8) -> Line {
     // SAFETY: as this function's; unaligned reads.
     unsafe { std::array::from_fn(|i| p.add(i * 16).cast::<u128>().read_volatile()) }
 }
@@ -89,22 +64,20 @@ unsafe fn load(p: *const u8) -> [u128; 8] {
 ///
 /// `p` is valid for 128 bytes of writes.
 #[inline(always)]
-unsafe fn store(p: *mut u8, v: &[u128; 8]) {
+unsafe fn store(p: *mut u8, v: &Line) {
     for (i, w) in v.iter().enumerate() {
         // SAFETY: as this function's; unaligned writes.
         unsafe { p.add(i * 16).cast::<u128>().write_unaligned(*w) };
     }
 }
 
-/// PUTLLC's commit: only the bytes the SPU changed since GETLLAR (`ls` against `old`) go to
-/// `mem`. A quadword whose every byte changed is stored whole; otherwise byte by byte, so a PPU
-/// store racing into the unchanged bytes of the line survives (the C path's
-/// `spu_putllc_commit_changed`, for the same reason).
+/// PUTLLC's store: only the bytes that differ between the SPU's line and the snapshot. A
+/// quadword whose every byte changed is stored whole.
 ///
 /// # Safety
 ///
 /// `mem` is valid for 128 bytes of writes.
-unsafe fn commit_changed(mem: *mut u8, ls: &[u128; 8], old: &[u128; 8]) {
+unsafe fn commit_changed(mem: *mut u8, ls: &Line, old: &Line) {
     for i in 0..8 {
         let d = ls[i] ^ old[i];
         if d == 0 {
@@ -128,110 +101,191 @@ unsafe fn commit_changed(mem: *mut u8, ls: &[u128; 8], old: &[u128; 8]) {
     }
 }
 
-/// `int spu_mfc_atomic_plain(const spu_mfc_atomic_args*)`: runs a lock-line command as
-/// `spu_mfc_atomic` would with no diagnostic on and returns 1, or does nothing and returns 0
-/// (the C path then takes it). The caller passes only the four lock-line commands, and only
-/// while the line ring, the watch address and the barrier watch are off.
+/// Whether the reserved line holds other bytes than GETLLAR read.
 ///
 /// # Safety
 ///
-/// `a` points to valid arguments: the issuing context's own fields, used by this thread only
-/// apart from the reservation fields (which other threads change only through the coherence
-/// functions, as in C), `ls` its 256 KiB local store, `vm_base` the guest space, `committed`
-/// the 8 KiB page bitmap.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spu_mfc_atomic_plain(a: *const AtomicArgs) -> c_int {
-    if !quiet() {
-        return 0;
-    }
-    // SAFETY: the caller passes valid arguments.
-    let a = unsafe { &*a };
-    let ea = a.eal & !(LINE as u32 - 1);
-    let lsa = a.lsa & (super::ls::LS_SIZE as u32 - 1) & !(LINE as u32 - 1);
-    // SAFETY: the 8 KiB bitmap.
-    let committed = unsafe { &*a.committed.cast::<[u8; 8192]>() };
-    if committed[(ea >> 19) as usize] >> ((ea >> 16) & 7) & 1 == 0 {
-        return 0;
-    }
-    // SAFETY: the line is inside local store and committed guest memory; the context's fields
-    // are valid; the reservation fields are shared with the coherence functions, which use
-    // relaxed atomics on them, as here.
+/// `ctx` is a live context whose snapshot nobody writes meanwhile.
+pub unsafe fn changed(ctx: *const SpuCtx) -> bool {
+    // SAFETY: the caller's; a line once reserved is committed guest memory.
     unsafe {
-        let ls = a.ls.add(lsa as usize);
-        let mem = a.vm_base.add(ea as usize);
-        let resv_ea = AtomicU32::from_ptr(a.resv_ea);
-        let resv_valid = AtomicI32::from_ptr(a.resv_valid);
-        match a.cmd {
-            0xD0 => {
-                yz_lockstep_tick(a.spu);
-                let fast = spu_coh_reserve_fast(a.spu, ea) != 0;
-                if !fast {
-                    spu_lockline_lock();
-                    spu_coh_reserve(a.spu, ea);
-                }
-                let line = load(mem);
-                store(ls, &line);
-                store(a.resv_line, &line);
-                if !fast {
-                    resv_ea.store(ea, Ordering::Relaxed);
-                    resv_valid.store(1, Ordering::Relaxed);
-                }
-                *a.atomic_stat = 4;
-                AtomicU64::from_ptr(a.dbg_getllar).fetch_add(1, Ordering::Relaxed);
-                if !fast {
-                    spu_lockline_unlock();
-                }
-                spu_getllar_idle_backoff(a.spu, ea, ls);
-            }
-            0xB4 => {
-                spu_lockline_lock();
-                let old = load(a.resv_line);
-                let ok = resv_valid.load(Ordering::Relaxed) != 0
-                    && resv_ea.load(Ordering::Relaxed) == ea
-                    && load(mem) == old;
-                if ok {
-                    commit_changed(mem, &load(ls), &old);
-                    resv_valid.store(0, Ordering::Relaxed);
-                    spu_coh_notify_write(ea);
-                }
-                *a.atomic_stat = u32::from(!ok);
-                resv_valid.store(0, Ordering::Relaxed);
-                spu_lockline_unlock();
-                if ok {
-                    committed_hooks(a, ea);
-                }
-            }
-            0xB0 | 0xB8 => {
-                spu_lockline_lock();
-                if let Some(f) = a.soft_enter {
-                    f(ea, LINE as u32);
-                }
-                store(mem, &load(ls));
-                spu_coh_notify_write(ea);
-                resv_valid.store(0, Ordering::Relaxed);
-                *a.atomic_stat = 2;
-                spu_lockline_unlock();
-                committed_hooks(a, ea);
-            }
-            _ => return 0,
-        }
-        if let Some(h) = a.xfer_hook {
-            h(a.spu, a.cmd, a.lsa & !(LINE as u32 - 1), ea, LINE as u32);
-        }
+        let ea = (*ctx).resv_ea.load(Ordering::Relaxed);
+        ea != 0 && !guest().is_null() && load(guest().add(ea as usize)) != (*ctx).resv_line
     }
-    1
 }
 
-/// After a committed PUTLLC or PUTLLUC: the taskset bookkeeping and the title's line hook.
+/// Runs a lock-line command ([`is_lock_line`]) from the MFC registers, and tells the transfer
+/// hook. Both addresses drop their low seven bits, as the MFC does.
 ///
 /// # Safety
 ///
-/// As [`spu_mfc_atomic_plain`].
-unsafe fn committed_hooks(a: &AtomicArgs, ea: u32) {
-    // SAFETY: valid functions.
+/// `ctx` is the calling thread's live context.
+pub unsafe fn command(ctx: *mut SpuCtx, cmd: u32) {
+    // SAFETY: the caller's; the line is inside the local store.
+    let (ea, lsa, ls) = unsafe {
+        let lsa = (*ctx).mfc_lsa & !(LINE - 1);
+        let ls = (*ctx).ls.add((lsa & (LS_SIZE as u32 - 1)) as usize);
+        ((*ctx).mfc_eal & !(LINE - 1), lsa, ls)
+    };
+    // SAFETY: the context is this thread's but for its reservation, which other threads change
+    // only through the coherence functions; `ls` is 128 bytes of its store, and the guest line is
+    // committed where it is used.
     unsafe {
-        spu_taskset_line_committed(ea);
-        if let Some(h) = a.line_commit_hook {
+        if line_committed(ea) {
+            match cmd {
+                GETLLAR => getllar(ctx, ea, ls),
+                PUTLLC => putllc(ctx, ea, ls),
+                _ => putlluc(ctx, ea, ls),
+            }
+        } else {
+            refuse(ctx, cmd, ea, ls);
+        }
+        if let Some(h) =
+            hooks::get::<super::mfc::XferHook>(&hooks::g_spu_xfer_hook, Ordering::Acquire)
+        {
+            h(ctx.cast(), cmd, lsa, ea, LINE);
+        }
+    }
+}
+
+/// # Safety
+///
+/// As in [`command`].
+unsafe fn getllar(ctx: *mut SpuCtx, ea: u32, ls: *mut u8) {
+    // SAFETY: the caller's.
+    unsafe {
+        // A guest's GETLLAR loop may never leave its function, so the lockstep gate ticks here,
+        // or the SPU that must write the line would never get its turn.
+        yz_lockstep_tick(ctx);
+        // A holder that reads its line again publishes its reservation without the lock; a write
+        // the copy misses ends that reservation (`reserve_fast`).
+        let fast = reserve_fast(ctx, ea);
+        if !fast {
+            coherency::lock();
+            spu_coh_reserve(ctx, ea);
+        }
+        let line = load(guest().add(ea as usize));
+        store(ls, &line);
+        (*ctx).resv_line = line;
+        if !fast {
+            (*ctx).resv_ea.store(ea, Ordering::Relaxed);
+            (*ctx).resv_valid.store(1, Ordering::Relaxed);
+        }
+        (*ctx).atomic_stat = DONE_GETLLAR;
+        if watch::lines_watched() {
+            watch::ring_note(b'g', (*ctx).spu_id, (*ctx).pc, ea, true);
+        }
+        if !fast {
+            coherency::unlock();
+        }
+        idle::after_getllar(ctx, ea, &line);
+    }
+}
+
+/// # Safety
+///
+/// As in [`command`].
+unsafe fn putllc(ctx: *mut SpuCtx, ea: u32, ls: *const u8) {
+    // SAFETY: the caller's.
+    unsafe {
+        let mem = guest().add(ea as usize);
+        let watched = watch::lines_watched();
+        coherency::lock();
+        let old = (*ctx).resv_line;
+        let ok = (*ctx).resv_valid.load(Ordering::Relaxed) != 0
+            && (*ctx).resv_ea.load(Ordering::Relaxed) == ea
+            && load(mem) == old;
+        if ok {
+            if watched {
+                watch::before_store(ctx, ea, ls, LINE, "PUTLLC");
+            }
+            commit_changed(mem, &load(ls), &old);
+            (*ctx).resv_valid.store(0, Ordering::Relaxed);
+            spu_coh_notify_write(ea);
+        }
+        (*ctx).atomic_stat = if ok { DONE_PUTLLC } else { FAILED_PUTLLC };
+        (*ctx).resv_valid.store(0, Ordering::Relaxed);
+        if watched {
+            if ok {
+                watch::line_stored(ctx, ea, "PUTLLC");
+            }
+            watch::ring_note(
+                if ok { b'P' } else { b'p' },
+                (*ctx).spu_id,
+                (*ctx).pc,
+                ea,
+                false,
+            );
+        }
+        coherency::unlock();
+        if ok {
+            announce(ea);
+        }
+    }
+}
+
+/// # Safety
+///
+/// As in [`command`].
+unsafe fn putlluc(ctx: *mut SpuCtx, ea: u32, ls: *const u8) {
+    // SAFETY: the caller's.
+    unsafe {
+        let watched = watch::lines_watched();
+        coherency::lock();
+        coherency::soft_enter(ea, LINE); // no lock-free PPU store lands inside the copy
+        if watched {
+            watch::before_store(ctx, ea, ls, LINE, "PUTLLUC");
+        }
+        store(guest().add(ea as usize), &load(ls));
+        spu_coh_notify_write(ea);
+        (*ctx).resv_valid.store(0, Ordering::Relaxed);
+        (*ctx).atomic_stat = DONE_PUTLLUC;
+        if watched {
+            watch::line_stored(ctx, ea, "PUTLLUC");
+            watch::ring_note(b'U', (*ctx).spu_id, (*ctx).pc, ea, false);
+        }
+        coherency::unlock();
+        announce(ea);
+    }
+}
+
+/// A command on memory the guest never mapped, from a program that computed a nonsense address.
+/// It must not take the host down: GETLLAR reads zeroes and reserves nothing, a store fails.
+///
+/// # Safety
+///
+/// As in [`command`].
+#[cold]
+unsafe fn refuse(ctx: *mut SpuCtx, cmd: u32, ea: u32, ls: *mut u8) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // SAFETY: the caller's.
+    unsafe {
+        if super::mfc::Diag::first(&N, 16) {
+            eprintln!(
+                "[spu-atomic] cmd=0x{cmd:X} ea=0x{ea:08X} pc=0x{:05X} img={} uncommitted -- skipped",
+                (*ctx).pc & (LS_SIZE as u32 - 1),
+                (*ctx).image_id
+            );
+        }
+        if cmd == GETLLAR {
+            store(ls, &[0; 8]);
+            (*ctx).resv_ea.store(ea, Ordering::Relaxed);
+            (*ctx).resv_valid.store(0, Ordering::Relaxed);
+            (*ctx).atomic_stat = DONE_GETLLAR;
+        } else {
+            (*ctx).atomic_stat = FAILED_PUTLLC;
+        }
+    }
+}
+
+/// Tells who follows committed lines. No lock is held.
+fn announce(ea: u32) {
+    // SAFETY: a runtime function taking a line; the hook's type.
+    unsafe {
+        crate::spurs::task_run::spu_taskset_line_committed(ea);
+        if let Some(h) =
+            hooks::get::<hooks::CommitHook>(&hooks::g_spu_line_commit_hook, Ordering::Acquire)
+        {
             h(ea);
         }
     }

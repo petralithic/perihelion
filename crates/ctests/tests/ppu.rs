@@ -1,20 +1,19 @@
-//! PPU runtime fixtures: the loader (`ppu_loader.cpp`), whole or as functions cut out of it,
-//! plus the scaffold check that it still compiles against the lifter's own header preamble.
+//! PPU runtime fixtures: the Rust runtime seen from C++, through the lifter's own header.
 
-use perihelion_compiler::ppu::lift::HEADER_PREAMBLE;
-#[cfg(unix)]
-use perihelion_ctests::between;
-#[cfg(unix)]
-use perihelion_ctests::ppu_elf;
-use perihelion_ctests::{Build, Run, Scratch, block, harness, ppu_recomp_stub, read};
+#![cfg(unix)]
+
+use perihelion_compiler::ppu::{emit::PROGRAM, lift::HEADER_PREAMBLE};
+use perihelion_ctests::{Build, Run, Scratch, harness, ppu_elf, ppu_recomp_stub};
 use std::path::PathBuf;
 
 const TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
-/// A scratch directory holding the stub `ppu_recomp.h`, the lifter's header preamble.
+/// A scratch directory holding the stub `ppu_recomp.h`, the lifter's header preamble, and
+/// `ppu_program.h`, what it writes after the function table.
 fn with_stub(name: &str) -> Scratch {
     let s = Scratch::new(TMP, name);
     s.write("ppu_recomp.h", ppu_recomp_stub(HEADER_PREAMBLE));
+    s.write("ppu_program.h", PROGRAM);
     s
 }
 
@@ -28,13 +27,12 @@ fn harness_with(s: &Scratch, file: &str, pairs: &[(&str, &str)]) -> PathBuf {
     s.write(file, text)
 }
 
-/// The whole loader with one of `runtime/ppu/tests`' drivers.
-#[cfg(unix)]
+/// The runtime with one of `runtime/ppu/tests`' drivers.
 fn loader(s: &Scratch, test: &str, objects: &[PathBuf]) -> PathBuf {
     let mut b = Build::cxx()
         .inc_path(s.path())
         .inc(&["runtime/platform"])
-        .src(&["runtime/ppu/ppu_loader.cpp", test]);
+        .src(&[test]);
     for o in objects {
         b = b.path(o);
     }
@@ -43,7 +41,6 @@ fn loader(s: &Scratch, test: &str, objects: &[PathBuf]) -> PathBuf {
 
 /// HLE-to-guest callbacks get a stack per host thread, and a nested one starts below its
 /// caller.
-#[cfg(unix)]
 #[test]
 fn ppu_guest_call_stack() {
     let s = with_stub("ppu_guest_call_stack");
@@ -53,17 +50,13 @@ fn ppu_guest_call_stack() {
 
 /// The ELF loader and entry path on an overlapping synthetic image: image and heap
 /// preserved, the argv/env ABI and frame lifetime, invalid storage refused.
-#[cfg(unix)]
 #[test]
 fn ppu_entry_arguments() {
     let s = with_stub("ppu_entry_arguments");
     let exe = Build::cxx()
         .inc_path(s.path())
         .inc(&["runtime/platform"])
-        .src(&[
-            "runtime/ppu/ppu_loader.cpp",
-            "runtime/ppu/tests/test_ppu_entry_arguments.cpp",
-        ])
+        .src(&["runtime/ppu/tests/test_ppu_entry_arguments.cpp"])
         .fixture()
         .rust()
         .build(&s.join("test"));
@@ -107,7 +100,6 @@ fn ppu_entry_arguments() {
 }
 
 /// Loaded ELF data and BSS survive user and mapper allocations.
-#[cfg(unix)]
 #[test]
 fn loaded_image_memory() {
     let s = with_stub("loaded_image_memory");
@@ -130,10 +122,7 @@ fn loaded_image_memory() {
     let exe = Build::cxx()
         .inc_path(s.path())
         .inc(&["runtime/platform"])
-        .src(&[
-            "runtime/ppu/ppu_loader.cpp",
-            "tests/test_loaded_image_memory.cpp",
-        ])
+        .src(&["tests/test_loaded_image_memory.cpp"])
         .fixture()
         .rust()
         .build(&s.join("fixture"));
@@ -142,7 +131,6 @@ fn loaded_image_memory() {
 
 /// The resolved guest-call body: a never-dispatched call told apart from one that returned
 /// 0, 64-bit arguments and result, the trampoline, and the context restored on an exception.
-#[cfg(unix)]
 #[test]
 fn guest_call_completion() {
     let s = Scratch::new(TMP, "guest_call_completion");
@@ -158,7 +146,6 @@ fn guest_call_completion() {
 
 /// lwarx/stwcx. from the Rust lifter against an ABA-prone Treiber stack. `old` builds the
 /// pre-fix lwarx (load, then publish, nothing ordering them), the negative control.
-#[cfg(unix)]
 fn resv_aba(old: bool) -> perihelion_ctests::Output {
     use perihelion_compiler::ppu::lift::{
         Settings,
@@ -187,65 +174,15 @@ fn resv_aba(old: bool) -> perihelion_ctests::Output {
         lwarx = lwarx.replacen("vm_read32(ea);", "vm_read32(ea); TEST_WINDOW();", 1);
         ""
     };
-    let loader = read("runtime/ppu/ppu_loader.cpp");
-    let line = |src: &str, start: &str| {
-        let at = src
-            .find(start)
-            .unwrap_or_else(|| panic!("{start} not found"));
-        src[at..at + src[at..].find('\n').expect("newline")].to_string()
-    };
-    let lit = |s: &str| regex::escape(s);
-    let production = [
-        line(&loader, "#define PPU_RESV_MAX"),
-        line(&loader, "#define PPU_RESV_INVALID"),
-        line(&loader, "static ppu_context* g_resv_ctxs["),
-        line(&loader, "static volatile LONG g_resv_ctx_n"),
-        line(&loader, "#define PPU_RESV_LOCKS"),
-        line(&loader, "static volatile LONG g_resv_locks["),
-        line(&loader, "static inline void ppu_resv_store_fence"),
-        line(&loader, "static inline uint64_t resv_addr_load"),
-        line(&loader, "static inline void resv_addr_break"),
-        line(&loader, "uint8_t ppu_resv_line_g["),
-        block(&loader, &lit("static inline int resv_line_marked(")),
-        line(&loader, "static inline volatile LONG* resv_slot"),
-        block(&loader, &lit("static inline void resv_lock(")),
-        line(&loader, "static inline void resv_unlock("),
-        block(&loader, &lit("static inline void ppu_resv_break(")),
-        block(
-            &loader,
-            &lit("template <class T> static inline int resv_store_conditional("),
-        ),
-        block(&loader, &lit("extern \"C\" int ppu_stwcx32(")),
-    ]
-    .join("\n")
-    .replace("extern \"C\" ", "");
-    let publish = format!(
-        "{}{}\n{}",
-        between(
-            HEADER_PREAMBLE,
-            "/* XER[SO] as compares",
-            "/* Lifted functions take"
-        ),
-        line(HEADER_PREAMBLE, "extern uint8_t ppu_resv_line_g["),
-        block(
-            HEADER_PREAMBLE,
-            &lit("static inline void ppu_resv_publish(")
-        )
-    );
-    let s = Scratch::new(
-        TMP,
-        if old {
-            "ppu_resv_aba_old"
-        } else {
-            "ppu_resv_aba"
-        },
-    );
+    let s = with_stub(if old {
+        "ppu_resv_aba_old"
+    } else {
+        "ppu_resv_aba"
+    });
     let c = harness_with(
         &s,
         "ppu_resv_aba.cpp",
         &[
-            ("/* PUBLISH */", &publish),
-            ("/* PRODUCTION */", &production),
             ("LATE_PUBLISH", late_publish),
             (
                 "LATE_PUSH",
@@ -257,13 +194,15 @@ fn resv_aba(old: bool) -> perihelion_ctests::Output {
     );
     let exe = Build::cxx()
         .opt("-O2")
-        .no_gc()
+        .inc_path(s.path())
+        .inc(&["runtime/platform"])
         .path(c)
+        .fixture()
+        .rust()
         .build(&s.join("test"));
     Run::new(&exe).timeout(120).output()
 }
 
-#[cfg(unix)]
 #[test]
 fn ppu_resv_aba() {
     let o = resv_aba(false);
@@ -271,7 +210,6 @@ fn ppu_resv_aba() {
 }
 
 /// The negative control: the old lwarx must lose the race somewhere in the run.
-#[cfg(unix)]
 #[test]
 #[ignore = "negative control for the ABA fixture; timing-dependent"]
 fn ppu_resv_aba_old_lwarx_fails() {
@@ -279,29 +217,4 @@ fn ppu_resv_aba_old_lwarx_fails() {
         !resv_aba(true).status.success(),
         "found no ABA (window too narrow?)"
     );
-}
-
-/// The loader and the context-style HLE compile against the lifter's own
-/// header preamble, with no errors (the old per-toolchain error-count baseline is gone: every
-/// count in it was 0).
-#[test]
-fn ppu_scaffold_compiles() {
-    let s = with_stub("ppu_scaffold");
-    let src = "runtime/ppu/ppu_loader.cpp";
-    let r = Build::cxx()
-        .std("c++20")
-        .inc_path(s.path())
-        .inc(&[
-            "runtime/ppu",
-            "runtime/spu",
-            "runtime/memory",
-            "runtime/syscalls",
-            "runtime/platform",
-            "libs/video",
-        ])
-        .src(&[src])
-        .syntax_only();
-    if let Err(e) = r {
-        panic!("{src} no longer compiles against the lifter's header:\n{e}");
-    }
 }

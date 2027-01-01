@@ -216,6 +216,32 @@ fn place(bytes: &[u8]) -> u32 {
     at
 }
 
+/// The program file at `host`.
+fn program(host: &str) -> std::io::Result<Vec<u8>> {
+    let size = std::fs::metadata(host)?.len();
+    if (1..=LARGEST).contains(&size) {
+        std::fs::read(host)
+    } else {
+        Err(std::io::Error::other(format!("{size} bytes")))
+    }
+}
+
+/// The image of the program file at guest path `path`, without a `sys_spu_image` for it; `None`
+/// for no file or none that is an ELF.
+#[must_use]
+pub fn from_file(path: &str) -> Option<Image> {
+    let bytes = program(&crate::ppu::fs::host_path(path)).ok()?;
+    if !bytes.starts_with(b"\x7FELF") {
+        return None;
+    }
+    let elf = place(&bytes);
+    Some(Image {
+        entry: guest::r32(elf.wrapping_add(0x18)),
+        segments: segments(elf),
+        elf,
+    })
+}
+
 /// `sys_spu_image_open`: makes the image at `image` from the program file `path`. A file that is
 /// not there leaves an empty image and is no error: titles look for one first.
 ///
@@ -226,14 +252,7 @@ pub fn open(image: u32, path: &str) -> Result<(), i32> {
         guest::write(image, [1, 0, 0, 0].map(u32::to_be_bytes).as_flattened());
     }
     let host = crate::ppu::fs::host_path(path);
-    let read = std::fs::metadata(&host).and_then(|m| {
-        if (1..=LARGEST).contains(&m.len()) {
-            std::fs::read(&host)
-        } else {
-            Err(std::io::Error::other(format!("{} bytes", m.len())))
-        }
-    });
-    match read {
+    match program(&host) {
         Ok(bytes) => {
             let at = place(&bytes);
             eprintln!(

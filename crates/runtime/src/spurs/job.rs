@@ -11,12 +11,11 @@
 //! Ported from ps3recomp's `runtime/spu/spurs_job.c`, MIT, see CREDITS.md.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_int;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-use super::sys::{self, Entry};
-use super::{env_on, first, guest, lock};
+use super::{env_on, first, guest, lock, sys};
+use crate::spu::images::Image;
 use crate::spu::lifted_thread;
 use crate::spu::ls::LS_SIZE;
 use crate::spu::mfc::ctx::SpuCtx;
@@ -267,18 +266,8 @@ fn stage(
     Some((ctx_ls, desc_ls, stack_top))
 }
 
-/// Runs the job at `job` on the calling thread (`spu_workload_dispatch_job`'s runner): 0, or
-/// -1 when it could not be staged.
-#[unsafe(no_mangle)]
-pub extern "C" fn spu_run_spurs_job(
-    entry: Option<Entry>,
-    image_id: c_int,
-    job: u32,
-    desc_size: u32,
-) -> c_int {
-    let Some(entry) = entry.filter(|_| job != 0) else {
-        return -1;
-    };
+/// Runs the job at `job` on the calling thread, unless it can't be staged.
+pub fn run(image: Image, job: u32, desc_size: u32) {
     let mut ctx = SCRATCH
         .with(|s| s.borrow_mut().take())
         .unwrap_or_else(new_ctx);
@@ -287,9 +276,9 @@ pub extern "C" fn spu_run_spurs_job(
     let Some((ctx_ls, desc_ls, stack_top)) = stage(&mut ctx.ls_store, job, desc_size, spu_num)
     else {
         SCRATCH.with(|s| *s.borrow_mut() = Some(ctx));
-        return -1;
+        return;
     };
-    ctx.image_id = image_id;
+    ctx.image_id = image.id;
     ctx.gpr[1][0] = (stack_top - 32) & !15;
     ctx.gpr[0][0] = JOB_RETURN_LS;
     ctx.gpr[3][0] = ctx_ls;
@@ -297,9 +286,9 @@ pub extern "C" fn spu_run_spurs_job(
     // After its work the job's runtime jumps to LS 0 ("back to the kernel"), re-enters its
     // own crt with dead registers and halts on its parameter guard: that halt is the normal
     // end of a job.
-    sys::run_lifted(entry, &mut ctx);
+    sys::run_lifted(image.entry, &mut ctx);
 
-    let posted = |c: &crate::spu::mfc::ctx::Channel| if c.count > 0 { c.value } else { 0 };
+    let posted = |c: &crate::spu::channel::Channel| if c.count > 0 { c.value } else { 0 };
     let (out, intr) = (posted(&ctx.ch_out_mbox), posted(&ctx.ch_out_intr_mbox));
     MBOX.with(|m| m.set((out != 0 || intr != 0).then_some((out, intr))));
     let cb = guest::r32(job + 0x4C);
@@ -315,7 +304,6 @@ pub extern "C" fn spu_run_spurs_job(
     LAST_LS.store(ls, Ordering::Release);
     LAST_VALID.store(true, Ordering::Release);
     SCRATCH.with(|s| *s.borrow_mut() = old);
-    0
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! The shared upscaler interface for the Vulkan backend (`libs/video/rsx_vulkan_backend.c`).
+//! The shared upscaler interface for the Vulkan backend ([`vulkan`](super::vulkan)).
 //!
 //! The scene renders at an internal size (`render_scale` times the swapchain size) and one
 //! upscale pass brings the finished frame to the swapchain size just before present. Every
@@ -287,10 +287,11 @@ pub fn constants(kind: Kind, pass: usize, inp: &Inputs, tex_w: u32, tex_h: u32) 
     c
 }
 
-/// This frame's jitter in internal pixels: TAA's sequence, so one jitter serves both.
+/// This frame's jitter in internal pixels, for a picture `sharper` times as large: TAA's sequence,
+/// so one jitter serves both.
 #[must_use]
-pub fn jitter(frame: u32) -> (f32, f32) {
-    super::frame_fx::jitter(frame)
+pub fn jitter(frame: u32, sharper: f32) -> (f32, f32) {
+    super::frame_fx::jitter(frame, super::frame_fx::jitter_cycle(sharper))
 }
 
 /// C mirror of [`Settings`] for the backend.
@@ -452,6 +453,6 @@ mod tests {
 
     #[test]
     fn jitter_is_taas() {
-        assert_eq!(jitter(5), super::super::frame_fx::jitter(5));
+        assert_eq!(jitter(5, 1.0), super::super::frame_fx::jitter(5, 8));
     }
 }

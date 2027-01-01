@@ -1,1 +1,5 @@
 .githooks/* text eol=lf
+# Their hashes are compared with the ones the built modules were made from.
+crates/rt-core/shaders/*.hlsl text eol=lf
+crates/rt-core/shaders/*.hlsli text eol=lf
+crates/rt-core/shaders/*.slang text eol=lf

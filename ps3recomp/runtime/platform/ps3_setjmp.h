@@ -28,8 +28,11 @@ void ps3_longjmp(void* buf, int val) __attribute__((noreturn));
 #  undef longjmp
 #  define setjmp(b)     ps3_setjmp((void*)(b))
 #  define longjmp(b, v) ps3_longjmp((void*)(b), (v))
-#elif defined(__APPLE__)
-/* macOS setjmp/longjmp save and restore the signal mask: a sigprocmask
+#elif defined(__ANDROID__) || defined(__APPLE__)
+/* bionic's setjmp and longjmp save and restore the signal mask: a system call each way, through
+ * ART's signal chain, on every SPU run, halt and Lua protected call. Nothing here jumps out of a
+ * signal handler or changes the mask in between, so the mask needs no saving.
+ * macOS setjmp/longjmp save and restore the signal mask: a sigprocmask
  * system call on every SPU job halt, SPU task restart and guest setjmp (3%
  * of the WWS job lane). No jump here leaves a signal handler or changes the
  * mask, so use the register-only pair, which is what glibc's setjmp is. */

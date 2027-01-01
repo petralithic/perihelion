@@ -6,4 +6,3 @@
 #define MAIN 0x10000u
 static alignas(128) uint8_t g_mem[0x20000];
 uint8_t* vm_base = g_mem;
-static mfc_engine g_mfc;

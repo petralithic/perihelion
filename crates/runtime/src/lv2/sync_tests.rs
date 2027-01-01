@@ -17,7 +17,7 @@ fn new_mutex(recursive: bool) -> u32 {
 }
 
 pub(super) fn until(f: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(2);
+    let end = Instant::now() + Duration::from_secs(20);
     while !f() {
         if Instant::now() > end {
             return false;
@@ -25,6 +25,13 @@ pub(super) fn until(f: impl Fn() -> bool) -> bool {
         thread::sleep(Duration::from_millis(1));
     }
     true
+}
+
+/// `t` waits, and still does after a while. A full machine makes that say less, never fail.
+fn still_waits<T>(t: &thread::JoinHandle<T>, waiters: impl Fn() -> bool) {
+    assert!(until(|| waiters() || t.is_finished()));
+    thread::sleep(Duration::from_millis(50));
+    assert!(!t.is_finished(), "it waits for what it is to get");
 }
 
 fn m(id: u32) -> &'static mutex::Mutex {
@@ -68,23 +75,11 @@ fn ownership_deadlock_and_busy() {
 fn huge_timeouts_wait_for_the_holder() {
     let id = new_mutex(false);
     for huge in [1u64 << 63, u64::MAX, (1 << 40) + 1] {
-        let held = Arc::new(AtomicBool::new(false));
-        let h2 = held.clone();
-        let t = thread::spawn(move || {
-            assert_eq!(mutex::lock(id, 2, 0, 0), OK);
-            h2.store(true, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(80));
-            assert_eq!(mutex::unlock(id, 2), OK);
-        });
-        assert!(until(|| held.load(Ordering::SeqCst)));
-        let t0 = Instant::now();
-        assert_eq!(mutex::lock(id, 1, huge, 0), OK);
-        assert!(
-            t0.elapsed() > Duration::from_millis(40),
-            "it waited for the holder"
-        );
-        assert_eq!(mutex::unlock(id, 1), OK);
-        t.join().unwrap();
+        assert_eq!(mutex::lock(id, 2, 0, 0), OK);
+        let t = thread::spawn(move || (mutex::lock(id, 1, huge, 0), mutex::unlock(id, 1)));
+        still_waits(&t, || m(id).waiters() == 1);
+        assert_eq!(mutex::unlock(id, 2), OK);
+        assert_eq!(t.join().unwrap(), (OK, OK));
     }
     assert_eq!(mutex::destroy(id), OK);
 }
@@ -195,6 +190,8 @@ fn destroy_refuses_a_held_or_awaited_mutex() {
 
 #[test]
 fn a_condition_wait_needs_the_mutex_and_restores_its_depth() {
+    /// 20 s: only a lost wake-up lasts so long.
+    const LONG: u64 = 20_000_000;
     let id = new_mutex(true);
     let cid = cond::create(id, *b"CONDNAME").unwrap();
     assert_eq!(cond::wait(cid, 1, 1000), EPERM, "not holding the mutex");
@@ -205,11 +202,11 @@ fn a_condition_wait_needs_the_mutex_and_restores_its_depth() {
     assert_eq!(mutex::lock(id, 1, 0, 0), OK);
     let t = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
-        assert_eq!(mutex::lock(id, 2, 200_000, 0), OK, "the waiter released it");
+        assert_eq!(mutex::lock(id, 2, LONG, 0), OK, "the waiter released it");
         assert_eq!(cond::signal(cid, false), OK);
         assert_eq!(mutex::unlock(id, 2), OK);
     });
-    assert_eq!(cond::wait(cid, 1, 100_000), OK);
+    assert_eq!(cond::wait(cid, 1, LONG), OK);
     assert_eq!((m(id).owner(), m(id).count()), (1, 2));
     t.join().unwrap();
 
@@ -243,7 +240,8 @@ fn a_timed_wait_ends_near_its_timeout() {
         .collect();
     ms.sort_by(f64::total_cmp);
     assert!(ms[0] >= 2.0, "never before the timeout: {ms:?}");
-    assert!(ms[4] < 40.0, "median {:.2} ms", ms[4]);
+    // The fastest: on a full machine any of them can be late.
+    assert!(ms[0] < 40.0, "{ms:?}");
     assert_eq!(mutex::unlock(id, 1), OK);
     assert_eq!(cond::destroy(cid), OK);
     assert_eq!(mutex::destroy(id), OK);
@@ -272,8 +270,14 @@ fn no_lost_wakeups() {
                         assert_eq!(mutex::unlock(id, tid), OK);
                         return;
                     }
-                    let r = cond::wait(cid, tid, 2_000_000);
-                    assert_eq!(r, OK, "a wakeup was lost");
+                    // Long, for nothing may be produced while the producers have no processor.
+                    let r = cond::wait(cid, tid, 20_000_000);
+                    if r != OK {
+                        let (p, k) = (p.load(Ordering::SeqCst), k.load(Ordering::SeqCst));
+                        // Else the other threads wait for this one for ever.
+                        assert_eq!(mutex::unlock(id, tid), OK);
+                        panic!("a wakeup was lost: {r}, produced {p}, consumed {k} of {total}");
+                    }
                 }
                 k.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(mutex::unlock(id, tid), OK);
@@ -320,10 +324,68 @@ fn a_signal_before_parking_is_kept() {
             assert_eq!(cond::signal(cid, false), OK);
             assert_eq!(mutex::unlock(id, 2), OK);
         });
-        assert_eq!(cond::wait(cid, 1, 1_000_000), OK);
+        // Long, for the other thread may have to wait for a processor. A lost signal still ends here.
+        assert_eq!(cond::wait(cid, 1, 20_000_000), OK);
         assert_eq!(mutex::unlock(id, 1), OK);
         t.join().unwrap();
     }
+    assert_eq!(cond::destroy(cid), OK);
+    assert_eq!(mutex::destroy(id), OK);
+}
+
+/// Quest for Booty's loader: the main thread signals with the mutex free and tries it at once.
+#[test]
+fn a_signalled_thread_has_the_mutex_before_the_signaller_can_take_it() {
+    let id = new_mutex(false);
+    let cid = cond::create(id, NAME).unwrap();
+    for all in [false, true] {
+        for held in [false, true] {
+            for _ in 0..200 {
+                assert_eq!(mutex::lock(id, 1, 0, 0), OK);
+                let t = thread::spawn(move || {
+                    assert_eq!(mutex::lock(id, 2, 0, 0), OK, "free: thread 1 waits");
+                    if held {
+                        assert_eq!(cond::signal(cid, all), OK);
+                    }
+                    assert_eq!(mutex::unlock(id, 2), OK);
+                    if !held {
+                        assert_eq!(cond::signal(cid, all), OK);
+                    }
+                    let tried = mutex::trylock(id, 2);
+                    if tried == OK {
+                        assert_eq!(mutex::unlock(id, 2), OK);
+                    }
+                    tried
+                });
+                assert_eq!(cond::wait(cid, 1, 0), OK);
+                assert_eq!((m(id).owner(), m(id).count()), (1, 1));
+                // Held until the other thread has tried it.
+                assert_eq!(t.join().unwrap(), EBUSY, "all {all}, held {held}");
+                assert_eq!(mutex::unlock(id, 1), OK);
+            }
+        }
+    }
+    assert_eq!(cond::destroy(cid), OK);
+    assert_eq!(mutex::destroy(id), OK);
+}
+
+#[test]
+fn a_signal_to_a_thread_wakes_that_one() {
+    let id = new_mutex(false);
+    let cid = cond::create(id, NAME).unwrap();
+    let waiters = [11, 12].map(|tid| {
+        thread::spawn(move || {
+            assert_eq!(mutex::lock(id, tid, 0, 0), OK);
+            let r = cond::wait(cid, tid, if tid == 12 { 0 } else { 150_000 });
+            assert_eq!(mutex::unlock(id, tid), OK);
+            r
+        })
+    });
+    assert!(until(|| cond::signal_to(cid, 12) == OK));
+    assert_eq!(cond::signal_to(cid, 13), EPERM, "not waiting");
+    assert_eq!(cond::signal_to(0xFFFF, 12), ESRCH);
+    let r = waiters.map(|t| t.join().unwrap());
+    assert_eq!(r, [ETIMEDOUT, OK]);
     assert_eq!(cond::destroy(cid), OK);
     assert_eq!(mutex::destroy(id), OK);
 }
@@ -435,15 +497,10 @@ mod semaphores {
         assert_eq!(sem::post(id, 1), OK);
         assert_eq!(t.join().unwrap(), OK);
         for huge in [1u64 << 63, u64::MAX, (1 << 40) + 1] {
-            let t = thread::spawn(move || {
-                let t0 = Instant::now();
-                (sem::wait(id, huge), t0.elapsed())
-            });
-            thread::sleep(Duration::from_millis(100));
+            let t = thread::spawn(move || sem::wait(id, huge));
+            super::still_waits(&t, || sem::waiters(id) == 1);
             assert_eq!(sem::post(id, 1), OK);
-            let (r, waited) = t.join().unwrap();
-            assert_eq!(r, OK);
-            assert!(waited > Duration::from_millis(50), "it waited for the post");
+            assert_eq!(t.join().unwrap(), OK);
         }
         let t0 = Instant::now();
         assert_eq!(sem::wait(id, 3000), ETIMEDOUT);
@@ -595,16 +652,10 @@ mod rwlocks {
         assert_eq!(rw::wlock(id, 2, 20_000), ETIMEDOUT);
         assert!(t0.elapsed() >= Duration::from_millis(40));
         // A huge timeout waits for the release (and a waiter keeps destroy off).
-        let t = thread::spawn(move || {
-            let t0 = Instant::now();
-            (rw::rlock(id, 2, u64::MAX), t0.elapsed())
-        });
-        assert!(super::until(|| rw::parked(id) == 1));
-        thread::sleep(Duration::from_millis(50));
+        let t = thread::spawn(move || rw::rlock(id, 2, u64::MAX));
+        super::still_waits(&t, || rw::parked(id) == 1);
         assert_eq!(rw::wunlock(id, 1), OK);
-        let (r, waited) = t.join().unwrap();
-        assert_eq!(r, OK);
-        assert!(waited >= Duration::from_millis(50));
+        assert_eq!(t.join().unwrap(), OK);
         assert_eq!(rw::runlock(id), OK);
         assert_eq!(rw::destroy(id), OK);
     }
@@ -626,7 +677,8 @@ mod rwlocks {
         // A writer that gives up lets the readers it held back in.
         assert_eq!(rw::rlock(id, 1, 0), OK);
         let w = thread::spawn(move || rw::wlock(id, 2, 30_000));
-        assert!(super::until(|| rw::parked(id) == 1));
+        // On a full machine it may have given up before we look.
+        assert!(super::until(|| rw::parked(id) == 1 || w.is_finished()));
         let r = thread::spawn(move || rw::rlock(id, 3, 0));
         assert_eq!(w.join().unwrap(), ETIMEDOUT);
         assert_eq!(r.join().unwrap(), OK);

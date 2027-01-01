@@ -257,6 +257,11 @@ fn fuse_at<S: AsRef<str>>(body: &[S], i: usize) -> Option<String> {
     ))
 }
 
+/// What a program's lift tells the runtime, after its function table: the functions, when the
+/// port asks, and before `main` that its accesses go through the fastmem view, if they do. A
+/// module's lift (one with a prefix) runs beside a program and has neither.
+pub const PROGRAM: &str = include_str!("lift/program.h");
+
 impl Lift {
     fn weak_attr(&self) -> &'static str {
         if self.weak {
@@ -478,6 +483,9 @@ impl Lift {
             "const uint64_t {p}function_table_count = {};",
             funcs.len()
         ));
+        if p.is_empty() {
+            lines.push(PROGRAM.trim_end().into());
+        }
         lines.push(String::new());
         lines
     }

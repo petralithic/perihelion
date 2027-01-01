@@ -45,9 +45,10 @@ mod post;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use ffi::rsx_fp_cube_array_style;
 pub use post::{
-    Unpatchable, alpha_test, alpha_test_buffered, depth_bounds, srgb_output, unnorm_scale,
-    wpos_grid,
+    Patched, Unpatchable, alpha_test, alpha_test_buffered, depth_bounds, discard_clipped,
+    srgb_output, unnorm_scale, wpos_grid,
 };
 
 use std::fmt::Write;
@@ -261,6 +262,79 @@ pub fn program_size(code: &[u8]) -> u32 {
     0
 }
 
+/// All a draw has to know of a program, in one walk over it as it arrives: where it ends,
+/// [`texture_mask`], [`constants`] and [`structural_hash`]. A title that writes its constants
+/// into the program has it read again for every other draw.
+pub struct Walk {
+    off: usize,
+    hash: u64,
+    instrs: u32,
+    consts: u32,
+    /// The units it samples so far.
+    pub sampled: u32,
+    /// More constants than a program can have.
+    over: bool,
+}
+
+impl Walk {
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self {
+            off: 0,
+            hash: hash_bytes(&0x3153_5046u32.to_ne_bytes(), seed),
+            instrs: 0,
+            consts: 0,
+            sampled: 0,
+            over: false,
+        }
+    }
+
+    /// The whole of `code`; None when its END, or a constant, is not there or it has too many.
+    fn whole(code: &[u8], seed: u64, constant: impl FnMut([u32; 4])) -> Option<Self> {
+        let mut walk = Self::new(seed);
+        walk.on(code, constant)?;
+        (!walk.over).then_some(walk)
+    }
+
+    /// Goes on through `code`, which starts as it did the last time, and gives its constants to
+    /// `constant` as they are. The program's bytes once its END is there, with its constant.
+    pub fn on(&mut self, code: &[u8], mut constant: impl FnMut([u32; 4])) -> Option<usize> {
+        while let Some(at) = code.get(self.off..).and_then(<[u8]>::first_chunk::<16>) {
+            let w = words(at, 0);
+            let mut next = self.off + 16;
+            if has_const(&w) {
+                let raw = code.get(next..).and_then(<[u8]>::first_chunk::<16>)?;
+                next += 16;
+                self.over |= self.consts as usize >= MAX_CONSTANTS;
+                if !self.over {
+                    self.consts += 1;
+                    constant(words(raw, 0));
+                }
+            }
+            self.hash = hash_bytes(at, self.hash);
+            self.instrs += 1;
+            if w[2] & BRANCH == 0 && is_fetch(opcode(w[0])) {
+                self.sampled |= 1 << unit(w[0]);
+            }
+            self.off = next;
+            if w[0] & END != 0 {
+                return Some(next);
+            }
+        }
+        None
+    }
+
+    /// [`structural_hash`] of a program that has ended.
+    #[must_use]
+    pub fn structure(&self) -> u64 {
+        if self.over {
+            return 0;
+        }
+        let h = hash_bytes(&self.instrs.to_ne_bytes(), self.hash);
+        hash_bytes(&self.consts.to_ne_bytes(), h)
+    }
+}
+
 /// `rsx_fp_sanitize_constant_word`: an inline constant word, or 0 for a non-finite one
 /// (counted in `g_rsx_fp_nonfinite_constants`). A NaN constant poisons every pixel.
 #[must_use]
@@ -279,22 +353,8 @@ pub fn sanitize(w: u32) -> u32 {
 #[must_use]
 pub fn constants(code: &[u8]) -> Option<Vec<[u32; 4]>> {
     let mut out = Vec::new();
-    let mut off = 0;
-    while off + 16 <= code.len() {
-        let w = words(code, off);
-        off += 16;
-        if has_const(&w) {
-            if off + 16 > code.len() || out.len() >= MAX_CONSTANTS {
-                return None;
-            }
-            out.push(words(code, off).map(sanitize));
-            off += 16;
-        }
-        if w[0] & END != 0 {
-            return Some(out);
-        }
-    }
-    None
+    Walk::whole(code, 0, |c| out.push(c.map(sanitize)))?;
+    Some(out)
 }
 
 /// `rsx_fp_texture_mask`: the units a TEX, TXP, TXD, TXB or TXL samples, or 0xFFFF for a
@@ -389,6 +449,7 @@ pub fn bx2_units(code: &[u8]) -> u32 {
 }
 
 /// FNV-1a 64 over `data`, eight bytes at a time (a cache key), then the rest bytewise.
+#[inline]
 fn hash_bytes(data: &[u8], mut h: u64) -> u64 {
     const PRIME: u64 = 1_099_511_628_211;
     let (chunks, rest) = data.as_chunks::<8>();
@@ -405,26 +466,7 @@ fn hash_bytes(data: &[u8], mut h: u64) -> u64 {
 /// a malformed program.
 #[must_use]
 pub fn structural_hash(code: &[u8], seed: u64) -> u64 {
-    let mut h = hash_bytes(&0x3153_5046u32.to_ne_bytes(), seed);
-    let (mut off, mut instrs, mut consts) = (0, 0u32, 0u32);
-    while off + 16 <= code.len() {
-        let w = words(code, off);
-        h = hash_bytes(&code[off..off + 16], h);
-        instrs += 1;
-        off += 16;
-        if has_const(&w) {
-            if off + 16 > code.len() || consts as usize >= MAX_CONSTANTS {
-                return 0;
-            }
-            consts += 1;
-            off += 16;
-        }
-        if w[0] & END != 0 {
-            h = hash_bytes(&instrs.to_ne_bytes(), h);
-            return hash_bytes(&consts.to_ne_bytes(), h);
-        }
-    }
-    0
+    Walk::whole(code, seed, |_| {}).map_or(0, |walk| walk.structure())
 }
 
 /// `float4(%g,%g,%g,%g)`.
@@ -583,8 +625,7 @@ pub fn fmt_g(v: f64, p: usize) -> String {
     }
 }
 
-/// The texture state the draw engine sets around a decompile (`rsx_fp_shadow_mask` and the
-/// rest of the C globals), read once a program.
+/// The texture state a program is translated for.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TexState {
     /// `rsx_fp_cube_array_style`: cube units from a second array at t48 (Vulkan's fixed

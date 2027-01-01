@@ -9,20 +9,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::taskset::{
     self, CSTS_ARGS, CSTS_EVENT_FLAG_ID1, CSTS_EVENT_FLAG_ID2, CSTS_SIZE_FIELD, CSTS_WID, Guest,
+    MAX_TASK,
 };
 use super::{
     CORE_STAT, TASK_ALIGN, TASK_INVAL, TASK_NOMEM, TASK_NULL, TASK_SRCH, TASK_STAT, env_on, first,
-    guest, lock, sys,
+    guest, lock, sys, task_run, task_signal,
 };
 
-/// The taskset the last task was created in, its task id and the instance: the SPU
-/// dispatch (`spu_workload.c`) builds a task's context from them.
-#[unsafe(no_mangle)]
-pub static g_ydkj_real_taskset_ea: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-pub static g_ydkj_real_taskid: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-pub static g_ydkj_real_spurs_ea: AtomicU32 = AtomicU32::new(0);
+/// The taskset the last task was created in.
+static LAST_TASKSET: AtomicU32 = AtomicU32::new(0);
 
 // Raw error codes of the task domain the SDK's own checks return.
 const ERR_NULL: i32 = 0x8041_0911_u32.cast_signed();
@@ -30,7 +25,6 @@ const ERR_ALIGN: i32 = 0x8041_0910_u32.cast_signed();
 const ERR_FAULT: i32 = 0x8041_090D_u32.cast_signed();
 const ERR_SIZE: i32 = 0x8041_0902_u32.cast_signed();
 
-const MAX_TASK: u32 = 128;
 const TASKSET_SIZE: u32 = 0x1900;
 const TASKSET2_SIZE: u32 = 0x2900;
 
@@ -85,10 +79,9 @@ fn create_taskset(spurs: u32, ts: u32, args: u64, size: u32) -> i32 {
     }
     guest::fill(ts, 0, size);
     taskset::init(&mut Guest, ts, spurs, args, 0, size, [0, 0]);
-    g_ydkj_real_taskset_ea.store(ts, Ordering::Relaxed);
-    g_ydkj_real_spurs_ea.store(spurs, Ordering::Relaxed);
-    // Known to the runtime from now on, so tasks an SPU creates in it start.
-    sys::spu_taskset_register(ts);
+    LAST_TASKSET.store(ts, Ordering::Relaxed);
+    // From now on the tasks an SPU creates in it start. Only a Taskset2 has exit codes.
+    task_run::created(ts, size == TASKSET2_SIZE);
     println!("[cellSpurs] CreateTaskset() ea=0x{ts:08X} spurs=0x{spurs:08X} (real BE layout)");
     0
 }
@@ -150,9 +143,8 @@ pub fn cellSpursCreateTaskset2(spurs: u32, ts: u32, attr: u32) -> i32 {
     }
     let rc = create_taskset(spurs, ts, args, TASKSET2_SIZE);
     if rc == 0 {
-        // Only a Taskset2 has the exit-code array the SPU side of JoinTask2 reads, and two
-        // lv2 event flags the SPU task library wants before it creates a task.
-        sys::spu_taskset2_register(ts);
+        // Only a Taskset2 has two lv2 event flags, which the SPU task library wants before it
+        // creates a task.
         sys::sys_event_flag_create_host(ts + CSTS_EVENT_FLAG_ID1, 0);
         sys::sys_event_flag_create_host(ts + CSTS_EVENT_FLAG_ID2, 0);
     }
@@ -267,7 +259,7 @@ pub fn cellSpursCreateTask(
         eprintln!("[cellSpurs] CreateTask REJECT null taskset (elf=0x{elf:08X})");
         return TASK_NULL;
     }
-    if g_ydkj_real_taskset_ea.load(Ordering::Relaxed) == 0 {
+    if LAST_TASKSET.load(Ordering::Relaxed) == 0 {
         eprintln!("[cellSpurs] CreateTask REJECT no-init (taskset=0x{ts:08X} elf=0x{elf:08X})");
         return TASK_STAT;
     }
@@ -289,8 +281,7 @@ pub fn cellSpursCreateTask(
     if id != 0 {
         guest::st32(id, slot);
     }
-    sys::spu_taskset_mark_running(ts, slot);
-    sys::spu_taskset2_set_exit(ts, slot, 0, 0);
+    task_run::creating(ts, slot);
     taskset::add_task(
         &mut Guest,
         ts,
@@ -300,20 +291,12 @@ pub fn cellSpursCreateTask(
         arg,
         lsp,
     );
-    g_ydkj_real_taskset_ea.store(ts, Ordering::Relaxed);
-    g_ydkj_real_taskid.store(slot, Ordering::Relaxed);
+    LAST_TASKSET.store(ts, Ordering::Relaxed);
     println!(
         "[cellSpurs] CreateTask(id={slot}, elf=0x{elf:08X}, arg={:08X} {:08X} {:08X} {:08X} ctx=0x{context:08X} lsp={:08X} {:08X} {:08X} {:08X})",
         arg[0], arg[1], arg[2], arg[3], lsp[0], lsp[1], lsp[2], lsp[3]
     );
-    if elf != 0 {
-        let image = guest::ptr(elf);
-        let size = sys::elf_image_size(image, 2 << 20);
-        if size != 0 {
-            // SPURS tasks are persistent workers: run inline, this thread would block.
-            sys::dispatch_async(image, size as u32, u64::from(context));
-        }
-    }
+    task_run::start(ts, slot, elf);
     0
 }
 
@@ -444,7 +427,7 @@ pub fn cellSpursJoinTask(ts: u32, id: u32, exit_code: u32) -> i32 {
 pub fn cellSpursSendSignal(ts: u32, id: u32) -> i32 {
     println!("[cellSpurs] SendSignal(taskset=0x{ts:08X} id={id})");
     if ts != 0 {
-        sys::spu_taskset_signal_task(ts, id);
+        task_signal::signal(ts, id);
     }
     0
 }

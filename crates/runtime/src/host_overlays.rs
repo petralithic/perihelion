@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::host_draw::{COut, Draw, rgba, with_out};
+use crate::host_draw::{Draw, rgba};
 use crate::host_present::Notice;
 use crate::host_sheet::{self, Fill, TOUCH_CELL, TOUCH_Y};
 use crate::prewarm::Phase;
@@ -368,62 +368,6 @@ pub unsafe extern "C" fn rsx_host_ui_touch_icon(icon: c_int, px: *const u8, w: c
     );
 }
 
-/// `int rsx_host_ui_touch_icons_ready(void)`: [`touch_icons_ready`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_host_ui_touch_icons_ready() -> c_int {
-    c_int::from(touch_icons_ready())
-}
-
-// ---------------------------------------------------------------------------------------------
-// The C build's calls
-
-/// `void ph_draw_touch_icons(ui_out* o, int sw, int sh)`: [`draw_touch_icons`].
-///
-/// # Safety
-/// As `host_draw::with_out`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_draw_touch_icons(o: *mut COut, sw: c_int, sh: c_int) {
-    // SAFETY: as the caller promises.
-    unsafe { with_out(o, |d| draw_touch_icons(d, sw, sh)) };
-}
-
-/// `void ph_draw_dialog(ui_out* o, int sw, int sh, int fps_mode, int touch)`: [`draw_dialog`].
-///
-/// # Safety
-/// As `host_draw::with_out`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_draw_dialog(
-    o: *mut COut,
-    sw: c_int,
-    sh: c_int,
-    fps_mode: c_int,
-    touch: c_int,
-) {
-    // SAFETY: as the caller promises.
-    unsafe { with_out(o, |d| draw_dialog(d, sw, sh, fps_mode, touch != 0)) };
-}
-
-/// `void ph_draw_note(ui_out* o, int sw)`: [`draw_note`].
-///
-/// # Safety
-/// As `host_draw::with_out`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_draw_note(o: *mut COut, sw: c_int) {
-    // SAFETY: as the caller promises.
-    unsafe { with_out(o, |d| draw_note(d, sw, Instant::now())) };
-}
-
-/// `void ph_draw_sync_page(ui_out* o, float x0, float x1, float y, float y1)`:
-/// [`draw_sync_page`].
-///
-/// # Safety
-/// As `host_draw::with_out`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_draw_sync_page(o: *mut COut, x0: f32, x1: f32, y: f32, y1: f32) {
-    // SAFETY: as the caller promises.
-    unsafe { with_out(o, |d| draw_sync_page(d, x0, x1, y, y1)) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,7 +428,7 @@ mod tests {
             ascent: 15,
             atlas_w: 1024,
             atlas_h: 64,
-            pixels: std::ptr::null_mut(),
+            pixels: Vec::new(),
             g: [Glyph {
                 x: 8,
                 y: 0,

@@ -33,6 +33,9 @@ impl Watch {
     pub const fn self_end(&self, _: *const c_void, _: c_uint) {
         match *self {}
     }
+    pub const fn written_now(&self, _: *const c_void, _: c_uint) {
+        match *self {}
+    }
     pub const fn host_write(&self, _: *const c_void, _: usize) {
         match *self {}
     }

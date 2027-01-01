@@ -203,6 +203,10 @@ static long dp_under_rz(long n)
 }
 #endif
 
+#if SPU_XR_RZ
+void (*g_spu_float_flag)(int);   /* the runtime's, which this test does not link */
+#endif
+
 int main(int argc, char** argv)
 {
     const long scale = argc > 1 ? atol(argv[1]) : 1;
@@ -216,6 +220,14 @@ int main(int argc, char** argv)
     const long dbad = dp_under_rz(4L * 1000 * 1000);
     printf("test_spu_float_exact: double precision under SPU_FLOAT_RZ: %ld mismatches\n", dbad);
     rc |= dbad != 0;
+#elif SPU_XR_RZ
+    /* The same on x86, as spu::float_mode sets a thread: MXCSR and the flag the helpers read. */
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(SPU_MXCSR_RZFZ);
+    spu_xr_rz_g = 1;
+    rc |= all_passes(scale, "round toward zero, flush-to-zero (MXCSR)");
+    spu_xr_rz_g = 0;
+    _mm_setcsr(csr);
 #endif
     return rc;
 }

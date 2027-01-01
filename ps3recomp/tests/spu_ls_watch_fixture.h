@@ -1,4 +1,4 @@
-/* Standalone fixtures that include spu_context.h without spu_channels.c own
+/* Standalone fixtures that include spu_context.h without the runtime own
  * the LS-watch service explicitly. No watch is armed in these tests. Keep a
  * fail-fast slow path so an unexpected watch call cannot silently succeed.
  * Include in exactly one fixture translation unit; never in the runtime. */

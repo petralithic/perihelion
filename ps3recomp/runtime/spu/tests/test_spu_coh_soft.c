@@ -16,8 +16,9 @@ static volatile int g_window_spin;
 #define SPU_COH_SOFT_WINDOW() do { for (int i_ = 0; i_ < g_window_spin; i_++) __asm__ volatile("" ::: "memory"); } while (0)
 static volatile int g_fast_spin;
 #define SPU_COH_FAST_WINDOW() do { for (int i_ = 0; i_ < g_fast_spin; i_++) __asm__ volatile("" ::: "memory"); } while (0)
-#include "../spu_coherency.c"
-#include "../../../tests/spu_ls_watch_fixture.h"
+#include "spu_coherency.h"
+extern void (*g_coh_write_hook)(uint32_t);
+extern unsigned long g_spu_coh_writes, g_spu_lr_raise, g_spu_coh_lines;
 #include "../../ppu/ppu_memory.h"
 
 #include <pthread.h>
@@ -31,8 +32,9 @@ uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
 int      g_resv_store_active = 0;
 void ppu_resv_break_store(uint64_t ea) { (void)ea; }
 void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
-static int g_wakes;
-void spu_ch_wake(spu_context* ctx) { (void)ctx; g_wakes++; }
+/* The runtime wakes each context whose reservation it ends, and counts them. */
+static unsigned long g_raised;
+#define g_wakes (g_spu_lr_raise - g_raised)
 
 static int g_pass, g_fail;
 static const char* g_current = "(none)";
@@ -120,7 +122,7 @@ static void test_harden(void)
 {
     TEST("an SPU reservation hardens a soft line: every store locked and notifying");
     spu_context_init(&g_spu, 0);
-    g_wakes = 0;
+    g_raised = g_spu_lr_raise;
     getllar(&g_spu, LINE_S);
     CHECK(spu_coh_is_hard(LINE_S));
     unsigned long soft0 = g_ppu_coh_soft_stores, hooked0 = g_hooked;

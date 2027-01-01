@@ -163,6 +163,17 @@ mod tests {
         assert!(!held());
     }
 
+    /// Lets the world and the test's threads go when a check fails: the test hung without a word.
+    struct Ends<'a>(&'a AtomicBool);
+
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            want(Who::Menu, false);
+            want(Who::Background, false);
+        }
+    }
+
     /// The whole hold: the clock, the mixer and the main thread stop, and all go on from the same
     /// instant.
     #[test]
@@ -171,6 +182,7 @@ mod tests {
         let (frames, blocks) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (stop, ticks) = (AtomicBool::new(false), AtomicUsize::new(0));
         std::thread::scope(|t| {
+            let _ends = Ends(&stop);
             t.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     point(|| {
@@ -201,7 +213,8 @@ mod tests {
             assert_eq!(timebase(), was.0, "the clock stands still");
             assert_eq!(frames.load(Ordering::Relaxed), was.1, "no frame");
             assert_eq!(blocks.load(Ordering::Relaxed), was.2, "no sound");
-            assert!(ticks.load(Ordering::Relaxed) > 10, "the menu is served");
+            // On a full machine the thread seldom gets its turn.
+            until("the menu is served", || ticks.load(Ordering::Relaxed) > 10);
 
             // The app went to the background with the menu open: closing the menu isn't enough.
             want(Who::Background, true);
@@ -213,7 +226,6 @@ mod tests {
             until("frames again", || frames.load(Ordering::Relaxed) > was.1);
             until("sound again", || blocks.load(Ordering::Relaxed) > was.2);
             assert!(timebase() - was.0 < crate::clock::TIMEBASE_HZ, "no jump");
-            stop.store(true, Ordering::Relaxed);
         });
     }
 }

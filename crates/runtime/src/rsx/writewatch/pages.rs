@@ -535,6 +535,10 @@ impl Watch {
         self.host_write_end(host, len as usize);
     }
 
+    /// Nothing to do: the store opened the pages, and an open one reads as written.
+    #[allow(clippy::unused_self, reason = "the other hosts' interface")]
+    pub const fn written_now(&self, _: *const c_void, _: c_uint) {}
+
     pub fn host_write(&self, host: *const c_void, len: usize) {
         for pages in self.host_pages(host, len) {
             self.open_range(pages);

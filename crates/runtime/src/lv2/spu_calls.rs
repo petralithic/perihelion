@@ -5,7 +5,9 @@ use super::cell::{EFAULT, EINVAL, ENOTCONN, ESRCH, OK, Table, first, ret};
 use super::{event_flag, spu_group as group, spu_image as image};
 use crate::hle::guest;
 use crate::ppu::context::PpuContext;
-use crate::spu::mfc::ctx::{Channel, SpuCtx};
+use crate::spu::channel::Channel;
+use crate::spu::mfc::ctx::SpuCtx;
+use crate::spu::raw;
 use std::sync::atomic::AtomicU32;
 
 /// The four u64 arguments of a thread at `ea`.
@@ -397,6 +399,10 @@ impl Request {
 /// `spu` is the calling SPU's context.
 pub unsafe fn request(spu: *mut SpuCtx, word: u32) -> bool {
     static UNBOUND: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: the caller's contract.
+    if unsafe { raw::owns(spu) } {
+        return false;
+    }
     let Some(request) = Request::of(word) else {
         return false;
     };
@@ -462,8 +468,8 @@ fn spurs_event(q: u32, tid: u32, port: u32, low: u32, data: u32) -> i32 {
 }
 
 pub mod ffi {
-    //! For the C runtime (`spu_channels.c`) and a port's stand-ins (`ps3emu/spu_fallback.h`).
-    use super::{SpuCtx, group};
+    //! For the C runtime (the C tests) and a port's stand-ins (`ps3emu/spu_fallback.h`).
+    use super::{SpuCtx, group, raw};
     use std::ffi::c_int;
 
     /// Installed as `g_spu_user_event_hook`.
@@ -477,22 +483,20 @@ pub mod ffi {
 
     /// Installed as `g_spu_out_mbox_hook`.
     pub extern "C" fn out_word(group: u32, tid: u32, interrupt: c_int, value: u32) {
-        group::out_word(group, tid, value, interrupt != 0);
+        if group == raw::GROUP {
+            raw::interrupting_word(tid);
+        } else {
+            group::out_word(group, tid, value, interrupt != 0);
+        }
     }
 
     /// Tells the C channels where an SPU's requests go.
     #[cfg(not(test))]
     pub fn install() {
-        unsafe extern "C" {
-            static mut g_spu_user_event_hook:
-                Option<unsafe extern "C" fn(*mut SpuCtx, u32) -> c_int>;
-            static mut g_spu_out_mbox_hook: Option<extern "C" fn(u32, u32, c_int, u32)>;
-        }
-        // SAFETY: plain stores at start-up, before an SPU runs.
-        unsafe {
-            g_spu_user_event_hook = Some(user_event);
-            g_spu_out_mbox_hook = Some(out_word);
-        }
+        use crate::spu::hooks;
+        use std::sync::atomic::Ordering::Release;
+        hooks::g_spu_user_event_hook.store(user_event as *mut std::ffi::c_void, Release);
+        hooks::g_spu_out_mbox_hook.store(out_word as *mut std::ffi::c_void, Release);
     }
 
     /// `uint8_t* spu_thread_get_local_store(uint32_t tid)`: the thread's 256 KB, null for no such

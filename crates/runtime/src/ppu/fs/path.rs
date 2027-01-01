@@ -88,6 +88,10 @@ pub struct Places<'a> {
     pub usrdir: Option<&'a str>,
     /// The title's id when it runs from the hard disk.
     pub hdd_title: Option<&'a str>,
+    /// Whether "Data/x" is a file in the working folder (`PS3_RELATIVE_PATHS=1`). By default it
+    /// is no file: Into the Nexus asks for its archives so before they are installed, and finding
+    /// them on the disc kept its installer waiting for ever.
+    pub relative: bool,
 }
 
 impl<'a> Places<'a> {
@@ -102,6 +106,7 @@ impl<'a> Places<'a> {
             flash: set("PS3_DEV_FLASH").unwrap_or("D:/recomp/tools/rpcs3/dev_flash"),
             usrdir: set("PS3_USRDIR_BASE"),
             hdd_title: host::hdd_title(),
+            relative: env("PS3_RELATIVE_PATHS") == Some("1"),
         }
     }
 }
@@ -197,8 +202,8 @@ fn from_part<'a>(path: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// The host path of a guest one, or `None` for a name the host can't have. `exists` is asked
-/// only where a game folder has more than one shape.
+/// The host path of a guest one, or `None` for a name the host can't have and for one that starts
+/// with neither a slash nor a device. `exists` is asked only where a game folder has more than one shape.
 pub fn resolve(p: &Places, guest: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
     let path = canonical(guest, cfg!(windows))?;
     let join = |folder: &str, rest: &str| slashes(format!("{folder}/{rest}"));
@@ -218,6 +223,9 @@ pub fn resolve(p: &Places, guest: &str, exists: impl Fn(&str) -> bool) -> Option
     }
     let bare = &path[1..];
     let (device, after) = bare.split_once('/').unwrap_or((bare, ""));
+    if !p.relative && !guest.starts_with(['/', '\\']) && !is_device(device) {
+        return None;
+    }
     // A device by itself is the folder it is mounted on: a title that asks for "/dev_bdvd" to
     // see that the disc is there (YDKJ, 27 times a boot) read "no disc" at <root>/dev_bdvd.
     let (device, rel) = if is_device(device) {

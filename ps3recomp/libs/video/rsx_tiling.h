@@ -38,19 +38,9 @@ u32 rsx_tile_address(const rsx_tile* t, u32 lin);
  * Any thread may look up; only main-memory tiles are kept. */
 void rsx_tiling_set(u32 index, u32 location, u32 offset, u32 size, u32 pitch, u32 bank);
 
-/* Nonzero while any main-memory tile is bound: the one check a client pays
- * when none is. */
-int rsx_tiling_active(void);
-
 /* The bound tile that overlaps [offset, offset + len) at `location` and
  * starts lowest, copied to *out. 0 when none does. */
 int rsx_tiling_find(u32 location, u32 offset, u32 len, rsx_tile* out);
-
-/* The guest bytes [*lo, *lo + *span) the RSX's view of [offset, offset +
- * len) is made of: the range widened over each tile it touches to whole
- * 64-row bands rounded out to 64 KB bank groups. Returns 0 (and the range
- * itself) when no tile is touched. */
-int rsx_tiling_footprint(u32 location, u32 offset, u32 len, u32* lo, u32* span);
 
 /* How a client reaches guest memory. `ptr` returns the host bytes of
  * [offset, offset + len) at `location`, or NULL; the copies ask for no more

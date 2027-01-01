@@ -1,16 +1,16 @@
 //! lv2's system call table: which handler answers which number, and the few calls that belong to
 //! no other module.
 //!
-//! The port calls `lv2_init_syscalls` at start. `lv2_syscall` (`ppu_loader.cpp`), which lifted code
-//! calls for each `sc`, asks `lv2_try_syscall`; a number without a handler is logged there and
-//! answered 0.
+//! The port calls `lv2_init_syscalls` at start, and lifted code `lv2_syscall` for each `sc`. A
+//! number without a handler is logged and answered 0.
 
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use super::cell::{OK, Table, env_on, ret};
+use super::cell::{OK, Table, env_on, first, ret};
+use super::tty::write as tty_write;
 use crate::hle::guest;
 use crate::ppu::context::PpuContext;
 
@@ -109,6 +109,7 @@ fn register(t: &mut Table) {
     t.set(3, handler!(exit));
     t.set(22, handler!(exit));
     t.set(402, handler!(tty_read));
+    t.set(403, handler!(tty_write));
     t.set(540, handler!(usbd_receive_event));
     t.set(872, handler!(open_psid));
     // SAFETY: each takes the table and registers its calls.
@@ -126,6 +127,8 @@ fn register(t: &mut Table) {
     }
     crate::ppu::fs::syscalls::register(t);
     super::spu_calls::register(t);
+    super::timer::register(t);
+    crate::spu::raw::calls::register(t);
 }
 
 /// `LV2_ERRDBG`: logs each call that answers an error, once for each error.
@@ -148,9 +151,11 @@ fn note_error(num: usize, args: [u32; 3], answer: u32, lr: u32) {
 }
 
 pub mod ffi {
-    //! What the port and the PPU loader call.
+    //! What the port and lifted code call.
     use super::{PpuContext, g_lv2_syscalls};
+    use crate::ftrace;
     use std::ffi::c_int;
+    use std::sync::atomic::AtomicU32;
 
     /// `void lv2_init_syscalls(void)`: called once, before guest code runs.
     #[unsafe(no_mangle)]
@@ -171,6 +176,7 @@ pub mod ffi {
         for (name, num) in [(c"sys_spu_image_import", 157), (c"sys_spu_image_open", 156)] {
             image_import_by_name(name, num);
         }
+        crate::spu::raw::calls::register_imports();
     }
 
     /// Some titles call these two through sysPrxForUser's import, not the syscall. An import
@@ -220,6 +226,42 @@ pub mod ffi {
         // SAFETY: the caller's contract.
         c_int::from(unsafe { answer(ctx, (*ctx).gpr[11] as u32 as usize) })
     }
+
+    /// `void lv2_syscall(ppu_context*)`: the `sc` instruction. r11 is the number, the arguments
+    /// are in r3 and up, and the answer goes to r3.
+    ///
+    /// # Safety
+    /// `ctx` is the calling thread's context.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn lv2_syscall(ctx: *mut PpuContext) {
+        static UNKNOWN: AtomicU32 = AtomicU32::new(0);
+        // SAFETY: the caller's contract, here and below; no borrow is held over a call.
+        let (num, lr, tid) = unsafe {
+            let c = &*ctx;
+            (c.gpr[11] as u32, c.lr as u32, c.thread_id as u32)
+        };
+        // Vblank, flip and user handlers come at any time on the console. Here they run at the
+        // timer's sleeps as well as at the imports, or a thread that polls with usleep alone
+        // would never see what it waits for.
+        #[cfg(not(test))]
+        if matches!(num, 141 | 142) {
+            crate::rsx::gcm::pump::pump();
+        }
+        let since = ftrace::on().then(ftrace::now);
+        // SAFETY: as above.
+        if !unsafe { answer(ctx, num as usize) } {
+            if super::first(&UNKNOWN, 30) {
+                eprintln!("[ppu] unsupported syscall {num}");
+            }
+            // SAFETY: as above.
+            unsafe { (*ctx).gpr[3] = 0 };
+        }
+        match since {
+            Some(t0) if num == 141 => ftrace::usleep(tid, lr, t0, ftrace::now()),
+            Some(t0) => ftrace::span(ftrace::SYSCALL, tid, num, lr, t0, ftrace::now()),
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +295,15 @@ mod tests {
             let t = unsafe { &*g_lv2_syscalls.0.get() };
             assert!(t.get(num).is_some(), "{num}");
         }
+    }
+
+    #[test]
+    fn an_unknown_number_answers_nothing() {
+        let mut c = PpuContext::zeroed();
+        (c.gpr[11], c.gpr[3]) = (999, 5);
+        // SAFETY: a context of this thread.
+        unsafe { ffi::lv2_syscall(&raw mut c) };
+        assert_eq!(c.gpr[3], 0);
     }
 
     #[test]

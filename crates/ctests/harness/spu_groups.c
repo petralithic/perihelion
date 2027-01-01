@@ -16,19 +16,6 @@
 #include <time.h>
 
 uint8_t* vm_base;
-uint32_t ppu_vm_size;             /* 0: the whole 32-bit space is there */
-uint32_t ppu_hle_inject_base = 0x20000000u;
-uint32_t g_barrier_sync_watch;
-unsigned long long ps3_ms_now(void) { return 0; }
-void sys_rsx_init(void* table) { (void)table; }
-uint8_t  vm_read8(uint64_t a)  { return vm_base[(uint32_t)a]; }
-uint16_t vm_read16(uint64_t a) { return (uint16_t)(vm_read8(a) << 8 | vm_read8(a + 1)); }
-uint32_t vm_read32(uint64_t a) { return (uint32_t)vm_read16(a) << 16 | vm_read16(a + 2); }
-uint64_t vm_read64(uint64_t a) { return (uint64_t)vm_read32(a) << 32 | vm_read32(a + 4); }
-void vm_write8(uint64_t a, uint8_t v)   { vm_base[(uint32_t)a] = v; }
-void vm_write16(uint64_t a, uint16_t v) { vm_write8(a, (uint8_t)(v >> 8)); vm_write8(a + 1, (uint8_t)v); }
-void vm_write32(uint64_t a, uint32_t v) { vm_write16(a, (uint16_t)(v >> 16)); vm_write16(a + 2, (uint16_t)v); }
-void vm_write64(uint64_t a, uint64_t v) { vm_write32(a, (uint32_t)(v >> 32)); vm_write32(a + 4, (uint32_t)v); }
 void lv2_init_syscalls(void);
 int lv2_try_syscall(ppu_context* ctx);
 void spu_begin_image(int image_id);

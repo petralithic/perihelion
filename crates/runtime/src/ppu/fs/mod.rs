@@ -96,6 +96,7 @@ const TYPE_DIR: u8 = 1;
 const TYPE_REG: u8 = 2;
 /// Descriptor slots; 0-2 are never handed out.
 pub const FS_MAX: usize = 256;
+const FIRST: usize = 3;
 
 // ---- small helpers ----
 
@@ -279,7 +280,7 @@ pub struct Open {
     /// The guest path (diagnostics, DualSense routing), cut at 191 bytes.
     path: String,
     usm: bool,
-    spans: Vec<Span>,
+    spans: Arc<[Span]>,
     mute: Mutex<dualsense::Mute>,
 }
 
@@ -316,7 +317,21 @@ enum Slot {
     Dir(Arc<Mutex<Dir>>),
 }
 
-static TABLE: Mutex<[Slot; FS_MAX]> = Mutex::new([const { Slot::Free }; FS_MAX]);
+/// The descriptors. A number comes back last, after every other free one: a title that closes one
+/// twice, or late, would otherwise close the file that had just got the number.
+struct Table {
+    slots: [Slot; FS_MAX],
+    /// Where the search for a free one starts.
+    next: usize,
+    /// The file each number last stood for, for the log.
+    last: [String; FS_MAX],
+}
+
+static TABLE: Mutex<Table> = Mutex::new(Table {
+    slots: [const { Slot::Free }; FS_MAX],
+    next: FIRST,
+    last: [const { String::new() }; FS_MAX],
+});
 
 /// A descriptor kept for a file about to be opened. Opening first and finding the table full after
 /// left a file created, or emptied, by a call that failed.
@@ -325,8 +340,11 @@ struct Taken(usize);
 impl Taken {
     fn new() -> Option<Self> {
         let mut t = lock(&TABLE);
-        let i = (3..FS_MAX).find(|&i| matches!(t[i], Slot::Free))?;
-        t[i] = Slot::Taken;
+        let i = (t.next..FS_MAX)
+            .chain(FIRST..t.next)
+            .find(|&i| matches!(t.slots[i], Slot::Free))?;
+        t.slots[i] = Slot::Taken;
+        t.next = if i + 1 < FS_MAX { i + 1 } else { FIRST };
         Some(Self(i))
     }
 
@@ -336,14 +354,19 @@ impl Taken {
         // Not ours from here on: closed at once and promised to another open, it would look like
         // this promise still, and the drop would take that one back.
         std::mem::forget(self);
-        lock(&TABLE)[i] = s;
+        let mut t = lock(&TABLE);
+        t.last[i] = match &s {
+            Slot::File(f) => f.path.clone(),
+            _ => String::new(),
+        };
+        t.slots[i] = s;
         i as u32
     }
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        let s = &mut lock(&TABLE)[self.0];
+        let s = &mut lock(&TABLE).slots[self.0];
         if matches!(s, Slot::Taken) {
             *s = Slot::Free;
         }
@@ -355,13 +378,13 @@ impl Drop for Taken {
 fn release(fd: i32, kind: fn(&Slot) -> bool) -> Option<Slot> {
     let i = usize::try_from(fd).ok()?;
     let mut t = lock(&TABLE);
-    let s = t.get_mut(i).filter(|s| kind(s))?;
+    let s = t.slots.get_mut(i).filter(|s| kind(s))?;
     Some(std::mem::replace(s, Slot::Free))
 }
 
 fn file(fd: i32) -> Option<Arc<Open>> {
     let i = usize::try_from(fd).ok().filter(|&i| i < FS_MAX)?;
-    match &lock(&TABLE)[i] {
+    match &lock(&TABLE).slots[i] {
         Slot::File(f) => Some(Arc::clone(f)),
         _ => None,
     }
@@ -369,7 +392,7 @@ fn file(fd: i32) -> Option<Arc<Open>> {
 
 fn dir(fd: i32) -> Option<Arc<Mutex<Dir>>> {
     let i = usize::try_from(fd).ok().filter(|&i| i < FS_MAX)?;
-    match &lock(&TABLE)[i] {
+    match &lock(&TABLE).slots[i] {
         Slot::Dir(d) => Some(Arc::clone(d)),
         _ => None,
     }
@@ -526,6 +549,27 @@ static LEVEL_HOOK: OnceLock<unsafe extern "C" fn(*const std::ffi::c_char)> = Onc
 
 // ---- handlers ----
 
+/// `cellFsSdataOpen`, with `cellFsOpen`'s arguments. A file in Sony's encrypted container
+/// (`NPD`) needs keys this runtime has none of: opening it would hand the title the encrypted
+/// bytes. One that was decrypted beforehand opens as it is.
+fn sdata_open(c: &mut Ctx) {
+    use std::io::Read;
+    let encrypted = guest_path(c.gpr[3] as u32).is_ok_and(|path| {
+        let mut magic = [0; 4];
+        let encrypted = File::open(host_path(&path))
+            .is_ok_and(|mut f| f.read_exact(&mut magic).is_ok())
+            && magic == *b"NPD\0";
+        if encrypted {
+            println!("[fs] {path} is encrypted SDATA: decrypt it first");
+        }
+        encrypted
+    });
+    if encrypted {
+        return ret(c, EACCES);
+    }
+    open(c);
+}
+
 fn open(c: &mut Ctx) {
     let gpath = match guest_path(c.gpr[3] as u32) {
         Ok(p) => p,
@@ -579,20 +623,29 @@ fn open(c: &mut Ctx) {
     };
     let stream = Stream::new(f, flags & O_APPEND != 0 && flags & 3 != O_RDONLY);
     let path = cut(gpath.clone(), 192);
-    // A level's archive opening names the level being loaded (the Android companion's weapon
-    // wheel and map).
+    // The archive a level streams from names the level being loaded (the Android companion's
+    // weapon wheel and map). `level_cached.psarc` does not: A Crack in Time and Tools of
+    // Destruction open the next level's ahead of time, while this one is played.
     if let Some(h) = LEVEL_HOOK.get()
         && gpath.contains("/packed/levels/")
-        && gpath.contains("/level_cached.psarc")
+        && gpath.contains("/level_uncached.psarc")
         && let Ok(s) = std::ffi::CString::new(gpath.as_str())
     {
         // SAFETY: the hook's contract: a C string for the length of the call.
         unsafe { h(s.as_ptr()) };
     }
-    let spans = if gpath.len() > 6 && gpath.ends_with(".psarc") {
-        dualsense::psarc_index(&path, &stream)
+    let spans = if gpath.len() <= 6 || !gpath.ends_with(".psarc") {
+        Arc::default()
+    } else if read_only {
+        dualsense::psarc_index_once(&path, &hpath, &stream)
     } else {
-        Vec::new()
+        dualsense::psarc_forget(&hpath);
+        // Only what is read needs spans.
+        if flags & 3 == O_WRONLY {
+            Arc::default()
+        } else {
+            dualsense::psarc_index(&path, &stream).into()
+        }
     };
     let open = Open {
         stream: Mutex::new(stream),
@@ -610,14 +663,63 @@ fn open(c: &mut Ctx) {
 }
 
 fn close(c: &mut Ctx) {
+    let open = close_file(c);
+    ret(c, if open { 0 } else { EBADF });
+}
+
+/// Closes the file whose descriptor is the first argument; whether there was one.
+fn close_file(c: &Ctx) -> bool {
     let fd = fd_arg(c.gpr[3]);
-    if let Some(Slot::File(f)) = release(fd, |s| matches!(s, Slot::File(_)))
-        && f.usm
-        && env("PS3_FSLOG_READS").is_some()
-    {
+    let Some(Slot::File(f)) = release(fd, |s| matches!(s, Slot::File(_))) else {
+        not_open(c, "close");
+        return false;
+    };
+    if f.usm && env("PS3_FSLOG_READS").is_some() {
         eprintln!("[USMRD] CLOSE usm fd={fd}");
     }
-    ret(c, 0);
+    if env("FS_READ_ALL").is_some() {
+        eprintln!("[fs] close fd={fd} '{}'{}", f.path, caller(c));
+    }
+    true
+}
+
+/// Says that `what` came for a descriptor that names nothing open of that kind, and what it named last: a close
+/// that comes twice, or a call that comes late.
+fn not_open(c: &Ctx, what: &str) {
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if !first(&LINES, 40) {
+        return;
+    }
+    let fd = fd_arg(c.gpr[3]);
+    let last = usize::try_from(fd)
+        .ok()
+        .and_then(|i| lock(&TABLE).last.get(i).cloned())
+        .unwrap_or_default();
+    eprintln!(
+        "[fs] {what} of fd {fd}, which isn't open (last '{last}'){}",
+        caller(c)
+    );
+}
+
+/// The calling thread, where it returns to, and its callers up the stack's back chain: each one's
+/// saved LR is 16 bytes into its frame.
+fn caller(c: &Ctx) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        " t={}us thread={} lr={:#010X} callers",
+        host::qpc_us(),
+        c.thread_id,
+        c.lr as u32
+    );
+    let mut sp = c.gpr[1] as u32;
+    for _ in 0..4 {
+        sp = guest_be32(sp.wrapping_add(4));
+        if sp < 0x1_0000 {
+            break;
+        }
+        let _ = write!(out, " {:08X}", guest_be32(sp.wrapping_add(20)));
+    }
+    out
 }
 
 thread_local! {
@@ -626,16 +728,16 @@ thread_local! {
     static SEEK: Cell<(i32, u64)> = const { Cell::new((-1, 0)) };
 }
 
-/// The read counters of the `[fs] read` log: the total and per-fd counts (fds below 64).
+/// The read counters of the `[fs] read` log: the total and per-fd counts.
 struct ReadLog {
     total: AtomicU64,
     lines: AtomicU32,
-    count: [AtomicU32; 64],
+    count: [AtomicU32; FS_MAX],
 }
 static READS: ReadLog = ReadLog {
     total: AtomicU64::new(0),
     lines: AtomicU32::new(0),
-    count: [const { AtomicU32::new(0) }; 64],
+    count: [const { AtomicU32::new(0) }; FS_MAX],
 };
 
 #[allow(
@@ -727,7 +829,8 @@ fn read(c: &mut Ctx) {
         }
     }
     // Per-fd first reads, not only the first 50 lines, so "opened and never read" can be told
-    // from "read after the log ran out". FS_READ_ALL=1 logs every read.
+    // from "read after the log ran out". FS_READ_ALL=1 logs every read, and every close.
+    crate::rsx::shader_keys::read_from_disc(n as u64);
     let total = READS.total.fetch_add(n as u64, Relaxed) + n as u64;
     let first_for_fd = usize::try_from(fd)
         .ok()
@@ -743,7 +846,7 @@ fn read(c: &mut Ctx) {
             "[fs] read fd={fd} nbytes={want} -> {n} (magic={}, total={total}){tag}",
             magic()
         );
-        if env("FS_READ_PATH").is_some() && (0..64).contains(&fd) && !o.path.is_empty() {
+        if env("FS_READ_PATH").is_some() && !o.path.is_empty() {
             eprintln!("        from {}", o.path);
         }
     }
@@ -796,6 +899,7 @@ fn null_buffer_trace() {
 /// A transfer on a descriptor that isn't open: `EBADF`, and a count of 0 for a caller that looks at
 /// nothing else.
 fn none_moved(c: &mut Ctx, count: u32) {
+    not_open(c, "transfer");
     if count != 0 {
         host::write64(count, 0);
     }
@@ -1087,8 +1191,11 @@ fn get_directory_entries(c: &mut Ctx) {
 
 fn closedir(c: &mut Ctx) {
     let fd = fd_arg(c.gpr[3]);
-    drop(release(fd, |s| matches!(s, Slot::Dir(_))));
-    ret(c, 0);
+    let open = release(fd, |s| matches!(s, Slot::Dir(_))).is_some();
+    if !open {
+        not_open(c, "closedir");
+    }
+    ret(c, if open { 0 } else { EBADF });
 }
 
 /// `cellFsMkdir(path, mode)`: creates the folder and its parents. A no-op once broke titles
@@ -1326,7 +1433,7 @@ macro_rules! handlers {
 }
 
 handlers! {
-    c_open => open, c_close => close, c_read => read, c_write => write,
+    c_open => open, c_sdata_open => sdata_open, c_close => close, c_read => read, c_write => write,
     c_lseek => lseek, c_fget_block_size => f_get_block_size, c_get_block_size => get_block_size,
     c_stat => stat, c_fstat => fstat, c_opendir => opendir, c_readdir => readdir,
     c_get_directory_entries => get_directory_entries, c_closedir => closedir, c_mkdir => mkdir,
@@ -1339,8 +1446,9 @@ handlers! {
 /// doesn't match the friendly name's hash (cellFsSdataOpen, which LBP imports as 0xB1840B53,
 /// and the AIO calls).
 fn register_all() {
-    let by_name: [(&CStr, host::Handler); 22] = [
+    let by_name: [(&CStr, host::Handler); 23] = [
         (c"cellFsOpen", c_open),
+        (c"cellFsSdataOpen", c_sdata_open),
         (c"cellFsClose", c_close),
         (c"cellFsRead", c_read),
         (c"cellFsWrite", c_write),
@@ -1422,7 +1530,7 @@ pub mod ffi {
     }
 
     /// `void ppu_fs_on_level_open(void (*hook)(const char* path))`: called with the guest path
-    /// each time a level's `level_cached.psarc` opens (Aphelion's Android companion). Set once;
+    /// each time a level's `level_uncached.psarc` opens (Aphelion's Android companion). Set once;
     /// a second call is ignored.
     #[unsafe(no_mangle)]
     pub extern "C" fn ppu_fs_on_level_open(hook: Option<unsafe extern "C" fn(*const c_char)>) {

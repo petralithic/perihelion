@@ -834,6 +834,28 @@ impl Counter {
     }
 }
 
+/// The TOC bases that at least 64 function descriptors (code, TOC) in the data segments name, the
+/// most used first. A base is 0x8000 past its table's start, so a table near the end of a segment
+/// has one past the end.
+fn descriptor_tocs(segments: &[(i128, i128, &[u8])], text_lo: i128, text_hi: i128) -> Vec<i128> {
+    let mut freq = Counter::default();
+    for &(v0, v1, d) in segments {
+        if v0 <= text_lo && text_lo < v1 {
+            continue;
+        }
+        for pair in d.as_chunks::<8>().0 {
+            let c = be_uint(&pair[..4], true);
+            let t = be_uint(&pair[4..], true);
+            let code = text_lo <= c && c < text_hi && c & 3 == 0;
+            if code && v0 <= t && t < v1 + 0x8000 && t & 3 == 0 {
+                freq.add(t);
+            }
+        }
+    }
+    let most = most_common(&freq.items, 8);
+    most.iter().filter(|m| m.1 >= 64).map(|m| m.0).collect()
+}
+
 fn be_uint(b: &[u8], big: bool) -> i128 {
     let mut v: u128 = 0;
     if big {
@@ -1142,23 +1164,8 @@ pub fn run(args: &Args) -> Result<(), String> {
             }
         }
         toc_candidates = vec![toc];
-        let mut freq = Counter::default();
-        for &(v0, v1, d) in &seg_map {
-            if v0 <= text_lo && text_lo < v1 {
-                continue;
-            }
-            let mut o = 0;
-            while o + 7 < d.len() {
-                let c = be_uint(&d[o..o + 4], true);
-                let t = be_uint(&d[o + 4..o + 8], true);
-                if text_lo <= c && c < text_hi && c & 3 == 0 && v0 <= t && t < v1 && t & 3 == 0 {
-                    freq.add(t);
-                }
-                o += 8;
-            }
-        }
-        for (t, n) in most_common(&freq.items, 8) {
-            if n >= 64 && !toc_candidates.contains(&t) {
+        for t in descriptor_tocs(&seg_map, text_lo, text_hi) {
+            if !toc_candidates.contains(&t) {
                 toc_candidates.push(t);
             }
         }

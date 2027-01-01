@@ -1,0 +1,26 @@
+[package]
+name = "perihelion-upscale-xess"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+description = "Intel XeSS as an upscale-link library: loads Intel's own libxess.dll, which the player installs"
+
+[lib]
+name = "upscale_xess"
+crate-type = ["cdylib"]
+
+[dependencies]
+ash = "0.38"
+libloading = "0.8"
+upscale-common = { path = "../upscale-common" }
+upscale-link = { path = "../upscale-link" }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cast_possible_truncation = { level = "allow", priority = 0 }   # small counts and sizes
+doc_markdown = "allow"   # XeSS is a name
+
+[lints.cargo]
+unused_dependencies = "warn"

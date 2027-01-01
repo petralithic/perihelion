@@ -13,6 +13,7 @@ mod pick;
 mod store;
 
 use crate::hle::{CELL_OK, Ctx, err, guest};
+use crate::ppu::image::structures;
 use pick::{AUTO, Offer, Pick};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -26,6 +27,8 @@ const ERROR_ACCESS: i32 = err(0x8002_B402);
 const ERROR_INTERNAL: i32 = err(0x8002_B403);
 const ERROR_PARAM: i32 = err(0x8002_B404);
 const ERROR_NODATA: i32 = err(0x8002_B40B);
+
+mod user;
 
 /// `CELL_SAVEDATA_CBRESULT_*`: go on, or stop here with nothing wrong.
 const NEXT: i32 = 0;
@@ -44,8 +47,7 @@ const FILE_ENTRY: u32 = 56;
 
 // ---- Guest memory for the callbacks ----
 
-/// Guest memory for the callbacks' structures: past the end of any game's image and below what
-/// the kernel hands out. One callback's structures are in use at a time, by whoever holds
+/// Guest memory for the callbacks' structures, moved by [`structures`]. One callback's structures are in use at a time, by whoever holds
 /// [`ARENA`].
 const ARENA_START: u32 = 0x024E_0000;
 const ARENA_END: u32 = 0x0250_0000;
@@ -54,17 +56,22 @@ static ARENA: Mutex<()> = Mutex::new(());
 /// Hands out zeroed guest memory from the start of the arena.
 struct Arena {
     next: u32,
+    end: u32,
 }
 
 impl Arena {
-    const fn new() -> Self {
-        Self { next: ARENA_START }
+    fn new() -> Self {
+        let next = structures(ARENA_START);
+        Self {
+            next,
+            end: next + (ARENA_END - ARENA_START),
+        }
     }
 
     fn take(&mut self, size: u32) -> Result<u32, i32> {
         let at = self.next;
         let end = u64::from(at) + u64::from(size.next_multiple_of(16));
-        if end > u64::from(ARENA_END) {
+        if end > u64::from(self.end) {
             return Err(ERROR_INTERNAL);
         }
         self.next = end as u32;
@@ -436,8 +443,41 @@ fn put_list_get(at: u32, count: usize, shown: usize, list: u32) {
     guest::w32(at + 8, if shown == 0 { 0 } else { list });
 }
 
+/// How long a save or load with nothing on screen lasts at least. Here one is over within milliseconds, sooner
+/// than a title may have come to wait for it: Into the Nexus sometimes stood still at its start when its load was
+/// over before it had opened the first menu file. `APH_SAVE_AUTO_MS` says otherwise.
+#[cfg(not(test))]
+fn least_time() -> Duration {
+    static LEAST: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let ms = std::env::var("APH_SAVE_AUTO_MS").ok();
+        Duration::from_millis(ms.and_then(|v| v.parse().ok()).unwrap_or(1000))
+    })
+}
+
+#[cfg(test)]
+const fn least_time() -> Duration {
+    Duration::ZERO
+}
+
+/// What is left to wait of `least`. A call that was refused, or came as the game quits, is over at once.
+fn left_of(least: Duration, lasted: Duration, r: Result<(), i32>) -> Duration {
+    if matches!(r, Err(ERROR_PARAM | CLOSED)) {
+        Duration::ZERO
+    } else {
+        least.saturating_sub(lasted)
+    }
+}
+
 /// The title picks the save itself, with nothing on screen.
 fn automatic(saving: bool, a: [u32; 9]) -> Result<(), i32> {
+    let begun = std::time::Instant::now();
+    let r = automatic_now(saving, a);
+    std::thread::sleep(left_of(least_time(), begun.elapsed(), r));
+    r
+}
+
+fn automatic_now(saving: bool, a: [u32; 9]) -> Result<(), i32> {
     let [
         _version,
         dialog,
@@ -589,7 +629,8 @@ fn rc(r: Result<(), i32>) -> i32 {
 }
 
 /// The console's save list takes its time. A Crack in Time's front end looks once a frame for
-/// the save thread's busy flag, and never moved on after a save that was over before it looked.
+/// the save thread's busy flag, and never moved on after a save, or a load with nothing to load,
+/// that was over before it looked.
 fn take_console_time() {
     #[cfg(not(test))]
     {
@@ -633,10 +674,15 @@ pub fn cellSaveDataListLoad2(
     container: u32,
     userdata: u32,
 ) -> i32 {
-    rc(from_list(
+    let r = from_list(
         false,
         [version, list, buf, choose, stat, file, container, userdata],
-    ))
+    );
+    // With no save and no screen to say so it is over at once, and the front end stays dimmed.
+    if r == Err(ERROR_NODATA) {
+        take_console_time();
+    }
+    rc(r)
 }
 
 pub fn cellSaveDataDelete2(_container: u32) -> i32 {
@@ -673,6 +719,22 @@ pub static STACK_ARG_EXPORTS: &[crate::hle::Export] = &[
     crate::hle::Export {
         name: c"cellSaveDataListAutoLoad",
         handler: list_auto_load,
+    },
+    crate::hle::Export {
+        name: c"cellSaveDataUserListSave",
+        handler: user::list_save,
+    },
+    crate::hle::Export {
+        name: c"cellSaveDataUserListLoad",
+        handler: user::list_load,
+    },
+    crate::hle::Export {
+        name: c"cellSaveDataUserListAutoSave",
+        handler: user::list_auto_save,
+    },
+    crate::hle::Export {
+        name: c"cellSaveDataUserListAutoLoad",
+        handler: user::list_auto_load,
     },
 ];
 

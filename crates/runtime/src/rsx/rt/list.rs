@@ -56,12 +56,6 @@ pub const fn entry(x: u32, y: u32, width: u32, step: u32) -> u32 {
     (y / s) * (width / s + 1) + x / s
 }
 
-/// [`list_px`] for the backend.
-#[unsafe(no_mangle)]
-pub extern "C" fn ph_rt_list_px(vis_px: u32, step: u32) -> u32 {
-    list_px(vis_px, step)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,7 +96,7 @@ mod tests {
     #[test]
     fn a_half_is_both_pages() {
         assert_eq!(half_words(100, 2), 3 * (100 + 25 + u64::from(SLACK)));
-        assert_eq!(ph_rt_list_px(64, 0), 64 + SLACK);
+        assert_eq!(list_px(64, 0), 64 + SLACK);
         assert_eq!(list_px(64, 99), 1 + SLACK);
     }
 }

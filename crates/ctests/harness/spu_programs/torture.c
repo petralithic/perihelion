@@ -17,26 +17,26 @@ static uint32_t g_marks[64];
 static int g_nmarks = 0;
 static int g_stopped = 0;
 
-u128 spu_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
-uint32_t spu_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
-/* Lifted MFC parameter writes go through this spu_wrch, not inline into ctx. */
-int g_spu_chhist_wr = 1;
-void spu_wrch(spu_context* ctx, uint32_t channel, u128 value) {
+u128 program_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
+uint32_t program_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
+/* Lifted MFC parameter writes go through program_wrch, not inline into ctx. */
+int g_program_chhist_wr = 1;
+void program_wrch(spu_context* ctx, uint32_t channel, u128 value) {
     (void)ctx;
     if (channel == SPU_WrOutMbox && g_nmarks < 64)
         g_marks[g_nmarks++] = value._u32[0];
 }
-void spu_stop(spu_context* ctx) { (void)ctx; g_stopped = 1; }
-void spu_halt(spu_context* ctx) { (void)ctx; g_stopped = 1; }
+void program_stop(spu_context* ctx) { (void)ctx; g_stopped = 1; }
+void program_halt(spu_context* ctx) { (void)ctx; g_stopped = 1; }
 
 /* ---- minimal real dispatch: registry + (musttail) resolver ---- */
 typedef void (*fnp)(spu_context*);
 static struct { uint32_t addr; fnp fn; } g_reg[4096];
 static int g_nreg = 0;
-void spu_register_function(uint32_t addr, fnp fn) {
+void program_register_function(uint32_t addr, fnp fn) {
     if (g_nreg < 4096) { g_reg[g_nreg].addr = addr; g_reg[g_nreg].fn = fn; g_nreg++; }
 }
-void spu_indirect_branch(spu_context* ctx) {
+void program_indirect_branch(spu_context* ctx) {
     uint32_t pc = ctx->pc & SPU_LS_MASK;
     for (int i = 0; i < g_nreg; i++) {
         if (g_reg[i].addr == pc) {
@@ -64,7 +64,7 @@ int main(void) {
     spu_recomp_register();
 
     spu_func_00000000(ctx);
-    SPU_DRAIN(ctx);
+    spu_drain_all(ctx);
 
     int bad = 0;
     if (!g_stopped) { printf("FAIL: guest never reached stop\n"); bad = 1; }

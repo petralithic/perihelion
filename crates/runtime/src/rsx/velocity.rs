@@ -17,10 +17,12 @@
 //! the camera's motion, which readers (TAA, blur) fall back to by reprojecting the depth buffer.
 //!
 //! Buffer layout ([`HEADER`] bytes, then one `u32` a pixel of the scene's target, row-major):
-//! 0 width, 4 height, 8 frame count, 12 valid (1 once this frame's first writer cleared the
-//! pixels; 0 when the frame wrote none). A pixel is `0xFFFF_FFFF` when nothing wrote it, else
+//! 0 width, 4 height, 8 frame count, 12 [`CURVED`] once this frame's first writer cleared the
+//! pixels, 0 when the frame wrote none (1 was a format in half pixels). A pixel is `0xFFFF_FFFF` when nothing wrote it, else
 //! [`pack`]: depth in the top 16 bits, so `InterlockedMin` keeps the nearest fragment (the RSX's
-//! LESS and LEQUAL depth tests), then x and y motion in half pixels, offset by 128 (2 to 254).
+//! LESS and LEQUAL depth tests), then x and y motion, each 128 plus 16 times its root, with its
+//! sign (2 to 254): steps of 1/256 pixel for what barely moves, half a pixel at 16 and one at 62,
+//! where a blur or an upscaler no longer sees the difference.
 //!
 //! Mesh replacements (Aphelion's mesh packs, wind) change a draw's vertices, not its
 //! constants: the twin runs the replaced vertices through both frames' constants, so a replaced
@@ -37,6 +39,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const BINDING: u32 = 73;
 /// Header bytes before the pixels.
 pub const HEADER: u32 = 16;
+/// The header's word for pixels as [`pack`] writes them.
+pub const CURVED: u32 = 2;
 /// A pixel nothing wrote.
 pub const EMPTY: u32 = u32::MAX;
 /// The engine's vertex constant block: 512 constants, then the viewport transform.
@@ -157,14 +161,14 @@ pub fn patch_vs(vs: &str) -> Option<String> {
 }
 
 const PS_HELPER: &str = "[[vk::binding(73, 0)]] RWByteAddressBuffer rsx_velocity;
-// Where this pixel was last frame (rsx::velocity): the nearest fragment's motion, in half pixels.
+// Where this pixel was last frame (rsx::velocity): the nearest fragment's motion.
 void rsx_vel_store(float4 pos, float2 n, float4 prev, float2 d) {
     if (!(prev.w > 0.0) || !(abs(d.x) > 1e-9) || !(abs(d.y) > 1e-9)) return;
     uint vw = rsx_velocity.Load(0u), vh = rsx_velocity.Load(4u);
     uint2 p = uint2(pos.xy);
     if (rsx_velocity.Load(12u) == 0u || p.x >= vw || p.y >= vh) return;
     float2 v = (n - prev.xy / prev.w) / d;
-    uint2 q = uint2(clamp(round(v * 2.0) + 128.0, 2.0, 254.0));
+    uint2 q = uint2(clamp(round(sign(v) * sqrt(abs(v)) * 16.0) + 128.0, 2.0, 254.0));
     uint packed = (uint(saturate(pos.z) * 65535.0) << 16) | (q.x << 8) | q.y;
     uint was;
     uint at = 16u + (p.y * vw + p.x) * 4u;
@@ -213,11 +217,15 @@ pub fn patch_ps(ps: &str) -> Option<String> {
         fields.push_str("    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n");
     }
     fields.push_str(VARYINGS);
-    // A system value (the face flag) may follow the varyings: it takes no location.
+    // A system value (the face flag) may follow the varyings: it takes no location. Clip distances
+    // do, and follow in the vertex program.
+    let at = ps[st..st_end]
+        .find("    float4 rsx_clip0:")
+        .map_or(st_end, |i| st + i);
     let mut s = String::with_capacity(ps.len() + 1024);
-    s.push_str(&ps[..st_end]);
+    s.push_str(&ps[..at]);
     s.push_str(&fields);
-    s.push_str(&ps[st_end..sig_line]);
+    s.push_str(&ps[at..sig_line]);
     s.push_str(PS_HELPER);
     if !ps.contains("discard") && !ps.contains("clip(") {
         s.push_str("[earlydepthstencil]\n");
@@ -231,10 +239,10 @@ pub fn patch_ps(ps: &str) -> Option<String> {
 }
 
 /// A pixel's packed value, as the pixel program writes it: `depth` 0..1, motion in pixels of
-/// the target (clamped to ±63, so no value is ever [`EMPTY`]).
+/// the target (clamped to ±62, so no value is ever [`EMPTY`]).
 #[must_use]
 pub fn pack(depth: f32, vx: f32, vy: f32) -> u32 {
-    let q = |v: f32| ((v * 2.0).round() + 128.0).clamp(2.0, 254.0) as u32;
+    let q = |v: f32| ((v.abs().sqrt() * 16.0).copysign(v).round() + 128.0).clamp(2.0, 254.0) as u32;
     let z = (depth.clamp(0.0, 1.0) * 65535.0) as u32;
     (z << 16) | (q(vx) << 8) | q(vy)
 }
@@ -246,7 +254,10 @@ pub fn unpack(p: u32) -> Option<(f32, f32, f32)> {
         return None;
     }
     let d = (p >> 16) as f32 / 65535.0;
-    let v = |b: u32| ((b & 0xFF) as f32 - 128.0) * 0.5;
+    let v = |b: u32| {
+        let q = (b & 0xFF) as f32 - 128.0;
+        q * q.abs() / 256.0
+    };
     Some((d, v(p >> 8), v(p)))
 }
 
@@ -561,16 +572,22 @@ mod tests {
     }
 
     #[test]
-    fn a_packed_pixel_keeps_depth_first_and_half_pixel_motion() {
-        let near = pack(0.25, 3.0, -1.5);
+    fn a_packed_pixel_keeps_depth_first_and_small_motion_finely() {
+        let near = pack(0.25, 4.0, -0.0625);
         let far = pack(0.75, 0.0, 0.0);
         assert!(near < far, "the nearest fragment wins InterlockedMin");
-        assert_eq!(unpack(near).map(|u| (u.1, u.2)), Some((3.0, -1.5)));
+        assert_eq!(unpack(near).map(|u| (u.1, u.2)), Some((4.0, -0.0625)));
         assert!(unpack(EMPTY).is_none());
         assert_eq!(
             unpack(pack(0.5, 500.0, -500.0)).map(|u| (u.1, u.2)),
-            Some((63.0, -63.0))
+            Some((62.015_625, -62.015_625))
         );
+        for i in -620..=620 {
+            let v = i as f32 * 0.1;
+            let (_, x, y) = unpack(pack(0.5, v, -v)).unwrap();
+            assert!((x - v).abs() <= v.abs().sqrt() / 16.0 + 0.004, "{v}: {x}");
+            assert!((x + y).abs() < 1e-6);
+        }
         assert!(pack(1.0, 63.5, 63.5) < EMPTY);
     }
 

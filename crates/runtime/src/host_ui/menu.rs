@@ -8,7 +8,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::items::{self, Act, Device, Host, Item, Page, Sub};
+use super::items::{self, Act, Ask, Device, Host, Item, Next, Page, Sub};
 use super::words::{fill, joined, tr, tr_text};
 use crate::host_cheats;
 
@@ -53,9 +53,18 @@ fn asks(age: Option<u64>) -> bool {
     age.is_none_or(|m| m >= OLD_SAVE_MIN)
 }
 
+/// A question that is up, where it came from, and what a button of it said.
+#[derive(Clone, Debug)]
+struct Asked {
+    ask: Ask,
+    sub: Option<Sub>,
+    sel: usize,
+    said: Option<(usize, String)>,
+}
+
 /// Where the player is.
 #[derive(Clone, Debug)]
-struct Place {
+pub(super) struct Place {
     page: Page,
     sub: Option<Sub>,
     /// The row picked: one past the last is "Apply and restart".
@@ -67,6 +76,17 @@ struct Place {
     asking: Option<(Device, bool, Instant)>,
     /// The page behind the page is up by itself: Back closes the menu.
     alone: bool,
+    /// With [`Sub::Ask`].
+    asked: Option<Asked>,
+}
+
+impl Place {
+    /// Back to where the question came from.
+    fn answered(&mut self) {
+        if let Some(a) = self.asked.take() {
+            (self.sub, self.sel, self.armed) = (a.sub, a.sel, None);
+        }
+    }
 }
 
 /// How long a row waits for a key.
@@ -82,6 +102,7 @@ static PLACE: Mutex<Place> = Mutex::new(Place {
     armed: None,
     asking: None,
     alone: false,
+    asked: None,
 });
 
 fn place() -> MutexGuard<'static, Place> {
@@ -126,6 +147,8 @@ pub struct Row {
 /// What shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
+    /// The question's, "" on a page.
+    pub title: String,
     pub page: Page,
     pub sub: Option<Sub>,
     pub rows: Vec<Row>,
@@ -154,10 +177,28 @@ const FOOT: [Item; 2] = [
     },
 ];
 
-/// A row before it is drawn: a setting's or a cheat's.
+/// A row before it is drawn: a setting's, a cheat's or a question's button.
 enum From {
     Item(Item),
     Cheat(i32),
+    Button(Row),
+}
+
+/// The question's buttons, and Back.
+fn buttons(a: &Asked) -> impl Iterator<Item = Row> {
+    let labels = a.ask.answers.iter().map(|b| b.label.clone());
+    labels
+        .chain([tr("Back").to_owned()])
+        .enumerate()
+        .map(|(i, label)| Row {
+            kind: Kind::Do,
+            label,
+            value: (a.said.as_ref().filter(|s| s.0 == i)).map_or_else(String::new, |s| s.1.clone()),
+            help: String::new(),
+            changed: false,
+            live: true,
+            warn: false,
+        })
 }
 
 /// Older than this, the last save is worth a second press.
@@ -200,6 +241,9 @@ fn last_save(age: Option<u64>, quit: bool) -> String {
 
 fn list(h: &dyn Host, page: Page, sub: Option<Sub>) -> Vec<From> {
     match sub {
+        Some(Sub::Ask) => (place().asked.iter().flat_map(buttons))
+            .map(From::Button)
+            .collect(),
         Some(Sub::Cheats) => host_cheats::ROWS.iter().map(|r| From::Cheat(r.0)).collect(),
         Some(Sub::Trophies | Sub::Sync) => Vec::new(),
         Some(Sub::Paused(skip)) => super::cutscene::rows(skip).map(From::Item).collect(),
@@ -229,6 +273,7 @@ fn row(h: &dyn Host, f: &From, armed: Option<Armed>, taken: &Taken) -> Row {
     let it = match f {
         From::Item(it) => it,
         From::Cheat(id) => return cheat_row(*id),
+        From::Button(r) => return r.clone(),
     };
     let mut r = Row {
         kind: Kind::Note,
@@ -241,7 +286,30 @@ fn row(h: &dyn Host, f: &From, armed: Option<Armed>, taken: &Taken) -> Row {
     };
     match it.act {
         Act::Bind(d) => bind_row(h, it, d, taken, &mut r),
-        Act::Open(_) => r.kind = Kind::Open,
+        Act::Open(_) => {
+            r.kind = Kind::Open;
+            if it.is_setting() {
+                let now = items::row_value(h, it).unwrap_or_default();
+                let all = items::choices(h, it);
+                let named = all.iter().find(|(v, _)| items::same(v, &now));
+                r.value = named.map_or(now, |(_, label)| tr_text(label));
+                r.changed = !items::is_default(h, it);
+                if it.restart {
+                    r.help = and(&r.help, tr("Changes after a restart."));
+                }
+            }
+        }
+        Act::Pick { of, value, .. } => {
+            r.kind = Kind::Do;
+            r.value = match items::saying(it.key) {
+                Some(said) => tr_text(&said),
+                None if items::same(&items::value(h, of), value) => tr("In use").into(),
+                None => String::new(),
+            };
+            if let Some((_, why)) = items::held(h, of) {
+                (r.live, r.help) = (false, tr(why).into());
+            }
+        }
         Act::Run(_) => {
             r.kind = Kind::Do;
             r.value = tr_text(&items::saying(it.key).unwrap_or_default());
@@ -507,7 +575,7 @@ pub(super) fn rows_at(
         .filter_map(|(i, f)| {
             let item = match f {
                 From::Item(it) => Some(*it),
-                From::Cheat(_) => None,
+                From::Cheat(_) | From::Button(_) => None,
             };
             // The size of our own menu's letters does nothing to the game's.
             if item.is_some_and(|it| it.key == "APH_MENU_TEXT") {
@@ -537,25 +605,49 @@ pub(super) fn aim(page: Page, sub: Option<Sub>, sel: usize) {
     let mut p = place();
     if (p.page, p.sub, p.sel) != (page, sub, sel) {
         (p.page, p.sub, p.sel, p.armed, p.asking) = (page, sub, sel, None, None);
+        p.asked = None;
     }
 }
 
-/// The page behind the page was opened by itself: Back closes the menu.
-pub(super) fn alone() {
-    place().alone = true;
+/// Where the player is, for [`alone`].
+pub(super) fn here() -> Place {
+    place().clone()
+}
+
+/// The menu was opened for the page behind the page, or the question, at `at`: Back closes it.
+pub(super) fn alone(at: Place) {
+    *place() = Place { alone: true, ..at };
+}
+
+/// What the question is over; `None` without one, and over the game's own menu.
+#[must_use]
+pub fn below(h: &dyn Host) -> Option<View> {
+    let mut p = place().clone();
+    p.asked.is_some().then(|| p.answered());
+    (p.sub != Some(Sub::Ask) && !p.alone && sub() == Some(Sub::Ask)).then(|| view_at(h, &p))
 }
 
 /// What shows now.
 #[must_use]
 pub fn view(h: &dyn Host) -> View {
-    let ask = asking();
     let p = place().clone();
+    view_at(h, &p)
+}
+
+fn view_at(h: &dyn Host, p: &Place) -> View {
+    let ask = asking();
+    let asked = p.asked.as_ref().filter(|_| p.sub == Some(Sub::Ask));
     let taken = Taken::default();
     let mut rows: Vec<Row> = list(h, p.page, p.sub)
         .iter()
         .map(|f| row(h, f, p.armed, &taken))
         .collect();
-    let waiting = items::waiting_count(h);
+    // The question's buttons are all there is to press.
+    let waiting = if asked.is_some() {
+        0
+    } else {
+        items::waiting_count(h)
+    };
     let age = save_age(SystemTime::now());
     let sel = settle(p.sel, &rows, waiting);
     if let (Some(d), Some(r)) = (ask, rows.get_mut(sel)) {
@@ -571,6 +663,8 @@ pub fn view(h: &dyn Host) -> View {
             "Every setting on {} goes back to how the game comes. Press again.",
             &[tr(p.sub.map_or(p.page.name(), Sub::name))],
         )
+    } else if let Some(a) = asked {
+        a.ask.text.clone()
     } else {
         rows.get(sel).map_or_else(String::new, |r| r.help.clone())
     };
@@ -592,6 +686,7 @@ pub fn view(h: &dyn Host) -> View {
         |m| fill("Last save {}", &[&ago(m)]),
     );
     View {
+        title: asked.map_or_else(String::new, |a| a.ask.title.clone()),
         saved: if p.armed == Some(Armed::Restart) {
             fill("{}: press again", &[&saved])
         } else {
@@ -622,6 +717,7 @@ fn settle(sel: usize, rows: &[Row], waiting: usize) -> usize {
 pub fn open_at(page: Option<Page>) {
     let mut p = place();
     (p.armed, p.asking, p.alone) = (None, None, false);
+    p.answered();
     if let Some(page) = page {
         (p.page, p.sub, p.sel) = (page, None, 0);
     } else if matches!(p.sub, Some(Sub::Paused(_))) {
@@ -657,6 +753,7 @@ pub fn go(page: Page) {
     let mut p = place();
     if p.page != page || p.sub.is_some() {
         (p.page, p.sub, p.sel, p.armed) = (page, None, 0, None);
+        p.asked = None;
     }
 }
 
@@ -671,6 +768,9 @@ pub fn hover(i: usize) {
 /// Row `i` picked and pressed, stepping `dir` when it is a choice.
 pub fn pick(h: &dyn Host, i: usize, dir: i32) -> Then {
     hover(i);
+    if sub() == Some(Sub::Ask) {
+        return press_ask(h, Press::Ok);
+    }
     act(h, dir, true)
 }
 
@@ -699,7 +799,7 @@ fn item(h: &dyn Host, i: usize) -> Option<Item> {
     let p = place().clone();
     match list(h, p.page, p.sub).into_iter().nth(i)? {
         From::Item(it) => Some(it),
-        From::Cheat(_) => None,
+        From::Cheat(_) | From::Button(_) => None,
     }
 }
 
@@ -724,6 +824,22 @@ fn restart() -> Then {
     Then::Restart
 }
 
+/// Button `i` of the question pressed; the one after the last is Back.
+fn answer_ask(i: usize) {
+    let run = {
+        let p = place();
+        let answers = p.asked.as_ref().map(|a| &a.ask.answers);
+        answers.and_then(|a| a.get(i)).map(|b| b.run)
+    };
+    // Not under the lock: it may call the menu.
+    let next = run.map_or(Next::Leave, |run| run());
+    let mut p = place();
+    match (next, p.asked.as_mut()) {
+        (Next::Stay(said), Some(a)) => a.said = Some((i, said)),
+        _ => p.answered(),
+    }
+}
+
 /// Ok on the row picked (`ok`), or Left or Right on it.
 fn act(h: &dyn Host, dir: i32, ok: bool) -> Then {
     let p = place().clone();
@@ -746,6 +862,12 @@ fn act(h: &dyn Host, dir: i32, ok: bool) -> Then {
                 _ => Then::Nothing,
             };
         }
+        From::Button(_) => {
+            if ok {
+                answer_ask(v.sel);
+            }
+            return Then::Nothing;
+        }
     };
     match it.act {
         Act::Setting | Act::Game { .. } => {
@@ -765,6 +887,24 @@ fn act(h: &dyn Host, dir: i32, ok: bool) -> Then {
         Act::Open(s) if ok => {
             let mut p = place();
             (p.sel_under, p.sel, p.sub, p.armed) = (v.sel, 0, Some(s), None);
+            Then::Nothing
+        }
+        Act::Pick { of, value, ask } if ok => {
+            if !v.rows[v.sel].live || items::same(&items::value(h, of), value) {
+                return Then::Nothing;
+            }
+            let Some(ask) = ask() else {
+                items::set(h, of, value);
+                return Then::Changed;
+            };
+            let mut p = place();
+            p.asked = Some(Asked {
+                ask,
+                sub: p.sub,
+                sel: v.sel,
+                said: None,
+            });
+            (p.sub, p.sel, p.armed) = (Some(Sub::Ask), 0, None);
             Then::Nothing
         }
         Act::Run(f) if ok => {
@@ -795,8 +935,36 @@ fn act(h: &dyn Host, dir: i32, ok: bool) -> Then {
     }
 }
 
+/// A press while a question is up.
+fn press_ask(h: &dyn Host, what: Press) -> Then {
+    let n = list(h, Page::Display, Some(Sub::Ask)).len();
+    match what {
+        Press::Up => place().sel = (view(h).sel + n - 1) % n,
+        Press::Down => place().sel = (view(h).sel + 1) % n,
+        Press::Ok => return leave_alone(act(h, 1, true)),
+        Press::Back => {
+            place().answered();
+            return leave_alone(Then::Nothing);
+        }
+        _ => {}
+    }
+    Then::Nothing
+}
+
+/// `then`, but closes the menu when it was up only for the question and that is answered.
+fn leave_alone(then: Then) -> Then {
+    let mut p = place();
+    if p.sub != Some(Sub::Ask) && std::mem::take(&mut p.alone) {
+        return Then::Close;
+    }
+    then
+}
+
 /// A press.
 pub fn press(h: &dyn Host, what: Press) -> Then {
+    if sub() == Some(Sub::Ask) {
+        return press_ask(h, what);
+    }
     match what {
         Press::Up | Press::Down => {
             let v = view(h);
@@ -895,6 +1063,12 @@ fn reset_page(h: &dyn Host) -> Then {
             && items::held(h, it.key).is_none()
         {
             any |= items::set_row(h, &it, it.default);
+        }
+        if let From::Item(it) = from
+            && let Act::Pick { of, .. } = it.act
+            && let Some(own) = items::all().iter().find(|i| i.key == of)
+        {
+            any |= items::set_row(h, own, own.default);
         }
     }
     for from in list(h, page.0, page.1) {
@@ -999,6 +1173,123 @@ pub(super) mod tests {
 
     /// START in a cutscene: Back resumes, Settings goes to the pages, and the card is gone when
     /// the menu opens again.
+    fn asked() -> Option<Ask> {
+        let one = |label: &str, run| items::Answer {
+            label: label.into(),
+            run,
+        };
+        Some(Ask {
+            title: "Q".into(),
+            text: "Why".into(),
+            answers: vec![
+                one("Read", || Next::Stay("Opened".into())),
+                one("Agree", || {
+                    items::set(&crate::host_ui::Own, "UP", "b");
+                    Next::Leave
+                }),
+            ],
+        })
+    }
+
+    /// A page of a setting's values: one is taken at once, one asks first, and Back leaves all as it was.
+    #[test]
+    fn a_choice_with_a_question_counts_once_it_is_answered() {
+        let _t = turn();
+        let h = setup();
+        let pick = |key, value, ask| Item {
+            sub: "Up",
+            act: Act::Pick {
+                of: "UP",
+                value,
+                ask,
+            },
+            ..Item::setting(Page::Graphics, key, key)
+        };
+        let v = vec![
+            Item {
+                act: Act::Open(Sub::Rows("Up")),
+                default: "off",
+                choices: &[("off", "Off"), ("b", "Bee")],
+                restart: true,
+                ..Item::setting(Page::Graphics, "UP", "Up")
+            },
+            pick("pick-off", "off", || None),
+            pick("pick-b", "b", asked),
+        ];
+        items::register_with(v, None, |_| None);
+        open_at(Some(Page::Graphics));
+        let at = |h: &dyn Host| (view(h).sub, view(h).sel);
+        let values = |h: &dyn Host| -> Vec<String> {
+            let rows = view(h).rows.into_iter();
+            rows.map(|r| r.value).collect()
+        };
+        assert_eq!(
+            (values(&h), view(&h).rows[0].kind),
+            (vec!["Off".into()], Kind::Open)
+        );
+        press(&h, Press::Ok);
+        assert_eq!(values(&h), ["In use", ""]);
+        press(&h, Press::Down);
+        assert_eq!(press(&h, Press::Ok), Then::Nothing);
+        let v = view(&h);
+        assert_eq!(
+            (v.sub, v.sel, v.title.as_str(), v.help.as_str()),
+            (Some(Sub::Ask), 0, "Q", "Why")
+        );
+        let labels: Vec<_> = v.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["Read", "Agree", "Back"]);
+        assert_eq!(below(&h).unwrap().sub, Some(Sub::Rows("Up")));
+        // Reading stays, and nothing turns the page or resets under it.
+        press(&h, Press::Ok);
+        for p in [
+            Press::NextPage,
+            Press::ResetPage,
+            Press::ResetPage,
+            Press::Right,
+        ] {
+            assert_eq!(press(&h, p), Then::Nothing);
+        }
+        assert_eq!(
+            (at(&h), values(&h)[0].as_str()),
+            ((Some(Sub::Ask), 0), "Opened")
+        );
+        assert_eq!(press(&h, Press::Back), Then::Nothing);
+        assert_eq!(at(&h), (Some(Sub::Rows("Up")), 1));
+        assert!(below(&h).is_none());
+        assert_eq!(items::value(&h, "UP"), "off");
+        // Its Back button, then its yes.
+        press(&h, Press::Ok);
+        pick_row(&h, 2);
+        assert_eq!((at(&h).1, items::value(&h, "UP").as_str()), (1, "off"));
+        press(&h, Press::Ok);
+        pick_row(&h, 1);
+        assert_eq!(values(&h), ["", "In use"]);
+        assert_eq!(view(&h).waiting, 1);
+        // The one in use asks nothing, and resetting the page takes the default.
+        press(&h, Press::Ok);
+        assert_eq!(at(&h).0, Some(Sub::Rows("Up")));
+        press(&h, Press::ResetPage);
+        press(&h, Press::ResetPage);
+        assert_eq!(values(&h), ["In use", ""]);
+        // Over the game's own menu there is nothing of ours under it, and leaving it closes.
+        press(&h, Press::Ok);
+        let here = here();
+        open_at(None);
+        alone(here);
+        assert!(view(&h).sub == Some(Sub::Ask) && below(&h).is_none());
+        assert_eq!(press(&h, Press::Ok), Then::Nothing);
+        assert_eq!(press(&h, Press::Back), Then::Close);
+        // Closed any other way, it isn't there the next time.
+        press(&h, Press::Ok);
+        open_at(None);
+        assert_eq!(at(&h).0, Some(Sub::Rows("Up")));
+        go(Page::Display);
+    }
+
+    fn pick_row(h: &dyn Host, i: usize) {
+        super::pick(h, i, 1);
+    }
+
     #[test]
     fn the_cutscene_card_closes_or_goes_to_the_settings() {
         let _t = turn();

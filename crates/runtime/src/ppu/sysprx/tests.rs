@@ -1,4 +1,4 @@
-use super::{PpuContext, answer, block_size, cond, mutex};
+use super::{PpuContext, answer, cond, mutex};
 use crate::hle::guest;
 use crate::lv2::cell::{EBUSY, ETIMEDOUT, OK, ret};
 
@@ -93,28 +93,6 @@ fn an_lwcond_is_two_words_and_its_wait_keeps_the_mutex_depth() {
     assert_eq!(call(cond::signal, 1, &[COND]), 0);
     assert_eq!(call(cond::signal_all, 1, &[COND]), 0);
     assert_eq!(call(cond::destroy, 1, &[COND]), 0);
-}
-
-/// The C kept the sizes of the first 256 blocks only; later ones read as empty.
-#[test]
-fn every_memory_block_keeps_its_size() {
-    guest::reset();
-    let mut last = 0;
-    for i in 0..300u32 {
-        assert_eq!(
-            call(
-                super::allocate_memory,
-                1,
-                &[u64::from(0x10_0000 + i), 0, 0x600]
-            ),
-            0
-        );
-        let id = guest::r32(0x600);
-        assert!(id > last);
-        assert_eq!(block_size(id), 0x10_0000 + i);
-        last = id;
-    }
-    assert_eq!((block_size(0), block_size(last + 1000)), (0, 0));
 }
 
 #[test]

@@ -74,6 +74,8 @@ pub trait World {
     fn wrote(&mut self, r: &Rect);
     /// So are these bytes, by an NV0039 copy.
     fn copies(&mut self, location: u32, offset: u32, len: u32);
+    /// The bytes in this span of guest memory, or some of them, are others now.
+    fn changed(&mut self, location: u32, offset: u32, len: u32);
 }
 
 /// Guest memory for the tiled copies.
@@ -454,6 +456,13 @@ impl Engines {
         } else {
             write(w, location, at, &bytes);
         }
+        if w.draws() {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "nothing was written past it"
+            )]
+            w.changed(location, at as u32, 4);
+        }
     }
 
     fn blit(&self) -> Blit {
@@ -570,16 +579,17 @@ impl Copy {
         if (format & 0xFF > 1 || format >> 8 & 0xFF > 1) && first(&ODD, 8) {
             eprintln!("[NV0039] format 0x{format:X} copied as bytes");
         }
-        if w.draws() {
-            // Of all lines, which a negative pitch puts before the first.
-            let rest = pitch_in * i64::from(lines - 1);
-            let low = i64::from(offset_in) + rest.min(0);
-            let span = rest.abs() + i64::from(len);
-            if let (Ok(low), Ok(span)) = (u32::try_from(low), u32::try_from(span))
-                && u64::from(span) < MAX_BYTES
-            {
-                w.copies(from, low, span);
-            }
+        // Of all lines, which a negative pitch puts before the first.
+        let all = |offset: u32, pitch: i64| {
+            let rest = pitch * i64::from(lines - 1);
+            let low = u32::try_from(i64::from(offset) + rest.min(0)).ok()?;
+            let span = u32::try_from(rest.abs() + i64::from(len)).ok()?;
+            (u64::from(span) < MAX_BYTES).then_some((low, span))
+        };
+        if w.draws()
+            && let Some((low, span)) = all(offset_in, pitch_in)
+        {
+            w.copies(from, low, span);
         }
         let mut buf = Vec::new();
         let (mut at, mut out) = (i64::from(offset_in), i64::from(offset_out));
@@ -590,6 +600,11 @@ impl Copy {
             line(w, (from, src), (to, dst), len, &mut buf);
             at += pitch_in;
             out += pitch_out;
+        }
+        if w.draws()
+            && let Some((low, span)) = all(offset_out, pitch_out)
+        {
+            w.changed(to, low, span);
         }
         let n = COPIES.fetch_add(1, Relaxed).wrapping_add(1);
         if n <= 16 || n.is_power_of_two() {

@@ -92,6 +92,48 @@ pub fn alpha_test_buffered(hlsl: &str, func: u32) -> Patched {
     alpha(hlsl, func, "fp_alpha.x", true)
 }
 
+/// Discards what the user clip planes in `ops` cut away, by the distances
+/// [`crate::rsx::vp_decompile::user_clip_as_varyings`] hands over. Their inputs come after TEXCOORD8
+/// and 9, declared first when the program reads neither, so that the locations match.
+///
+/// # Errors
+///
+/// A second application, or text that is not the decompiler's.
+pub fn discard_clipped(hlsl: &str, ops: u32) -> Patched {
+    if ops == 0 {
+        return Ok(None);
+    }
+    if hlsl.contains("rsx_clip0") {
+        return Err(Unpatchable);
+    }
+    let st = hlsl.find("struct PSInput {\n").ok_or(Unpatchable)?;
+    let end = st + hlsl[st..].find("};\n").ok_or(Unpatchable)?;
+    let at_main = hlsl.find(" main(PSInput input)").ok_or(Unpatchable)?;
+    let body = at_main + hlsl[at_main..].find("{\n").ok_or(Unpatchable)? + 2;
+    if end > at_main {
+        return Err(Unpatchable);
+    }
+    let hi = ops >> 8 != 0;
+    let mut s = String::with_capacity(hlsl.len() + 256);
+    s.push_str(&hlsl[..end]);
+    if !hlsl[st..end].contains("TEXCOORD9") {
+        s.push_str("    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n");
+    }
+    s.push_str("    float4 rsx_clip0:TEXCOORD12;");
+    s.push_str(if hi {
+        " float2 rsx_clip1:TEXCOORD13;\n"
+    } else {
+        "\n"
+    });
+    s.push_str(&hlsl[end..body]);
+    s.push_str("    if (any(input.rsx_clip0 < 0.0)) discard;\n");
+    if hi {
+        s.push_str("    if (any(input.rsx_clip1 < 0.0)) discard;\n");
+    }
+    s.push_str(&hlsl[body..]);
+    Ok(Some(s))
+}
+
 /// `rsx_fp_apply_depth_bounds`: discard outside `[fp_dbounds.x, fp_dbounds.y]`, reading the
 /// stored depth from a float copy bound on `unit`.
 ///

@@ -15,6 +15,7 @@
 //! (`rsx_draw_engine_methods`), MIT, Copyright (c) 2026 Ned Heller / sp00nznet and
 //! contributors (notice in `ps3recomp/LICENSE`).
 
+use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -66,6 +67,7 @@ const M_ALPHA_FUNC_FUNC: u32 = 0x0308;
 const M_COLOR_MASK: u32 = 0x0324;
 const M_FP_ACTIVE_PROGRAM: u32 = 0x08E4;
 const M_VERTEX_TEXTURE: u32 = 0x0900;
+const M_WINDOW_OFFSET: u32 = 0x02B8;
 const M_VIEWPORT_HORIZ: u32 = 0x0A00;
 const M_VIEWPORT_VERT: u32 = 0x0A04;
 const M_VIEWPORT_TRANSLATE: u32 = 0x0A20;
@@ -142,8 +144,8 @@ pub struct Rsx {
     /// The transform constants, vec4 f32 bit patterns.
     pub constants: [[u32; 4]; NUM_CONSTANTS],
     /// Constants written since a consumer last took them, `[lo, hi)`; empty when equal.
-    pub const_dirty_lo: u32,
-    pub const_dirty_hi: u32,
+    pub const_dirty_lo: Cell<u32>,
+    pub const_dirty_hi: Cell<u32>,
     /// Per fragment texture unit: bumped when one of its registers takes a new value (the
     /// 8-word block at 0x1A00 + 0x20u, CONTROL3 at 0x1840 + 4u).
     pub tex_gen: [u32; NUM_TEXTURES],
@@ -192,7 +194,9 @@ enum Class {
     Geometry,
     /// The transform program upload window (0x0B80, 32 words).
     VpInst,
-    /// Anything with effects of its own: [`Rsx::method`].
+    /// What every draw writes, with an effect: BEGIN_END and the two draw batches.
+    Draw,
+    /// Anything else with effects of its own: [`Rsx::method`].
     Slow,
 }
 
@@ -200,8 +204,7 @@ enum Class {
 const fn class_of(m: u32) -> Class {
     match m {
         // Vertex-data constants (fold), the immediate-mode position words, the constant
-        // upload window (const_words takes its bursts), CLEAR_BUFFERS, BEGIN_END, the two
-        // draw batches, INLINE_ARRAY.
+        // upload window (const_words takes its bursts), CLEAR_BUFFERS, INLINE_ARRAY.
         0x1500..0x1600
         | 0x1880..0x1A00
         | 0x1E40..0x1E80
@@ -209,10 +212,8 @@ const fn class_of(m: u32) -> Class {
         | 0x1C0C
         | 0x1F00..0x1F80
         | M_CLEAR_BUFFERS
-        | M_VERTEX_BEGIN_END
-        | M_VB_VERTEX_BATCH
-        | M_VB_INDEX_BATCH
         | M_INLINE_ARRAY => Class::Slow,
+        M_VERTEX_BEGIN_END | M_VB_VERTEX_BATCH | M_VB_INDEX_BATCH => Class::Draw,
         M_VP_UPLOAD_INST..0x0C00 => Class::VpInst,
         // OFFSET..BORDER_COLOR of the 16 units, and their CONTROL3 words.
         M_TEX_OFFSET..0x1C00 | M_TEX_SIZE1..0x1880 => Class::Texture,
@@ -225,6 +226,12 @@ const fn class_of(m: u32) -> Class {
         | 0x1C00..0x1D00
         | M_VP_UPLOAD_FROM_ID
         | M_VP_UPLOAD_CONST_ID
+        // What a draw reads of these it reads anew: the fragment program's address, the blend
+        // constant, and GET_REPORT, which is no state of a draw. They were most of what ended runs
+        // of reusable draws.
+        | M_FP_ACTIVE_PROGRAM
+        | 0x031C
+        | 0x1800
         // SET_RENDER_ENABLE (conditional rendering on a report): nothing here reads it, and
         // A Crack in Time moves it between most draws of one material (about 30% of all
         // state changes), so it would end every run of reusable draws.
@@ -249,7 +256,7 @@ static CLASS: [Class; METHODS] = {
 const fn keeps_state(m: u32) -> bool {
     m < 0x2000
         && match CLASS[ix(m)] {
-            Class::Geometry | Class::VpInst | Class::Slow => true,
+            Class::Geometry | Class::VpInst | Class::Draw | Class::Slow => true,
             Class::Plain | Class::Texture | Class::VertexTexture => false,
         }
 }
@@ -294,7 +301,7 @@ fn diag() -> &'static Diag {
 
 /// Whether either diagnostic is on: then every word takes [`Rsx::method`].
 #[inline]
-fn diag_on() -> bool {
+pub(super) fn diag_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| diag().watch.is_some() || diag().consts.is_some())
 }
@@ -304,7 +311,7 @@ fn log_first(n: &AtomicU32, limit: u32) -> bool {
     n.fetch_add(1, Relaxed) < limit
 }
 
-/// The draw engine's C holds this struct (`rsx_dispatch.h`), and `rsx_draw_engine.c` checks the
+/// C sees this struct (`rsx_dispatch.h`), and `crates/ctests/tests/rsx_layouts.rs` checks the
 /// same numbers.
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -338,6 +345,8 @@ impl Rsx {
         // COLOR_MASK resets to all channels on, so a game-written 0 (write no colour, the
         // depth-prime passes) is told apart from never written.
         r.regs[ix(M_COLOR_MASK)] = 0x0101_0101;
+        // Colour target A: 0 would be none.
+        r.regs[ix(M_RT_ENABLE)] = 1;
         // Counter-clockwise front winding.
         r.regs[ix(M_FRONT_FACE)] = 0x0901;
         r.regs[ix(M_CLEAR_DEPTH_VALUE)] = ZSTENCIL_CLEAR_RESET;
@@ -363,7 +372,8 @@ impl Rsx {
         let flat = self.constants.as_flattened_mut();
         let n = words.len().min(flat.len());
         flat[..n].copy_from_slice(&words[..n]);
-        (self.const_dirty_lo, self.const_dirty_hi) = (0, NUM_CONSTANTS as u32);
+        self.const_dirty_lo.set(0);
+        self.const_dirty_hi.set(NUM_CONSTANTS as u32);
     }
 
     #[must_use]
@@ -599,25 +609,12 @@ impl Rsx {
                     unsafe { f(self.sink.user, self, arg) };
                 }
             }
-            M_VERTEX_BEGIN_END if arg != 0 => self.begin(arg),
-            M_VERTEX_BEGIN_END => self.end(),
+            M_VERTEX_BEGIN_END | M_VB_VERTEX_BATCH | M_VB_INDEX_BATCH => self.draw(method, arg),
             // The vertex stream travels in the FIFO: every word between BEGIN and END, kept
             // in guest byte order for the same readers a vertex array uses. Past the cap the
             // whole stream is dropped.
             M_INLINE_ARRAY => {
                 self.inline_push(&arg.to_be_bytes());
-            }
-            M_VB_VERTEX_BATCH => {
-                if let Some(f) = self.sink.draw_arrays {
-                    // SAFETY: the sink's contract.
-                    unsafe { f(self.sink.user, self, arg & 0xFF_FFFF, (arg >> 24) + 1) };
-                }
-            }
-            M_VB_INDEX_BATCH => {
-                if let Some(f) = self.sink.draw_index_array {
-                    // SAFETY: the sink's contract.
-                    unsafe { f(self.sink.user, self, arg & 0xFF_FFFF, (arg >> 24) + 1) };
-                }
             }
             M_GCM_FLIP_HEAD_0 | M_GCM_FLIP_HEAD_1 | M_GCM_DRIVER_FLIP => {
                 if let Some(f) = self.sink.flip {
@@ -626,6 +623,22 @@ impl Rsx {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The effect of a [`Class::Draw`] word. A batch has the first vertex or index in its low 24
+    /// bits, the count less one above them.
+    #[inline]
+    fn draw(&mut self, m: u32, v: u32) {
+        let batch = match m {
+            M_VERTEX_BEGIN_END if v != 0 => return self.begin(v),
+            M_VERTEX_BEGIN_END => return self.end(),
+            M_VB_INDEX_BATCH => self.sink.draw_index_array,
+            _ => self.sink.draw_arrays,
+        };
+        if let Some(f) = batch {
+            // SAFETY: the sink's contract.
+            unsafe { f(self.sink.user, self, v & 0xFF_FFFF, (v >> 24) + 1) };
         }
     }
 
@@ -648,35 +661,50 @@ impl Rsx {
         }
     }
 
-    /// BEGIN_END(0). Immediate-mode vertices are declared as float4 attributes for this one
-    /// draw, and the title's formats come back after it. An inline stream goes to the sink
-    /// before `end`, which draws what it has.
+    /// BEGIN_END(0).
     fn end(&mut self) {
         self.in_begin_end = 0;
-        let fmt = ix(M_VTXFMT);
-        let imm = self.imm_vertices != 0;
-        let mut saved = [0u32; NUM_ATTR];
-        if imm {
-            self.state_gen = self.state_gen.wrapping_add(1);
-            let mask = self.imm_attr_mask;
-            let stride = mask.count_ones() * 16;
-            saved.copy_from_slice(&self.regs[fmt..fmt + NUM_ATTR]);
-            for (a, r) in (0..).zip(&mut self.regs[fmt..fmt + NUM_ATTR]) {
-                // F32, 4 components, the stream's stride; size 0 disables the rest.
-                *r = if mask & (1 << a) != 0 {
-                    2 | (4 << 4) | (stride << 8)
-                } else {
-                    2
-                };
-            }
-            static SAID: AtomicU32 = AtomicU32::new(0);
-            if log_first(&SAID, 1) {
-                eprintln!(
-                    "[rsx-dispatch] immediate-mode primitive {}: {} vertices, attrs 0x{mask:04X}",
-                    self.current_primitive, self.imm_vertices
-                );
-            }
+        match self.imm_vertices {
+            0 => self.finish(),
+            _ => self.finish_immediate(),
         }
+    }
+
+    /// Immediate-mode vertices are declared as float4 attributes for this one draw, and the
+    /// title's formats come back after it. Out of line: most draws have none, and pay for its
+    /// frame.
+    #[inline(never)]
+    fn finish_immediate(&mut self) {
+        let fmt = ix(M_VTXFMT);
+        let mut saved = [0u32; NUM_ATTR];
+        self.state_gen = self.state_gen.wrapping_add(1);
+        let mask = self.imm_attr_mask;
+        let stride = mask.count_ones() * 16;
+        saved.copy_from_slice(&self.regs[fmt..fmt + NUM_ATTR]);
+        for (a, r) in (0..).zip(&mut self.regs[fmt..fmt + NUM_ATTR]) {
+            // F32, 4 components, the stream's stride; size 0 disables the rest.
+            *r = if mask & (1 << a) != 0 {
+                2 | (4 << 4) | (stride << 8)
+            } else {
+                2
+            };
+        }
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if log_first(&SAID, 1) {
+            eprintln!(
+                "[rsx-dispatch] immediate-mode primitive {}: {} vertices, attrs 0x{mask:04X}",
+                self.current_primitive, self.imm_vertices
+            );
+        }
+        self.finish();
+        self.regs[fmt..fmt + NUM_ATTR].copy_from_slice(&saved);
+        self.state_gen = self.state_gen.wrapping_add(1);
+        self.imm_vertices = 0;
+    }
+
+    /// An inline stream goes to the sink before `end`, which draws what it has.
+    #[inline]
+    fn finish(&mut self) {
         if self.inline_len != 0
             && let Some(f) = self.sink.inline_array
         {
@@ -687,11 +715,6 @@ impl Rsx {
         if let Some(f) = self.sink.end {
             // SAFETY: the sink's contract.
             unsafe { f(self.sink.user, self) };
-        }
-        if imm {
-            self.regs[fmt..fmt + NUM_ATTR].copy_from_slice(&saved);
-            self.state_gen = self.state_gen.wrapping_add(1);
-            self.imm_vertices = 0;
         }
     }
 
@@ -733,11 +756,14 @@ impl Rsx {
     /// Grows the constants' dirty range to cover `[lo, hi)`; an empty range takes it.
     #[inline]
     fn mark_dirty(&mut self, lo: u32, hi: u32) {
-        (self.const_dirty_lo, self.const_dirty_hi) = if self.const_dirty_lo == self.const_dirty_hi {
+        let (from, to) = (self.const_dirty_lo.get(), self.const_dirty_hi.get());
+        let (lo, hi) = if from == to {
             (lo, hi)
         } else {
-            (self.const_dirty_lo.min(lo), self.const_dirty_hi.max(hi))
+            (from.min(lo), to.max(hi))
         };
+        self.const_dirty_lo.set(lo);
+        self.const_dirty_hi.set(hi);
     }
 
     /// `RSX_CONST_LOG`: the uploads of words `[first, first + be.len())` of the window into
@@ -793,46 +819,69 @@ impl Rsx {
             }
             return;
         }
-        if !incrementing {
-            let m = method & 0x1FFC;
-            match CLASS[ix(m)] {
-                Class::Slow if m == M_INLINE_ARRAY => self.inline_words(be),
-                Class::Slow => be
-                    .iter()
-                    .for_each(|b| self.method(m, u32::from_be_bytes(*b))),
-                Class::VpInst => be
-                    .iter()
-                    .for_each(|b| self.vp_words(m, std::slice::from_ref(b))),
-                class => be
-                    .iter()
-                    .for_each(|b| self.store(ix(m), class, u32::from_be_bytes(*b))),
-            }
-            return;
+        self.words(method, be, incrementing);
+    }
+
+    /// [`Self::methods`] with the diagnostics known to be off ([`diag_on`]). Most packets are one
+    /// word, and most of those a plain store: that much is inlined, without a call.
+    #[inline(always)]
+    pub(super) fn words(&mut self, method: u32, be: &[[u8; 4]], incrementing: bool) {
+        if let [b] = be {
+            self.word(ix(method & 0x1FFC), u32::from_be_bytes(*b));
+        } else {
+            self.packet(method, be, incrementing);
         }
-        let mut i = 0;
-        while i < be.len() {
-            let (m, rest) = ((method + i as u32 * 4) & 0x1FFC, be.len() - i);
-            i += match m {
-                M_VP_UPLOAD_CONST..0x1F80 => {
-                    let first = (m - M_VP_UPLOAD_CONST) >> 2;
-                    let n = ((32 - first) as usize).min(rest);
-                    self.const_words(first, &be[i..i + n]);
-                    n
+    }
+
+    /// One word for register `i`, of the 3D class's. What every draw writes goes straight to its
+    /// effect, the rest that has one to [`Self::method`], which asks for each effect in turn.
+    #[inline(always)]
+    fn word(&mut self, i: usize, v: u32) {
+        let m = (i as u32) << 2;
+        match CLASS[i] {
+            Class::Slow | Class::VpInst => self.method(m, v),
+            Class::Draw => self.drawn(m, v),
+            class => self.store(i, class, v),
+        }
+    }
+
+    /// A [`Class::Draw`] word, counted and stored.
+    #[inline(never)]
+    fn drawn(&mut self, m: u32, v: u32) {
+        self.seen[ix(m)] = self.seen[ix(m)].wrapping_add(1);
+        self.regs[ix(m)] = v;
+        self.draw(m, v);
+    }
+
+    /// A packet of several words, the windows' bursts at once: constants, mostly after their load
+    /// pointer, and program instructions.
+    #[inline(never)]
+    fn packet(&mut self, method: u32, be: &[[u8; 4]], incrementing: bool) {
+        const CONSTANTS: usize = ix(M_VP_UPLOAD_CONST);
+        let first = ix(method & 0x1FFC);
+        let end = first + be.len();
+        match be {
+            _ if !incrementing && first == ix(M_INLINE_ARRAY) => self.inline_words(be),
+            _ if !incrementing => {
+                for b in be {
+                    self.word(first, u32::from_be_bytes(*b));
                 }
-                M_VP_UPLOAD_INST..0x0C00 => {
-                    let n = (((0x0C00 - m) >> 2) as usize).min(rest);
-                    self.vp_words(m, &be[i..i + n]);
-                    n
+            }
+            [id, words @ ..] if first + 1 == CONSTANTS && end <= CONSTANTS + 32 => {
+                self.store(first, Class::Geometry, u32::from_be_bytes(*id));
+                self.const_words(0, words);
+            }
+            _ if first >= CONSTANTS && end <= CONSTANTS + 32 => {
+                self.const_words((first - CONSTANTS) as u32, be);
+            }
+            _ if first >= ix(M_VP_UPLOAD_INST) && end <= ix(0x0C00) => {
+                self.vp_words(first, be);
+            }
+            _ => {
+                for (i, b) in (first..).zip(be) {
+                    self.word(i % METHODS, u32::from_be_bytes(*b));
                 }
-                _ => {
-                    let v = u32::from_be_bytes(be[i]);
-                    match CLASS[ix(m)] {
-                        Class::Slow => self.method(m, v),
-                        class => self.store(ix(m), class, v),
-                    }
-                    1
-                }
-            };
+            }
         }
     }
 
@@ -845,10 +894,9 @@ impl Rsx {
         self.inline_push(be.as_flattened());
     }
 
-    /// Words of the program upload window from method `m` on (all within it), with the
+    /// Words of the program upload window from register `idx0` on (all within it), with the
     /// window's bookkeeping held in locals.
-    fn vp_words(&mut self, m: u32, be: &[[u8; 4]]) {
-        let idx0 = ix(m);
+    fn vp_words(&mut self, idx0: usize, be: &[[u8; 4]]) {
         for c in &mut self.seen[idx0..idx0 + be.len()] {
             *c = c.wrapping_add(1);
         }

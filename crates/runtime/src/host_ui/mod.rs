@@ -12,14 +12,14 @@
 //! drawn.
 
 pub mod cutscene;
-mod draw;
+pub(crate) mod draw;
 pub mod event;
 pub mod game_menu;
 pub mod items;
 pub mod layout;
 pub mod menu;
 #[cfg(test)]
-mod picture;
+pub(crate) mod picture;
 pub mod script;
 pub mod sdl;
 #[cfg(test)]
@@ -58,10 +58,8 @@ unsafe extern "C" {
     /// The game's look, 0 Classic or 1 Remastered; flipping it (F4 and the Look row).
     fn aph_remaster_look() -> c_int;
     fn aph_look_key();
-    /// Read live by the SPU lanes, the present pacing and the draw engine.
-    static g_aph_spu_spin_us: AtomicI32;
+    /// Read live by the present pacing.
     static g_aph_present_pace: AtomicI32;
-    static g_aph_bloom: AtomicI32;
 }
 
 /// Hands the touch controls their setting.
@@ -256,10 +254,10 @@ fn apply_live(o: &HostOptions) {
     crate::rsx::msaa::set(o.msaa != 0);
     // SAFETY: plain ints the toolkit reads.
     unsafe {
-        g_aph_bloom.store(o.bloom, Ordering::Relaxed);
+        crate::rsx::draw::engine::scale::g_aph_bloom.store(o.bloom, Ordering::Relaxed);
         g_aph_present_pace.store(o.present_pace, Ordering::Relaxed);
-        g_aph_spu_spin_us.store(
-            crate::host_defaults::spu_spin_us(o.cpu_mode != 0),
+        crate::spu::lost::g_aph_spu_spin_us.store(
+            crate::host_defaults::spu_spin_us(o.cpu_mode != 0, crate::cpu::fast_cores()),
             Ordering::Relaxed,
         );
     }
@@ -874,12 +872,6 @@ pub extern "C" fn rsx_host_ui_capturing() -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn rsx_host_ui_modal() -> c_int {
     c_int::from(modal())
-}
-
-/// `int rsx_host_ui_visible(void)`: [`visible`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_host_ui_visible() -> c_int {
-    c_int::from(visible())
 }
 
 /// `void rsx_host_ui_on_present(void)`: [`on_present`].

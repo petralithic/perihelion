@@ -141,6 +141,40 @@ fn a_get_with_its_headers_and_a_long_body() {
     assert_eq!(cellHttpRecvResponse(id, 0, 0, 0), NOT_FOUND);
 }
 
+#[test]
+fn a_clients_headers_go_out_with_its_requests_only() {
+    use settings::*;
+    let f = start(b"http");
+    guest::write(0x400, b"Old/1\0");
+    guest::write(0x410, b"New/2\0");
+    guest::write(0x420, b"X-Game\0");
+    guest::w32(0x430, 0x420);
+    guest::w32(0x434, 0x410);
+    assert_eq!(cellHttpClientSetUserAgent(f.client, 0x400), CELL_OK);
+    assert_eq!(cellHttpClientSetUserAgent(f.client, 0x410), CELL_OK);
+    assert_eq!(cellHttpClientSetHeader(f.client, 0x430), CELL_OK);
+    assert_eq!(cellHttpClientSetHeader(f.client, 0), INVALID_PARAMETER);
+    assert_eq!(cellHttpClientSetUserAgent(99, 0x400), NOT_FOUND);
+    assert_eq!(cellHttpClientSetKeepAlive(f.client, 1), CELL_OK);
+    assert_eq!(cellHttpClientSetProxy(99, 0), NOT_FOUND);
+    let id = f.begin(b"GET");
+    let server = f.answer(0, b"HTTP/1.1 204 None\r\n\r\n".to_vec());
+    assert_eq!(cellHttpSendRequest(id, 0, 0, OUT), CELL_OK);
+    let sent = server.join().unwrap();
+    assert!(
+        sent.contains("\r\nUser-Agent: New/2\r\nX-Game: New/2\r\n"),
+        "{sent}"
+    );
+    assert!(!sent.contains("Old/1"), "{sent}");
+    assert!(cellHttpClientPollConnections(f.client, 0x440, 0) < 0);
+    assert_eq!(cellHttpClientCloseAllConnections(f.client), CELL_OK);
+    // The next client with this id starts afresh.
+    assert_eq!(cellHttpDestroyClient(f.client), CELL_OK);
+    assert_eq!(cellHttpCreateClient(0x300), CELL_OK);
+    assert_eq!(guest::r32(0x300), f.client);
+    assert!(settings::headers(f.client).is_empty());
+}
+
 /// The C passed the guest address to `send` as a host pointer.
 #[test]
 fn a_post_body_in_two_parts_on_one_connection() {

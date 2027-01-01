@@ -49,7 +49,6 @@ mod ffi;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::OnceLock;
 
@@ -873,6 +872,29 @@ pub fn decompile(ucode: &[u8], o: &Options) -> (String, i32) {
 /// distances). None when the text is not the decompiler's.
 #[must_use]
 pub fn apply_user_clip(hlsl: &str, ops: u32) -> Option<String> {
+    user_clip(
+        hlsl,
+        ops,
+        [
+            ("clipd0", "SV_ClipDistance0"),
+            ("clipd1", "SV_ClipDistance1"),
+        ],
+    )
+}
+
+/// The same distances as ordinary outputs, for a GPU without `shaderClipDistance` (many Mali): the
+/// pixel program discards by them ([`crate::rsx::fp_decompile::discard_clipped`]).
+#[must_use]
+pub fn user_clip_as_varyings(hlsl: &str, ops: u32) -> Option<String> {
+    user_clip(
+        hlsl,
+        ops,
+        [("rsx_clip0", "TEXCOORD12"), ("rsx_clip1", "TEXCOORD13")],
+    )
+}
+
+/// [`apply_user_clip`] with the outputs' names and semantics.
+fn user_clip(hlsl: &str, ops: u32, [first, second]: [(&str, &str); 2]) -> Option<String> {
     const DECL_AT: &str = "    float4 t8:TEXCOORD8; float4 t9:TEXCOORD9;\n";
     const RET_AT: &str = "    return Out;\n";
     if ops == 0 {
@@ -885,14 +907,12 @@ pub fn apply_user_clip(hlsl: &str, ops: u32) -> Option<String> {
     }
     let d = d + DECL_AT.len();
     let hi = ops >> 8 != 0;
-    let decl = format!(
-        "    float4 clipd0:SV_ClipDistance0;{}\n",
-        if hi {
-            " float2 clipd1:SV_ClipDistance1;"
-        } else {
-            ""
-        }
-    );
+    let more = if hi {
+        format!(" float2 {}:{};", second.0, second.1)
+    } else {
+        String::new()
+    };
+    let decl = format!("    float4 {}:{};{more}\n", first.0, first.1);
     let lane = |p: u32| {
         let comp = ["o[5].y", "o[5].z", "o[5].w", "o[6].y", "o[6].z", "o[6].w"][p as usize];
         match (ops >> (p * 2)) & 3 {
@@ -902,23 +922,21 @@ pub fn apply_user_clip(hlsl: &str, ops: u32) -> Option<String> {
         }
     };
     let mut body = format!(
-        "    Out.clipd0 = float4({}, {}, {}, {});\n",
+        "    Out.{} = float4({}, {}, {}, {});\n",
+        first.0,
         lane(0),
         lane(1),
         lane(2),
         lane(3)
     );
     if hi {
-        let _ = writeln!(body, "    Out.clipd1 = float2({}, {});", lane(4), lane(5));
+        let _ = writeln!(
+            body,
+            "    Out.{} = float2({}, {});",
+            second.0,
+            lane(4),
+            lane(5)
+        );
     }
     Some([&hlsl[..d], &decl, &hlsl[d..r], &body, &hlsl[r..]].concat())
-}
-
-thread_local! {
-    /// The branch base and bits the C setters give the next decompile on this thread.
-    #[allow(
-        clippy::missing_const_for_thread_local,
-        reason = "it is const; the lint misfires on Android's thread_local expansion"
-    )]
-    static BRANCH: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 }

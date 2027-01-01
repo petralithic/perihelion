@@ -34,23 +34,6 @@ pub fn texel() -> [u8; 4] {
     })
 }
 
-pub mod ffi {
-    //! The C side.
-
-    /// `void ph_eng_unbound_texel(uint8_t out[4])`: the RGBA8 texel an unbound engine unit
-    /// samples.
-    ///
-    /// # Safety
-    /// `out` is null or points to 4 writable bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ph_eng_unbound_texel(out: *mut u8) {
-        if !out.is_null() {
-            // SAFETY: the caller's contract.
-            unsafe { out.cast::<[u8; 4]>().write_unaligned(super::texel()) };
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{BLACK, MAGENTA, texel_for};
@@ -61,15 +44,5 @@ mod tests {
         assert_eq!(texel_for(Some(b"0")), BLACK);
         assert_eq!(texel_for(Some(b"")), BLACK);
         assert_eq!(texel_for(Some(b"1")), MAGENTA);
-    }
-
-    #[test]
-    fn the_ffi_writes_four_bytes() {
-        let mut out = [9u8; 4];
-        // SAFETY: four writable bytes.
-        unsafe { super::ffi::ph_eng_unbound_texel(out.as_mut_ptr()) };
-        assert_eq!(out, super::texel());
-        // SAFETY: null is allowed.
-        unsafe { super::ffi::ph_eng_unbound_texel(std::ptr::null_mut()) };
     }
 }

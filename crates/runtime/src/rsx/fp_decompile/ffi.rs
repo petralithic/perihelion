@@ -1,10 +1,6 @@
 //! The C names of [`super`] (`libs/video/rsx_fp_decompiler.h`) for the draw engine and the
-//! backends, which are still C, and the texture-state globals they set around a decompile.
-//!
-//! The globals are atomics with the C types' layout, so the C side's plain stores and the
-//! decompiler's loads meet in one place. The draw engine sets them, decompiles and clears them
-//! again; two threads doing that at once still race, as they did in C, until the engine passes
-//! them as [`super::TexState`].
+//! backends, which are still C. They translate without texture state; the draw engine's own
+//! programs pass it as [`super::TexState`].
 
 #![allow(non_upper_case_globals, reason = "the C names")]
 #![allow(
@@ -15,49 +11,16 @@
 use std::ffi::{CString, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 use super::{Options, ShadowDesc, TexState};
 
+/// Set once by the Vulkan backend: its shaders take cube units from an array of their own.
 #[unsafe(no_mangle)]
 pub static rsx_fp_cube_array_style: AtomicI32 = AtomicI32::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_shadow_mask: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_shadow_func: [AtomicU8; 16] = [const { AtomicU8::new(0) }; 16];
-#[unsafe(no_mangle)]
-pub static rsx_fp_biased_mask: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_gamma_mask: AtomicU64 = AtomicU64::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_srgb_out: AtomicI32 = AtomicI32::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_dynamic_tex: AtomicI32 = AtomicI32::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_tex3d_mask: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_layered_mask: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-pub static rsx_fp_msdf_mask: AtomicU32 = AtomicU32::new(0);
 /// Non-finite inline constants replaced by 0 ([`super::sanitize`]).
 #[unsafe(no_mangle)]
 pub static g_rsx_fp_nonfinite_constants: AtomicU64 = AtomicU64::new(0);
-
-/// The globals as they are now.
-fn tex_state() -> TexState {
-    TexState {
-        cube_array: rsx_fp_cube_array_style.load(Relaxed) != 0,
-        shadow_mask: rsx_fp_shadow_mask.load(Relaxed),
-        shadow_func: std::array::from_fn(|i| rsx_fp_shadow_func[i].load(Relaxed)),
-        biased_mask: rsx_fp_biased_mask.load(Relaxed),
-        gamma_mask: rsx_fp_gamma_mask.load(Relaxed),
-        srgb_out: rsx_fp_srgb_out.load(Relaxed) != 0,
-        dynamic: rsx_fp_dynamic_tex.load(Relaxed) != 0,
-        tex3d_mask: rsx_fp_tex3d_mask.load(Relaxed),
-        layered_mask: rsx_fp_layered_mask.load(Relaxed),
-        msdf_mask: rsx_fp_msdf_mask.load(Relaxed),
-    }
-}
 
 /// `max_bytes` at `ucode` (empty for null).
 ///
@@ -145,7 +108,10 @@ unsafe fn run(
         shadow,
         gamma,
         expand,
-        tex: tex_state(),
+        tex: TexState {
+            cube_array: rsx_fp_cube_array_style.load(Relaxed) != 0,
+            ..TexState::default()
+        },
         cap: out_size as usize,
     };
     // SAFETY: the caller's contract.

@@ -14,7 +14,7 @@ struct Tags([u64; WAYS]);
 /// # Safety
 ///
 /// All zero bytes are a valid value.
-pub unsafe trait Entry: Default {}
+pub unsafe trait Entry {}
 
 /// `SETS` is a power of two.
 pub struct Table<T, const SETS: usize> {
@@ -72,7 +72,10 @@ impl<T: Entry, const SETS: usize> Table<T, SETS> {
     }
 
     /// Empties a place.
-    pub fn take(&mut self, at: usize) -> Option<T> {
+    pub fn take(&mut self, at: usize) -> Option<T>
+    where
+        T: Default,
+    {
         let tag = std::mem::take(&mut self.tags[at / WAYS].0[at % WAYS]);
         (tag != 0).then(|| std::mem::take(&mut self.entries[at]))
     }

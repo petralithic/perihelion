@@ -250,7 +250,7 @@ pub fn ms() -> u64 {
     }
 }
 
-/// Microseconds for profiling: one origin for C and Rust, that of `ps3_ftrace.h`.
+/// Microseconds for profiling: one origin for C and Rust.
 #[must_use]
 pub fn us() -> u64 {
     #[cfg(windows)]
@@ -335,7 +335,7 @@ pub fn sleep_mark(t: Duration) -> SleepMark {
 }
 
 /// SPU lanes asleep on a lock line, and the call that wakes any whose line has changed
-/// (`spu_channels.c`, `spu_lr_kick`). A PPU thread waiting on SPU work reads the timebase in its
+/// (`spu::lost`). A PPU thread waiting on SPU work reads the timebase in its
 /// loop, so this is where it can hand a job posted by a plain store to a lane that would
 /// otherwise sleep out its timeout.
 #[allow(non_upper_case_globals, reason = "the C name")]
@@ -376,33 +376,15 @@ mod tsc {
     //! thread that reads it 7 million times a second. With an invariant TSC, which QPC itself
     //! runs on, a read is the TSC scaled by a ratio measured against QPC: calibrated over the
     //! first 50 ms, re-anchored on a QPC reading once a second over an ever longer baseline, and
-    //! never stepping back. `PS3_TB_QPC=1` reads QPC every time.
+    //! never stepping back ([`Line`]). `PS3_TB_QPC=1` reads QPC every time.
+    use super::line::{Line, Lines, Pair, closest};
     use super::{Ordering, STATE, STOPPED, TIMEBASE_HZ, guest_ticks, host, rescale};
     use std::arch::x86_64::{__cpuid, _rdtsc};
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::{Mutex, OnceLock, PoisonError};
 
-    /// timebase = `tb` + (TSC - `tsc`) * `mul` / 2^32
-    struct Anchor {
-        tsc: AtomicU64,
-        tb: AtomicU64,
-        mul: AtomicU64,
-    }
-    static ANCHORS: [Anchor; 2] = [const {
-        Anchor {
-            tsc: AtomicU64::new(0),
-            tb: AtomicU64::new(0),
-            mul: AtomicU64::new(0),
-        }
-    }; 2];
-    const NONE: usize = usize::MAX;
-    /// The anchor in use. Release when set, so its reader sees the anchor's fields; the other
-    /// one is rewritten a second later at the earliest.
-    static CURRENT: AtomicUsize = AtomicUsize::new(NONE);
-    /// The TSC at which to anchor again.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    /// The first (TSC, QPC ticks from the epoch) pair, and the lock to anchor under.
-    static BASE: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    static LINES: Lines = Lines::new();
+    /// The first measurement, and the lock to change [`LINES`] under.
+    static BASE: Mutex<Option<Pair>> = Mutex::new(None);
 
     #[inline]
     fn read_tsc() -> u64 {
@@ -410,15 +392,13 @@ mod tsc {
         unsafe { _rdtsc() }
     }
 
-    #[inline]
-    #[allow(clippy::cast_possible_truncation, reason = "decades of ticks fit")]
-    fn at(a: &Anchor, tsc: u64) -> u64 {
-        // The CPU may read the TSC before it loads which anchor to use, so another thread's new
-        // anchor can be a little ahead of this reading. Wrapped round, that was a jump of 195
-        // years; the C had it too.
-        let since = tsc.saturating_sub(a.tsc.load(Ordering::Relaxed));
-        let mul = a.mul.load(Ordering::Relaxed);
-        a.tb.load(Ordering::Relaxed) + ((u128::from(since) * u128::from(mul)) >> 32) as u64
+    /// Both clocks at once. None when this thread lost its CPU between the two in every try.
+    fn measure() -> Option<Pair> {
+        closest(|| {
+            let tsc = read_tsc();
+            let tb = rescale(guest_ticks(), host::hz(), TIMEBASE_HZ);
+            (read_tsc().saturating_sub(tsc), Pair { tsc, tb })
+        })
     }
 
     #[inline]
@@ -438,12 +418,11 @@ mod tsc {
 
     #[inline]
     fn running() -> u64 {
-        let i = CURRENT.load(Ordering::Acquire);
-        if let Some(a) = ANCHORS.get(i) {
-            let tsc = read_tsc();
-            if tsc < NEXT.load(Ordering::Relaxed) {
-                return at(a, tsc);
-            }
+        let look = LINES.look(read_tsc);
+        if let Some(line) = look.line
+            && !look.due
+        {
+            return line.at(look.tsc);
         }
         anchor()
     }
@@ -453,7 +432,7 @@ mod tsc {
     pub fn restart(run: impl FnOnce()) {
         let mut base = BASE.lock().unwrap_or_else(PoisonError::into_inner);
         *base = None;
-        CURRENT.store(NONE, Ordering::Release);
+        LINES.forget();
         run();
     }
 
@@ -467,51 +446,48 @@ mod tsc {
     }
 
     #[cold]
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "ratios near 1 and one second"
-    )]
     fn anchor() -> u64 {
         let before = STATE.load(Ordering::Acquire);
-        let qpc = guest_ticks();
-        let tsc = read_tsc();
-        let hz = host::hz();
-        let tb = rescale(qpc, hz, TIMEBASE_HZ);
+        let tb = rescale(guest_ticks(), host::hz(), TIMEBASE_HZ);
         if !usable() {
             return tb;
         }
-        let current = CURRENT.load(Ordering::Acquire);
-        let estimate = ANCHORS.get(current).map(|a| at(a, tsc));
+        let look = LINES.look(read_tsc);
+        let estimate = look.line.map(|l| l.at(look.tsc));
         // Another thread is at it.
         let Ok(mut base) = BASE.try_lock() else {
             return estimate.unwrap_or(tb);
         };
-        // Stopped, or started again since the readings above: they are no pair to measure by.
+        // Another thread was, since the line was read: that one is as old as can be.
+        if LINES.count() != look.count {
+            return estimate.unwrap_or(tb);
+        }
+        if base.is_some_and(|b| tb.saturating_sub(b.tb) < TIMEBASE_HZ / 20) {
+            return tb;
+        }
+        // QPC serves on, or the line before, until a reading is good.
+        let Some(now) = measure() else {
+            return estimate.unwrap_or(tb);
+        };
+        // Stopped, or started again since the readings above: they are no pair to measure by, and
+        // the caller reads again.
         if before >= STOPPED || STATE.load(Ordering::Acquire) != before {
             return tb;
         }
-        let Some((tsc0, qpc0)) = *base else {
-            *base = Some((tsc, qpc));
+        let Some(first) = *base else {
+            *base = Some(now);
             return tb;
         };
-        let (dq, dt) = (qpc.saturating_sub(qpc0), tsc.saturating_sub(tsc0));
-        if dq < hz / 20 || dt == 0 {
-            return tb;
-        }
-        let now = estimate.map_or(tb, |e| e.max(tb));
-        let mul = (u128::from(tb - rescale(qpc0, hz, TIMEBASE_HZ)) << 32) / u128::from(dt);
-        let next = usize::from(current == 0);
-        let a = &ANCHORS[next];
-        a.tsc.store(tsc, Ordering::Relaxed);
-        a.tb.store(now, Ordering::Relaxed);
-        a.mul.store(mul as u64, Ordering::Relaxed);
-        let second = u128::from(dt) * u128::from(hz) / u128::from(dq);
-        NEXT.store(tsc + second as u64, Ordering::Relaxed);
-        CURRENT.store(next, Ordering::Release);
-        now
+        let Some((new, second)) = Line::next(look.line, first, now) else {
+            return estimate.unwrap_or(tb);
+        };
+        LINES.publish(new, new.tsc + second);
+        new.tb
     }
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod line;
 pub mod named;
 
 pub mod ffi {

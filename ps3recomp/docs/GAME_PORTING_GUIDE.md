@@ -553,8 +553,8 @@ configure time when `PORT_SPU_INPUTS` lists the files to scan
 [SPU_LIFTER.md](SPU_LIFTER.md).
 
 **Workload registration.** The generated `spu_workloads.c` calls
-`spu_workload_register` (or `spu_workload_register_img`, which also binds the
-image's indirect-branch table id) from `runtime/spu/spu_workload.c`, keyed by a
+`spu_workload_register_img` (`crates/runtime/src/spu/images.rs`) with each image's
+entry function and indirect-branch table id, keyed by a
 fingerprint of the image's bytes. cellSpurs looks the image the game passes in
 up by that fingerprint, so a table generated from a different release of the
 game never matches.
@@ -563,7 +563,9 @@ game never matches.
 separate ELFs, so `ps3-tools extract-spu-images` does not find them. Depending on the
 title they sit in the PPU binary's data, in the title's data files, or exist only at run time: `SPU_DUMP_MISS=<dir>` writes every SPU
 image the runtime does not recognise to a file, one per fingerprint
-(`runtime/spu/spu_workload.c`). Wrap each raw
+(`crates/runtime/src/spu/images.rs`). `ps3-tools lift-jobmods EBOOT.ELF --out DIR`
+finds the ones in Insomniac's program data by their header, lifts them and writes
+`jobmods_register.c`, whose function the port calls at start. For others, wrap each raw
 `.bin` file with `ps3-tools wrap-spu-elf`, lift it with `ps3-tools spu-lifter` and register its
 functions from the port. Job modules are keyed differently from ELF images: each
 registers its lifted functions under its own image id and the module's first 16
@@ -577,7 +579,7 @@ changing the lifter: sources from an older lifter still compile and link, but
 can disagree with the current runtime.
 
 **Code that is not lifted.** SPU code with no lifted entry runs in the SPU
-interpreter (`runtime/spu/spu_interp.c`), and a branch from interpreted code
+interpreter (`crates/runtime/src/spu/interp`), and a branch from interpreted code
 to a lifted entry resumes the lifted code; see
 [SPU_INTERPRETER_LIFTED_HANDOFF.md](SPU_INTERPRETER_LIFTED_HANDOFF.md). To see
 what still runs interpreted, set `SPU_INTERP_STATS=<seconds>`: the interpreter

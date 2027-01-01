@@ -21,7 +21,7 @@ const LS_MASK: u32 = 0x3_FFFF;
 const PM_SELECT_WORKLOAD: u32 = 0x9D0;
 
 #[cfg(not(test))]
-unsafe extern "C" {
+unsafe extern "C-unwind" {
     fn spu_indirect_branch(ctx: *mut SpuCtx);
     fn spu_irq_regs_maybe_restore(ctx: *mut SpuCtx) -> c_int;
 }
@@ -76,7 +76,7 @@ fn select_workload(ctx: &mut SpuCtx) {
 /// # Safety
 /// `ctx` is the calling SPU thread's live context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spu_call_indirect(ctx: *mut SpuCtx) {
+pub unsafe extern "C-unwind" fn spu_call_indirect(ctx: *mut SpuCtx) {
     // SAFETY: the caller's.
     let c = unsafe { &mut *ctx };
     if c.policy_mode != 0 && c.pc & LS_MASK == PM_SELECT_WORKLOAD {
@@ -101,7 +101,7 @@ mod tests {
         static RESOLVED: Cell<u32> = const { Cell::new(0) };
     }
 
-    pub unsafe extern "C" fn spu_indirect_branch(_: *mut SpuCtx) {
+    pub unsafe extern "C-unwind" fn spu_indirect_branch(_: *mut SpuCtx) {
         RESOLVED.with(|r| r.set(r.get() + 1));
     }
     pub unsafe extern "C" fn spu_irq_regs_maybe_restore(_: *mut SpuCtx) -> c_int {

@@ -54,10 +54,8 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
  * stubbed to zero unless rsx_vp_decompile_ex receives a bound-unit mask. */
 int rsx_vp_decompile(const u8* ucode, u32 max_bytes, char* out, u32 out_size);
 
-/* SET_TRANSFORM_BRANCH_BITS for the next program decompiled on this thread. BRB and CLB
- * branch on one of these bits; the decompiler bakes the outcome in, so a
- * program that rsx_vp_uses_branch_bits() must be keyed on them too. */
-void rsx_vp_set_branch_bits(u32 bits);
+/* Whether a BRB or CLB branches on SET_TRANSFORM_BRANCH_BITS: the decompiler bakes the
+ * outcome in, so such a program must be keyed on the bits too. */
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes);
 
 /* Bit N in vtex_mask declares NV40 2D vertex-texture unit N at t(16+N),

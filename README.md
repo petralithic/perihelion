@@ -26,4 +26,4 @@ It's general-purpose. Any game can build on it, and [Aphelion](https://github.co
 
 ## License
 
-GNU GPL, version 3 or later. See [LICENSE](LICENSE). Code from other projects keeps its own notice and is listed in [CREDITS.md](CREDITS.md). Contributors sign the [Contributor License Agreement](CLA.md) once; see [CONTRIBUTING.md](CONTRIBUTING.md).
+GNU GPL, version 3 or later, with a permission to combine it with the graphics makers' upscaling libraries. See [LICENSE](LICENSE) and [LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md). Code from other projects keeps its own notice and is listed in [CREDITS.md](CREDITS.md). Contributors sign the [Contributor License Agreement](CLA.md) once; see [CONTRIBUTING.md](CONTRIBUTING.md).

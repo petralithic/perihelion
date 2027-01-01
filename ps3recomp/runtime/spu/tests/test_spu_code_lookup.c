@@ -1,4 +1,4 @@
-/* Which lifted code runs at an address, and the driver around it (spu_channels.c): streamed and
+/* Which lifted code runs at an address, and the driver around it (spu::code): streamed and
  * relocated code, overlays, tasks, the lookup caches, the interpreter's way back into lifted code,
  * stack resets, returns through any register, and short DMA lists. */
 #include "spu_context.h"
@@ -15,9 +15,6 @@
 
 #define GUEST_SIZE 0x00100000u
 uint8_t* vm_base;
-uint32_t g_barrier_sync_watch;
-unsigned long long ps3_ms_now(void) { return 0; }
-void vm_write16(uint64_t a, uint16_t v) { (void)a; (void)v; abort(); }
 void spu_wrch(spu_context*, uint32_t, u128);
 void spu_overlay_register_region(uint32_t, uint32_t, int);
 void spu_overlay_register_region_reloc(uint32_t, uint32_t, uint32_t, int);
@@ -25,7 +22,7 @@ void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
 void spu_overlay_register_source(uint32_t, int);
 void spu_overlay_register_sig(const uint8_t sig[16], int);
 
-/* The lifted-code registry (spu_channels.c), which the test registers into. */
+/* The lifted-code registry (spu::code), which the test registers into. */
 typedef void (*test_spu_fn)(spu_context*);
 void spu_begin_image(int image_id);
 void spu_register_function(uint32_t addr, test_spu_fn fn);
@@ -91,7 +88,7 @@ static void test_smc_branch_hints(void)
           "the il after the hints ran (a hint left as UNKNOWN is the branch-to-0 bug)");
     check(ctx->pc == TARGET, "the indirect branch past the hints was reached");
 
-    g_spu_trampoline_fn = 0;                          /* don't leak the pending transfer */
+    SPU_TRAMP_OF(ctx) = 0;                          /* don't leak the pending transfer */
     free(ctx);
 }
 
@@ -119,7 +116,7 @@ static void test_smc_xori(void)
     check(alias_ok, "SMC xori applies to all lanes with rt == ra");
     check(signed_ok, "SMC xori sign-extends its 10-bit immediate");
     check(ctx->pc == target, "SMC xori continues to the following branch");
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     free(ctx);
 }
 
@@ -193,7 +190,7 @@ static void test_resident_code_regions(void)
     check(spu_lifted_lookup(ctx, a) == code_stale, "an overwritten buffer falls back to the base image");
     ctx->pc = b; spu_indirect_branch(ctx);
     check(ctx->gpr[3]._u32[0] == 82, "overwriting one buffer preserves the other");
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     free(ctx);
 }
 
@@ -244,7 +241,7 @@ static void test_verified_resident_code_regions(void)
     memcpy(ctx->ls + base + 0x1000, code, sizeof code);
     spu_overlay_note_get(ctx, ea, ctx->ls + base + 0x1000, 0x200);
     check(!ctx->resident_code[0].image_id, "a load at another LS address is not resident");
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     free(ctx);
 }
 
@@ -270,7 +267,7 @@ static void test_registry_lookup_memo(void)
     ctx->image_id = 92;
     check(spu_lifted_lookup(ctx, a) == code_b, "memo entries are keyed by image");
 
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     free(ctx);
 }
 
@@ -299,16 +296,16 @@ static void test_resident_interpreter_rejoin(void)
     check(spu_lifted_lookup(c, a) == rejoin_primary, "no resident identity preserves primary rejoin");
     c->resident_ovl = 92;
     check(spu_lifted_lookup(c, a) == rejoin_overlay, "overlay rejoin wins over same-LSA primary");
-    c->gpr[7]._u32[0] = 0; spu_dispatch(c, a);
-    check(c->gpr[7]._u32[0] == 22, "dispatcher actually executes resident overlay");
+    c->gpr[7]._u32[0] = 0; spu_lifted_lookup(c, a)(c);
+    check(c->gpr[7]._u32[0] == 22, "lookup actually executes resident overlay");
     c->resident_task = 93;
     check(spu_lifted_lookup(c, a) == rejoin_task, "task rejoin wins over overlay and primary");
     check(spu_lifted_lookup(c, hole) == rejoin_overlay, "task registry hole falls through to overlay");
     spu_overlay_register_region(0x810000, 0x100, 94);
     spu_overlay_note_get(c, 0x810000, c->ls + a, 16);
     check(spu_lifted_lookup(c, a) == rejoin_region, "resident code rejoin wins all identities");
-    c->gpr[7]._u32[0] = 0; spu_dispatch(c, a);
-    check(c->gpr[7]._u32[0] == 44, "dispatcher actually executes authoritative resident code");
+    c->gpr[7]._u32[0] = 0; spu_lifted_lookup(c, a)(c);
+    check(c->gpr[7]._u32[0] == 44, "lookup actually executes authoritative resident code");
     check(spu_lifted_lookup(c, hole) == rejoin_primary, "a module inside the region runs the task's own lift");
     const uint32_t bare = a + 8;
     check(spu_lifted_lookup(c, bare) == NULL, "code nobody lifted stays unlifted");
@@ -333,7 +330,6 @@ static void test_resident_interpreter_rejoin(void)
     c->resident_ovl = 0;
     check(spu_lifted_lookup(c, a) == rejoin_primary, "cleared resident identities expose primary");
     check(spu_lifted_lookup(c, 0x19000) == NULL, "all registry misses stay unlifted");
-    g_spu_trampoline_fn = 0;
     free(c);
 }
 
@@ -421,7 +417,7 @@ static void test_lle_taskset_syscall(void)
     ctx->gpr[3]._u32[0] = 3;
     ctx->pc = 0xA70; spu_indirect_branch(ctx);
     check(ctx->gpr[3]._u32[0] == 0, "synthetic HLE taskset retains syscall emulation");
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     free(ctx);
 }
 
@@ -447,7 +443,7 @@ static void test_taskset_resume_identity(void)
     ctx->ls[0x2795] = 0x60;
     ctx->pc = 0x7BD4; spu_indirect_branch(ctx);
     check(ctx->gpr[3]._u32[0] == 82, "resuming another ELF switches ownership of the same PC");
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     free(ctx);
 }
 
@@ -478,8 +474,8 @@ static void direct_reset(spu_context* ctx)
 {
     ctx->host_depth = 3;
     ctx->pc = 0x838;
-    g_spu_trampoline_fn = reset_target;
-    SPU_DRAIN(ctx);
+    SPU_TRAMP_OF(ctx) = reset_target;
+    spu_drain_all(ctx);
     stale_caller_ran = 1;
 }
 static void test_guest_stack_reset(void)
@@ -549,12 +545,12 @@ static void test_alternate_link_return(void)
     ctx->gpr[0]._u32[0] = 0x888; /* callee used r0 for a nested call */
     ctx->gpr[1]._u32[0] = 0x2c00;
     ctx->pc = 0x900; /* bi r7, with r7 holding the caller's saved link */
-    g_spu_trampoline_fn = spu_indirect_branch;
+    SPU_TRAMP_OF(ctx) = spu_indirect_branch;
     duplicate_continuation = 0;
     spu_drain_call(ctx, 0x900);
     check(!duplicate_continuation && ctx->gpr[1]._u32[0] == 0x2c00,
           "alternate-register return does not execute the caller inside the callee");
-    check(!g_spu_trampoline_fn, "alternate return leaves no pending continuation");
+    check(!SPU_TRAMP_OF(ctx), "alternate return leaves no pending continuation");
     ctx->policy_mode = 1;
     ctx->ls[0x27C6] = 0x0a; ctx->ls[0x27C7] = 0x70;
     ctx->gpr[0]._u32[0] = 0x900; ctx->gpr[3]._u32[0] = 3;
@@ -573,24 +569,23 @@ static void test_alternate_link_return(void)
  * and confirm the entries above it survive and are found, so a too-small
  * registry can never return as that silent, mislabelled failure.
  *
- * Runs last: its filler entries use their own image id and a key range clear of the
- * others', so they cannot shadow anything the checks above relied on. */
+ * Runs last. Its filler entries fill two images of their own, a function at every word. */
 static void test_registry_capacity(void)
 {
     const uint32_t OLD_CAP = 65536u;             /* the cap this fix raised */
     const uint32_t N       = OLD_CAP + 4096u;    /* comfortably past it */
-    const uint32_t BASE    = 0x00080000u;        /* unique keys, clear of LS and IMG_ENTRY */
-    const int      IMG     = 77;                 /* its own image id */
+    const int      IMG     = 7077;               /* and the next one */
 
-    spu_begin_image(IMG);
-    for (uint32_t i = 0; i < N; i++)
-        spu_register_function(BASE + i * 4u, code_a);
+    for (uint32_t i = 0; i < N; i++) {
+        if (i % OLD_CAP == 0) spu_begin_image(IMG + (int)(i / OLD_CAP));
+        spu_register_function(i % OLD_CAP * 4u, code_a);
+    }
 
-    check(spu_lookup(BASE + 100u * 4u, IMG) == code_a,
+    check(spu_lookup(100u * 4u, IMG) == code_a,
           "an early registry entry is found");
-    check(spu_lookup(BASE + OLD_CAP * 4u, IMG) == code_a,
+    check(spu_lookup(0, IMG + 1) == code_a,
           "an entry at the old 65536 cap is retained (it used to be dropped)");
-    check(spu_lookup(BASE + (N - 1u) * 4u, IMG) == code_a,
+    check(spu_lookup(4095u * 4u, IMG + 1) == code_a,
           "the last entry, well past the old cap, is retained");
 }
 
@@ -657,23 +652,24 @@ static void test_nonzero_link_return(void)
 {
     spu_context* ctx = (spu_context*)calloc(1, sizeof *ctx);
     if (!ctx) { check(0, "allocate non-r0 return context"); return; }
+    spu_context_init(ctx, 0);
     spu_begin_image(90); spu_begin_image(0);
     ctx->image_id = 90; ctx->host_depth = 1;
     ctx->gpr[7]._u32[0] = 0x900;  /* the link the caller planted with brsl $r7 */
     ctx->gpr[0]._u32[0] = 0x888;  /* r0 holds an unrelated nested-call link */
     ctx->pc = 0x400;
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     callee_returns_via_r7(ctx);
     spu_drain_call(ctx, 0x900);
     check(ctx->pc == 0x900, "SPU_RET_REG publishes the link register it returns through");
-    check(!g_spu_trampoline_fn, "non-r0 link return leaves no pending continuation");
+    check(!SPU_TRAMP_OF(ctx), "non-r0 link return leaves no pending continuation");
     check(ctx->status != SPU_STATUS_STOPPED_BY_HALT,
           "spu_drain_call accepts the non-r0 return at its return address");
 
     /* Negative control: the old lowering. r0 is not the return register, so
      * the drain's return-address check cannot match and it restarts dispatch. */
     ctx->host_depth = 1; ctx->status = 0; ctx->pc = 0x400;
-    g_spu_trampoline_fn = 0;
+    SPU_TRAMP_OF(ctx) = 0;
     callee_returns_via_r0(ctx);
     spu_drain_call(ctx, 0x900);
     check(ctx->pc == 0x888, "SPU_RET publishes r0 (the defect the macro fixes)");

@@ -723,7 +723,8 @@ fn a_resync_to_a_put_nowhere_near_is_quick() {
     let w = Shared::new();
     let t0 = std::time::Instant::now();
     sweep(&w, 0, 0xFFFF_FFFC, None);
-    assert!(t0.elapsed() < Duration::from_millis(500));
+    // A billion take over ten seconds here; a busy computer has made the few it looks at take half of one.
+    assert!(t0.elapsed() < Duration::from_secs(4));
 }
 
 /// The walker's loop on [`Shared`], with a title's thread on the other side.

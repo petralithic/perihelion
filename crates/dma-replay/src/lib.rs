@@ -9,10 +9,12 @@
 //! returned in the game. [`Replay::pass`] issues the same stream with only what steers the path
 //! put in place (a list command's list, a lost reservation where the game lost it), for timing.
 
-use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use perihelion_runtime::spu::dma_rec::{self, F_NOCHECK, F_SKIP, Kind, Mfc, Op, W_LS, W_MEM, ch};
+use perihelion_runtime::spu::io::{Quad, spu_rdch, spu_wrch};
+use perihelion_runtime::spu::mfc::{SpuCtx as Ctx, direct};
+use perihelion_runtime::spu::private;
 
 // ---------------------------------------------------------------------------------------------
 // What the SPU runtime links against outside runtime/spu: the guest space and quiet stand-ins.
@@ -31,12 +33,9 @@ globals! {
     /// `vm_base`: the guest space ([`Guest`] maps it).
     vm_base: *mut u8 = null_mut();
     g_barrier_sync_watch: u32 = 0;
-    g_spu_image_ls_start: u32 = 0;
-    g_spu_image_span: u32 = 0;
-    g_spu_image_src_ea: u32 = 0;
 }
 
-/// `vm_write16` (the game's is in `ppu_loader.cpp`): a big-endian guest halfword. SPURS event
+/// `vm_write16` (the game's is in `ppu/memory.rs`): a big-endian guest halfword. SPURS event
 /// flags, which SPU code sets through the runtime, store with it.
 ///
 /// # Safety
@@ -52,43 +51,11 @@ pub unsafe extern "C" fn vm_write16(a: u64, v: u16) {
     }
 }
 
-/// The SPU runtime's 16-byte register value (`u128` in ps3types.h), passed as two words.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub union U128 {
-    pub w: [u32; 4],
-    pub d: [u64; 2],
-}
-
-#[repr(C)]
-pub struct Ctx {
-    _p: [u8; 0],
-}
-
 unsafe extern "C" {
-    fn spu_wrch(ctx: *mut Ctx, channel: u32, value: U128);
-    fn spu_rdch(ctx: *mut Ctx, channel: u32) -> U128;
-    fn spu_private_size() -> usize;
-    fn spu_private_ls(ctx: *mut Ctx) -> *mut u8;
-    fn spu_private_init(ctx: *mut Ctx, src: *const Ctx, ov: *const c_void, user: *mut c_void);
     fn spu_lockline_lock();
     fn spu_lockline_unlock();
     fn spu_coh_notify_write(ea: u32);
-    fn spu_mfc_release(ctx: *mut Ctx);
     fn spu_coh_unregister(ctx: *mut Ctx);
-}
-
-/// The MFC engine (Rust, `perihelion_runtime::spu::mfc`), which the C channel code calls by
-/// name: named here so the link keeps it, as the game's does.
-#[must_use]
-pub fn keep() -> [*const (); 4] {
-    use perihelion_runtime::spu::mfc;
-    [
-        mfc::mfc_submit as *const (),
-        mfc::mfc_list_stall_ack as *const (),
-        mfc::mfc_engine_init as *const (),
-        mfc::spu_mfc_read_list_stall_stat as *const (),
-    ]
 }
 
 const LS_SIZE: usize = 0x4_0000;
@@ -146,41 +113,39 @@ struct Spu {
 
 impl Spu {
     fn new() -> Self {
-        // SAFETY: a size query.
-        let size = unsafe { spu_private_size() };
-        let layout = std::alloc::Layout::from_size_align(size, 128).unwrap();
-        // SAFETY: non-zero size; spu_private_init fills it.
+        let layout = std::alloc::Layout::new::<Ctx>().align_to(128).unwrap();
+        // SAFETY: non-zero size; `fresh` fills it.
+        #[allow(clippy::cast_ptr_alignment, reason = "the layout has it")]
         let ctx = unsafe { std::alloc::alloc(layout) }.cast::<Ctx>();
         assert!(!ctx.is_null());
-        // SAFETY: a fresh context with no channel override: the runtime's own MFC path.
-        unsafe { spu_private_init(ctx, std::ptr::null(), std::ptr::null(), null_mut()) };
+        // SAFETY: just allocated.
+        unsafe { private::fresh(ctx) };
         Self { ctx, layout }
     }
 
     #[allow(clippy::mut_from_ref)] // the context's local store, written by the runtime too
     fn ls(&self) -> &mut [u8] {
         // SAFETY: the context's own local store.
-        unsafe { std::slice::from_raw_parts_mut(spu_private_ls(self.ctx), LS_SIZE) }
+        unsafe { std::slice::from_raw_parts_mut((*self.ctx).ls, LS_SIZE) }
     }
 
     #[inline]
     fn wr(&self, channel: u32, v: u32) {
         // SAFETY: a live context, used by this thread only.
-        unsafe { spu_wrch(self.ctx, channel, U128 { w: [v, 0, 0, 0] }) }
+        unsafe { spu_wrch(self.ctx, channel, Quad([v, 0, 0, 0])) }
     }
 
     #[inline]
     fn rd(&self, channel: u32) -> u32 {
         // SAFETY: as wr.
-        unsafe { spu_rdch(self.ctx, channel).w[0] }
+        unsafe { spu_rdch(self.ctx, channel).0[0] }
     }
 }
 
 impl Drop for Spu {
     fn drop(&mut self) {
-        // SAFETY: the context is done; its engine goes back, then its memory.
+        // SAFETY: the context is done.
         unsafe {
-            spu_mfc_release(self.ctx);
             spu_coh_unregister(self.ctx);
             std::alloc::dealloc(self.ctx.cast(), self.layout);
         }
@@ -227,6 +192,8 @@ pub enum Filter {
     All,
     /// Plain GET and PUT.
     Plain,
+    /// The same commands as a native job gives them ([`direct`]).
+    Direct,
     /// GET and PUT lists.
     List,
     /// The lock-line commands and the atomic status reads.
@@ -243,7 +210,7 @@ impl Filter {
         match op {
             _ if self == Self::All => true,
             Op::Cmd { mfc, .. } => match dma_rec::kind(mfc.cmd) {
-                Kind::Get | Kind::Put => self == Self::Plain,
+                Kind::Get | Kind::Put => matches!(self, Self::Plain | Self::Direct),
                 Kind::GetList | Kind::PutList => self == Self::List,
                 k => k.lock_line() && self == Self::Atomic,
             },
@@ -256,6 +223,7 @@ impl Filter {
 pub struct Replay {
     pub thread: String,
     steps: Vec<Step>,
+    direct: bool,
     slots: usize,
     /// Commands issued per pass.
     pub commands: usize,
@@ -407,6 +375,7 @@ impl Replay {
         Some(Self {
             thread,
             steps,
+            direct: filter == Filter::Direct,
             slots,
             commands,
             bytes,
@@ -441,7 +410,7 @@ impl Replay {
                     if *lose {
                         lose_reservation(*eal);
                     }
-                    issue(spu, s);
+                    self.issue(spu, s);
                     r.commands += 1;
                     if *check {
                         r.checked += 1;
@@ -466,7 +435,7 @@ impl Replay {
                     ..
                 } => {
                     r.reads += 1;
-                    let got = read(&spus[*slot], s);
+                    let got = self.read(&spus[*slot], s);
                     r.digest = mix(r.digest, u64::from(got) | u64::from(*channel) << 32);
                     if got != *value {
                         r.reads_differ += 1;
@@ -511,12 +480,12 @@ impl Replay {
                         lose_reservation(*eal);
                     }
                     if issue_cmds {
-                        issue(spu, s);
+                        self.issue(spu, s);
                     }
                 }
                 Step::Read { slot, .. } => {
                     if issue_cmds {
-                        std::hint::black_box(read(&cx.0[*slot], s));
+                        std::hint::black_box(self.read(&cx.0[*slot], s));
                     }
                 }
                 Step::Write { slot, .. } => {
@@ -526,6 +495,34 @@ impl Replay {
                 }
             }
         }
+    }
+}
+
+impl Replay {
+    /// A command by this replay's path: the direct one leaves to the channels what it doesn't take.
+    #[inline]
+    fn issue(&self, spu: &Spu, s: &Step) {
+        if let Step::Cmd { cmd, lsa, eal, size, tag, .. } = *s
+            && self.direct
+            // SAFETY: a live context, used by this thread only.
+            && unsafe { direct::transfer(spu.ctx, lsa, eal, size, tag, cmd) }
+        {
+            return;
+        }
+        issue(spu, s);
+    }
+
+    #[inline]
+    fn read(&self, spu: &Spu, s: &Step) -> u32 {
+        if let Step::Read { channel: ch::RD_TAG_STAT, tag_mask, .. } = *s
+            && self.direct
+            // SAFETY: as in `issue`.
+            && unsafe { direct::wait_all(spu.ctx, tag_mask) }
+        {
+            // SAFETY: as above.
+            return unsafe { (*spu.ctx).mfc_tag_status };
+        }
+        read(spu, s)
     }
 }
 

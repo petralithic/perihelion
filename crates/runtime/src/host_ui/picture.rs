@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::items::{self, Act, Item, Page, Sub};
 use super::{OPEN, draw, layout, menu, text};
 use crate::host_draw::{Draw, Vtx};
-use crate::host_font::{Font, Glyph, ph_font_build};
+use crate::host_font::Font;
 
 /// An RGB picture.
 pub struct Picture {
@@ -22,7 +22,7 @@ pub struct Picture {
 }
 
 impl Picture {
-    fn flat(w: usize, h: usize, c: [u8; 3]) -> Self {
+    pub fn flat(w: usize, h: usize, c: [u8; 3]) -> Self {
         Self {
             w,
             h,
@@ -167,18 +167,8 @@ impl Picture {
 
 /// An empty font, its letters made at `px`.
 pub fn font(px: i32) -> Font {
-    let mut f = Font {
-        px: 0,
-        line_h: 0,
-        ascent: 0,
-        atlas_w: 0,
-        atlas_h: 0,
-        pixels: std::ptr::null_mut(),
-        g: [Glyph::default(); 96],
-        gen_: 0,
-    };
-    // SAFETY: a valid, empty font.
-    unsafe { ph_font_build(&raw mut f, px) };
+    let mut f = Font::default();
+    f.fit(px);
     // Tests make many: no two alike.
     static GEN: AtomicU32 = AtomicU32::new(1);
     f.gen_ = GEN.fetch_add(1000, Ordering::Relaxed);
@@ -196,6 +186,16 @@ pub fn font(px: i32) -> Font {
 pub fn overlay(under: &mut Picture, f: &mut Font, touch: bool) {
     let screen = (under.w as f32, under.h as f32);
     text::install(f, draw::letter_size(screen, touch));
+    paint(under, f, |d| draw::menu(d, screen, touch));
+}
+
+/// What `build` draws, over `under`, its letters in `f`.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "a screen's size"
+)]
+pub fn paint(under: &mut Picture, f: &Font, build: impl FnOnce(&mut Draw<'_>)) {
     let (aw, ah) = layout::atlas_size(f);
     let (aw, ah) = (aw as usize, ah as usize);
     let mut v = vec![Vtx::default(); 98_304];
@@ -207,24 +207,22 @@ pub fn overlay(under: &mut Picture, f: &mut Font, touch: bool) {
             aw: aw as f32,
             ah: ah as f32,
         };
-        draw::menu(&mut d, screen, touch);
+        build(&mut d);
         d.n
     };
     assert!(n > 0 && n + 3 < v.len(), "{n} vertices: none, or too many");
     // The letters on top of the atlas; the sheet's pictures below them stay empty here.
     let mut atlas = vec![0u8; aw * ah];
     let (fw, fh) = (f.atlas_w as usize, f.atlas_h as usize);
-    // SAFETY: the font's own pixels.
-    let px = unsafe { std::slice::from_raw_parts(f.pixels, fw * fh) };
     for y in 0..fh {
-        atlas[y * aw..y * aw + fw].copy_from_slice(&px[y * fw..][..fw]);
+        atlas[y * aw..y * aw + fw].copy_from_slice(&f.pixels[y * fw..][..fw]);
     }
     under.draw(&v[..n], &atlas, aw, ah);
 }
 
 /// Rows as a game's table writes them down for this tool, one a line, tabs between:
 /// page, sub, key, label, help, default, `value=label|...`, flags (`bar`, `restart`,
-/// `open:<sub>`, `do`, `note`, `game:<value>`), `when` as `key=value`, and
+/// `open:<sub>`, `pick:<setting>=<value>`, `do`, `note`, `game:<value>`), `when` as `key=value`, and
 /// `value:key=value,...|...` for a bundle.
 fn read_rows(text: &str) -> Vec<Item> {
     fn own(s: &str) -> &'static str {
@@ -278,6 +276,15 @@ fn read_rows(text: &str) -> Vec<Item> {
                         };
                     }
                     _ => {
+                        if let Some((of, value)) =
+                            f.strip_prefix("pick:").and_then(|p| p.split_once('='))
+                        {
+                            it.act = Act::Pick {
+                                of: own(of),
+                                value: own(value),
+                                ask: sample,
+                            };
+                        }
                         if let Some(s) = f.strip_prefix("open:") {
                             it.act = Act::Open(match s {
                                 "trophies" => Sub::Trophies,
@@ -292,6 +299,22 @@ fn read_rows(text: &str) -> Vec<Item> {
             it
         })
         .collect()
+}
+
+/// `APH_UI_ASK="title|text|button|button"`: what a `pick` asks.
+fn sample() -> Option<items::Ask> {
+    let text = std::env::var("APH_UI_ASK").ok()?;
+    let mut parts = text.split('|').map(String::from);
+    Some(items::Ask {
+        title: parts.next()?,
+        text: parts.next()?,
+        answers: parts
+            .map(|label| items::Answer {
+                label,
+                run: || items::Next::Leave,
+            })
+            .collect(),
+    })
 }
 
 #[test]
@@ -342,8 +365,9 @@ fn pages() {
                 continue;
             }
             menu::open_at(Some(page));
-            // "2": the page behind the page's third row.
-            if let Ok(n) = std::env::var("APH_UI_PICTURE_OPEN") {
+            // "2": the page behind the page's third row; "2,1": the second row there, too.
+            let open = std::env::var("APH_UI_PICTURE_OPEN").unwrap_or_default();
+            for n in open.split(',').filter(|n| !n.is_empty()) {
                 menu::pick(&super::Own, n.parse().expect("a row"), 1);
             }
             if let Ok(n) = std::env::var("APH_UI_PICTURE_ROW") {

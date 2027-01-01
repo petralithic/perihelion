@@ -103,10 +103,6 @@ void ph_rt_store(float4 p, uint vid) {
 }
 ";
 
-/// How much [`patch_vertex`] can add to a program: the backend's output buffer is the program's
-/// length plus this (`ph_rt_patch_vs` refuses an edit that doesn't fit).
-pub const PATCH_GROWTH: usize = 16384;
-
 const MAIN: &str = "VSOutput main(VSInput input) {";
 const RET: &str = "    return Out;\n}";
 
@@ -198,18 +194,6 @@ VSOutput main(VSInput input) {
         let p = patch_vertex(&vs, None, None).expect("patched");
         assert!(p.contains("VSOutput main(VSInput input) {"));
         assert!(p.contains("ph_rt_store(Out.pos, input.vertex_id);"));
-    }
-
-    /// The backend sizes the edit's buffer as the program plus [`PATCH_GROWTH`]; an edit that
-    /// outgrew it was refused for every program (world capture's text passed 4 KiB, and no
-    /// draw was captured).
-    #[test]
-    fn every_edit_fits_the_backends_buffer() {
-        for (vp, model) in [(None, None), (Some(8), None), (Some(8), Some(32))] {
-            let grown = patch_vertex(VS, vp, model).expect("patched").len() - VS.len();
-            eprintln!("capture edit {vp:?} {model:?}: {grown} bytes");
-            assert!(grown < PATCH_GROWTH, "{vp:?} {model:?}: {grown} bytes");
-        }
     }
 
     /// A vertex index past the draw's vertex count (`ph_rt.cap` in a capture draw) would store

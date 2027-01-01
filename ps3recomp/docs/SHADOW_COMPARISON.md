@@ -37,7 +37,7 @@ Synthetic tests contain no title programs or data:
 
 - `test_shadow_metadata.c`: activation, ordinary HLSL retention, unsupported
   layouts/fetches, sixteen-unit bounded output.
-- `test_shadow_engine.c`: production method dispatch, per-unit shader cache,
+- `test_shadow_engine.c` (removed with the C engine, in Git history): production method dispatch, per-unit shader cache,
   switchback, unused-unit bindings and rejected draw emission.
 - `test_shadow_compare_metal.m`: actual translated GPU comparisons, projected
   reference, equality, raw endpoint controls and checked legacy failures.

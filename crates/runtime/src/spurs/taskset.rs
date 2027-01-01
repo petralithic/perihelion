@@ -1,11 +1,11 @@
-//! The SPURS taskset's shared-memory layout and the taskset policy module's task selection
+//! The SPURS taskset's shared-memory layout and the context its policy module gives a task
 //! (ported from ps3recomp's `libs/spurs/spurs_taskset.c` and `spurs_pm.c`).
 //!
 //! `CellSpursTaskset` lives in guest memory, big-endian, 128-byte aligned. Its first line holds
 //! six 128-bit task bitsets (task N is bit 127-N, the MSB of word 0 first), which the SPU task
 //! library updates with GETLLAR/PUTLLC, so the host's read-modify-writes of them happen under
 //! the lock-line lock with every reservation on the line dropped. The policy module half
-//! selects a ready task round-robin and builds the `SpursTasksetContext` the task reads at local
+//! builds the `SpursTasksetContext` the task reads at local
 //! store 0x2700. Layout cross-referenced against public CellSpurs documentation.
 
 use super::guest;
@@ -13,8 +13,11 @@ use super::guest;
 const CSTS_RUNNING: u32 = 0x00;
 const CSTS_READY: u32 = 0x10;
 const CSTS_ENABLED: u32 = 0x30;
+/// Tasks in a set.
+pub const MAX_TASK: u32 = 128;
+pub const CSTS_SIGNALLED: u32 = 0x40;
 const CSTS_WAITING: u32 = 0x50;
-const CSTS_SPURS: u32 = 0x60;
+pub const CSTS_SPURS: u32 = 0x60;
 pub const CSTS_ARGS: u32 = 0x68;
 pub const CSTS_WID: u32 = 0x74;
 const CSTS_X78: u32 = 0x78;
@@ -25,8 +28,8 @@ pub const CSTS_EVENT_FLAG_ID2: u32 = 0x189C;
 
 const TI_SIZE: u32 = 48;
 const TI_ARGS: u32 = 0x00;
-const TI_ELF: u32 = 0x10;
-const TI_CONTEXT: u32 = 0x18;
+pub const TI_ELF: u32 = 0x10;
+pub const TI_CONTEXT: u32 = 0x18;
 const TI_LS_PATTERN: u32 = 0x20;
 
 const STC_BASE: usize = 0x2700;
@@ -42,7 +45,7 @@ const STC_X2FC0: usize = 0x2FC0;
 /// The taskset policy module's in-LS syscall entry, which `spu_indirect_branch` intercepts.
 const PM_SYSCALL_ADDR: u32 = 0xA70;
 
-const fn taskinfo(taskset: u32, task: u32) -> u32 {
+pub const fn taskinfo(taskset: u32, task: u32) -> u32 {
     taskset + CSTS_TASKINFO + task * TI_SIZE
 }
 
@@ -64,16 +67,14 @@ pub trait Mem {
 pub struct Guest;
 
 #[cfg(not(test))]
+use crate::spu::coherency as coh;
+
+#[cfg(not(test))]
 mod real {
     unsafe extern "C" {
-        // ppu_loader.cpp: guest stores with the coherency, write-watch and reservation work.
+        // ppu/memory.rs: guest stores with the coherency, write-watch and reservation work.
         pub fn vm_write32(a: u64, v: u32);
         pub fn vm_write64(a: u64, v: u64);
-        // spu_coherency.c.
-        pub fn spu_lockline_lock();
-        pub fn spu_lockline_unlock();
-        pub fn spu_coh_soft_enter_impl(ea: u32, n: u32);
-        pub fn spu_coh_notify_write(ea: u32);
     }
 }
 
@@ -102,27 +103,20 @@ impl Mem for Guest {
     fn locked(&mut self, ea: u32, len: u32, notify: u32, f: &mut dyn FnMut(&mut [u8]) -> bool) {
         // SAFETY: the guest space is mapped and spans every 32-bit address; these bytes are
         // only changed under the lock-line lock taken below (the SPU side's PUTLLC takes it too).
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(
-                crate::vm::base().wrapping_add(ea as usize),
-                len as usize,
-            )
-        };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(guest::ptr(ea), len as usize) };
+        // Soft lines are entered as a whole critical section (none may land inside it).
         #[cfg(not(test))]
-        // SAFETY: the lock pairs with the unlock below; soft lines are entered as a whole
-        // critical section (none may land inside it).
-        unsafe {
-            real::spu_lockline_lock();
-            real::spu_coh_soft_enter_impl(0, 0);
+        {
+            coh::lock();
+            coh::spu_coh_soft_enter_impl(0, 0);
         }
         let changed = f(bytes);
         #[cfg(not(test))]
-        // SAFETY: under the lock taken above.
-        unsafe {
+        {
             if changed {
-                real::spu_coh_notify_write(notify);
+                coh::spu_coh_notify_write(notify);
             }
-            real::spu_lockline_unlock();
+            coh::unlock();
         }
         #[cfg(test)]
         let _ = (changed, notify);
@@ -196,32 +190,9 @@ pub fn add_task<M: Mem>(
     bitset_update(m, ts + CSTS_READY, task, true);
 }
 
+#[cfg(test)]
 fn bit<M: Mem>(m: &M, bitset: u32, task: u32) -> bool {
     m.read32(bitset + task / 32 * 4) & (0x8000_0000 >> (task % 32)) != 0
-}
-
-/// `spurs_pm_select_task`: the first task after `last` (round-robin over 128) that is ready
-/// and not running.
-pub fn select_task<M: Mem>(m: &M, ts: u32, last: u32) -> Option<u32> {
-    (1..=128)
-        .map(|i| last.wrapping_add(i) & 127)
-        .find(|&t| bit(m, ts + CSTS_READY, t) && !bit(m, ts + CSTS_RUNNING, t))
-}
-
-/// `spurs_pm_mark_running`: moves the task from ready to running and records it as the last
-/// scheduled (the byte at 0x73, the low byte of the word at 0x70).
-pub fn mark_running<M: Mem>(m: &mut M, ts: u32, task: u32) {
-    let mask = 0x8000_0000 >> (task % 32);
-    let (ready, running) = (
-        ts + CSTS_READY + task / 32 * 4,
-        ts + CSTS_RUNNING + task / 32 * 4,
-    );
-    let r = m.read32(ready);
-    m.write32(ready, r & !mask);
-    let r = m.read32(running);
-    m.write32(running, r | mask);
-    let w = m.read32(ts + 0x70);
-    m.write32(ts + 0x70, (w & 0xFFFF_FF00) | (task & 0xFF));
 }
 
 fn put32(ls: &mut [u8], at: usize, v: u32) {
@@ -270,97 +241,6 @@ pub fn build_context<M: Mem>(
     // task library's stack-coverage check on blocking waits must see all ones.
     ls[STC_TEMP_TASKINFO + TI_LS_PATTERN as usize..][..16].fill(0xFF);
     m.read64(ti + TI_ELF)
-}
-
-/// Four big-endian words from a host array, or zeros for null.
-///
-/// # Safety
-///
-/// `p` is null or points to four readable `u32`s.
-unsafe fn words(p: *const u32) -> [u32; 4] {
-    // SAFETY: the caller's contract.
-    unsafe { p.cast::<[u32; 4]>().as_ref() }
-        .copied()
-        .unwrap_or_default()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn spurs_taskset_init(
-    taskset_ea: u32,
-    spurs_ea: u32,
-    args: u64,
-    wid: u32,
-    size: u32,
-    evf1: u32,
-    evf2: u32,
-) {
-    init(
-        &mut Guest,
-        taskset_ea,
-        spurs_ea,
-        args,
-        wid,
-        size,
-        [evf1, evf2],
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn spurs_taskset_bitset_update(bitset_ea: u32, task_id: u32, set: i32) {
-    bitset_update(&mut Guest, bitset_ea, task_id, set != 0);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn spurs_taskset_take_slot(taskset_ea: u32, max_tasks: u32) -> u32 {
-    take_slot(&mut Guest, taskset_ea, max_tasks)
-}
-
-/// # Safety
-///
-/// `arg` and `ls_pattern` are null or point to four `u32`s each.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spurs_taskset_add_task(
-    taskset_ea: u32,
-    task_id: u32,
-    elf_ea: u64,
-    context: u64,
-    arg: *const u32,
-    ls_pattern: *const u32,
-) {
-    // SAFETY: the caller's contract.
-    let (arg, pat) = unsafe { (words(arg), words(ls_pattern)) };
-    add_task(&mut Guest, taskset_ea, task_id, elf_ea, context, arg, pat);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn spurs_taskset_set_exit_handler(taskset_ea: u32, handler_ea: u64) {
-    Guest.write64(taskset_ea + CSTS_X78, handler_ea);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn spurs_pm_select_task(taskset_ea: u32, last_scheduled_task: u32) -> i32 {
-    select_task(&Guest, taskset_ea, last_scheduled_task).map_or(-1, |t| t as i32)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn spurs_pm_mark_running(taskset_ea: u32, task_id: u32) {
-    mark_running(&mut Guest, taskset_ea, task_id);
-}
-
-/// # Safety
-///
-/// `ls` is a 256 KB local store no other thread writes during the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spurs_pm_build_context(
-    ls: *mut u8,
-    taskset_ea: u32,
-    task_id: u32,
-    spu_num: u32,
-    dma_tag_id: u32,
-) -> u64 {
-    // SAFETY: the caller's contract.
-    let ls = unsafe { std::slice::from_raw_parts_mut(ls, crate::spu::ls::LS_SIZE) };
-    build_context(&Guest, ls, taskset_ea, task_id, spu_num, dma_tag_id)
 }
 
 #[cfg(test)]
@@ -425,28 +305,6 @@ mod tests {
         assert_eq!(m.read32(ti + TI_LS_PATTERN + 0xC), 9);
         assert_eq!(m.read32(TS + CSTS_READY + 4), 0x8000_0000 >> 5);
         assert!(bit(&m, TS + CSTS_ENABLED, 37));
-    }
-
-    #[test]
-    fn selection_is_round_robin_over_ready_not_running() {
-        let mut m = fresh();
-        assert_eq!(select_task(&m, TS, 0), None);
-        for t in [3, 100, 127] {
-            bitset_update(&mut m, TS + CSTS_READY, t, true);
-        }
-        assert_eq!(select_task(&m, TS, 0), Some(3));
-        assert_eq!(select_task(&m, TS, 3), Some(100));
-        assert_eq!(select_task(&m, TS, 127), Some(3), "wraps");
-        assert_eq!(select_task(&m, TS, u32::MAX), Some(3), "none scheduled yet");
-        mark_running(&mut m, TS, 3);
-        assert_eq!(m.0[TS as usize + 0x73], 3);
-        assert_eq!(m.read32(TS + 0x74), 3, "wid untouched");
-        assert!(!bit(&m, TS + CSTS_READY, 3) && bit(&m, TS + CSTS_RUNNING, 3));
-        assert_eq!(select_task(&m, TS, 3), Some(100));
-        bitset_update(&mut m, TS + CSTS_READY, 100, true);
-        mark_running(&mut m, TS, 100);
-        bitset_update(&mut m, TS + CSTS_READY, 100, true);
-        assert_eq!(select_task(&m, TS, 3), Some(127), "running is skipped");
     }
 
     #[test]

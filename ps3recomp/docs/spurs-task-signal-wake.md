@@ -22,15 +22,11 @@ host waiter; it must not change guest state, re-enter coherency, or modify the
 watch list. Add, callback, and removal are serialized by the lock-line lock, so
 removal completes before the caller's stack object goes out of scope.
 
-WAIT_SIGNAL registers the line under lock-line, then runs upstream's predicate
-loop under the signal CV mutex. The watch callback takes that mutex and
-broadcasts, so a write between the predicate check and the wait is delivered
-once the waiter actually sleeps. Lock-line is never taken inside the signal CV
-mutex: host SendSignal updates the bit (upstream's atomic update under
-lock-line) before taking the mutex to broadcast, and the waiter consumes its bit
-after releasing the mutex. Signals coalesce in the bit, so consuming it there
-loses none. Changes notify SPU reservations and break PPU reservations on the
-modified word.
+WAIT_SIGNAL (`crates/runtime/src/spurs/task_signal.rs`) registers the line under
+lock-line, then looks at the bit and sleeps under one mutex. The watch callback
+takes that mutex before it notifies, so a write between the look and the sleep is
+delivered once the waiter sleeps. Lock-line is never taken inside that mutex.
+Signals coalesce in the bit, so consuming it after the wait loses none.
 
 The existing store fast path samples whether a line is armed before locking.
 A store already past an unarmed sample when the *first* watch is registered can
@@ -45,12 +41,10 @@ registration is consumed immediately.
 Run `cargo test -p perihelion-ctests --test spu spurs_task_signal`. The fixture exercises real guest
 CAS, coherent stores, MFC PUT, host SendSignal, a signal latched before waiting,
 zero and unrelated writes, notifications without a changed bit, two consumers
-sharing a signal word, task 127, and repeated watch lifetimes. A test-side wrapper
-holds the worker immediately before the real POSIX condition wait to put a
-producer in the check-to-sleep window. Generic watch removal is checked for both
+sharing a signal word, task 127, repeated watch lifetimes, and signals sent at
+varying moments of the wait's start. Generic watch removal is checked for both
 head and middle nodes, with writes after removal. Test processes have a bounded
-deadline. Windows follows the same SRW-lock/condition-variable ordering but the
-POSIX thread fixture is skipped there.
+deadline. The POSIX thread fixture is skipped on Windows.
 
 The change sits on upstream's WAIT_SIGNAL structure (#340) and adds only the
 line watch and its wake callback. It carries no other integration changes and

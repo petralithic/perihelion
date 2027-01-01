@@ -297,7 +297,8 @@ impl Tr<'_> {
                         })
                         .collect();
                     format!(
-                        "{{ uint64_t _ea = ctx->gpr[{base}] + {disp}; {} }}",
+                        "{{ uint64_t _ea = {} + {disp}; {} }}",
+                        mem_base(base),
                         body.join(" ")
                     )
                 }
@@ -351,7 +352,8 @@ impl Tr<'_> {
             && let Some((disp, base)) = disp_base(i.op(1))
         {
             return Some(format!(
-                "ctx->gpr[{a}] = (int64_t)(int32_t)vm_read32(ctx->gpr[{base}] + {disp});"
+                "ctx->gpr[{a}] = (int64_t)(int32_t)vm_read32({} + {disp});",
+                mem_base(base)
             ));
         }
         let idx_store = match mn {
@@ -765,13 +767,14 @@ impl Tr<'_> {
         if matches!(mn, "lfs" | "lfsu" | "lfd" | "lfdu")
             && let Some((disp, base)) = disp_base(i.op(1))
         {
+            let from = mem_base(base);
             let mut line = if mn == "lfs" || mn == "lfsu" {
                 format!(
-                    "{{ uint32_t tmp = vm_read32(ctx->gpr[{base}] + {disp}); float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[{a}] = ftmp; }}"
+                    "{{ uint32_t tmp = vm_read32({from} + {disp}); float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[{a}] = ftmp; }}"
                 )
             } else {
                 format!(
-                    "{{ uint64_t tmp = vm_read64(ctx->gpr[{base}] + {disp}); memcpy(&ctx->fpr[{a}], &tmp, 8); }}"
+                    "{{ uint64_t tmp = vm_read64({from} + {disp}); memcpy(&ctx->fpr[{a}], &tmp, 8); }}"
                 )
             };
             if mn.ends_with('u') {
@@ -782,13 +785,14 @@ impl Tr<'_> {
         if matches!(mn, "stfs" | "stfsu" | "stfd" | "stfdu")
             && let Some((disp, base)) = disp_base(i.op(1))
         {
+            let to = mem_base(base);
             let mut line = if mn == "stfs" || mn == "stfsu" {
                 format!(
-                    "{{ float ftmp = (float)ctx->fpr[{a}]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32(ctx->gpr[{base}] + {disp}, tmp); }}"
+                    "{{ float ftmp = (float)ctx->fpr[{a}]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32({to} + {disp}, tmp); }}"
                 )
             } else {
                 format!(
-                    "{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{a}], 8); vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}"
+                    "{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{a}], 8); vm_write64({to} + {disp}, tmp); }}"
                 )
             };
             if mn.ends_with('u') {

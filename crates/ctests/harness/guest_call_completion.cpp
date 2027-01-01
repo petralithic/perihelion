@@ -7,7 +7,6 @@
 #include <stdexcept>
 extern "C" {
 uint8_t* vm_base;
-uint32_t ppu_vm_size;
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 void ps3_indirect_call_to(ppu_context* ctx, uint32_t target);
 ppu_context* ppu_active_ctx(void);

@@ -9,6 +9,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{TASK_AGAIN, TASK_INVAL, TASK_NULL, env_on, first, guest, job, job_chain, lock, sys};
+use crate::spu::images;
 
 // `CellSpursJobChainAttribute`.
 const JCATTR_REVISION: u32 = 0x00;
@@ -322,7 +323,7 @@ fn signal_done(jc: u32, idx: i32) {
 static JOB_LOGS: AtomicU32 = AtomicU32::new(0);
 static SKIP_LOGS: AtomicU32 = AtomicU32::new(0);
 
-/// Runs one job on this thread, staged as jm2 would (`spu_workload_dispatch_job`).
+/// Runs one job on this thread, staged as jm2 would.
 fn run_job(jc: u32, job: u32, idx: i32, size_desc: u32) {
     job::LS_HANDLE.store(jc, Ordering::Relaxed);
     let ea_bin = (guest::r64(job + JH_EA_BINARY) & !7) as u32;
@@ -341,7 +342,12 @@ fn run_job(jc: u32, job: u32, idx: i32, size_desc: u32) {
         }
         return;
     }
-    sys::dispatch_job(guest::ptr(ea_bin), size_bin, job, size_desc);
+    // SAFETY: the job's binary, which the game leaves alone until the job is done.
+    let binary = unsafe { guest::slice(ea_bin, size_bin) };
+    match images::find(binary) {
+        (_, Some(image)) => job::run(image, job, size_desc),
+        (fp, None) => images::missing("SPURS job", fp, binary, job),
+    }
 }
 
 struct Walker;

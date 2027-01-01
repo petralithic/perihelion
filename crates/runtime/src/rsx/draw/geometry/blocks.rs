@@ -7,6 +7,9 @@
 //!
 //! A block is good while its bytes are. The write watch says so for the elements a draw names;
 //! without one the whole block's bytes are hashed, once a frame.
+//!
+//! The watch knows pages, and games write beside vertices that stay as they are. So a block seen
+//! written has its bytes hashed, and when they are those of the last time it is still good.
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -15,6 +18,7 @@ use super::build::{Builder, Dropped, Indices};
 use super::elements::Reader;
 use super::guest::{Host, Memory, content, place, unwritten};
 use super::heap::{Heap, Use, rounded};
+use super::lists::Lists;
 use super::streams::Streams;
 use super::table::{Entry, Table};
 use super::{Ask, Drawn, List, Source};
@@ -54,6 +58,8 @@ struct Block {
     clean_at: u32,
     clean_lo: u32,
     clean_hi: u32,
+    /// The bytes' hash when made again after a write, 0 before the first.
+    source: u64,
 }
 
 // SAFETY: nothing but integers.
@@ -67,6 +73,8 @@ pub struct Blocks {
     held: u64,
     swept: u32,
     reader: Reader,
+    /// `RSX_ENG_VBLOCK_SAME=0`: a block seen written is always made again.
+    pub(super) always: bool,
     /// `RSX_ENG_VERIFY=4`: what each block was built with.
     copies: HashMap<usize, Box<[u8]>>,
 }
@@ -122,6 +130,15 @@ impl Block {
 }
 
 impl Blocks {
+    /// `always`: a block seen written is made again whatever its bytes are.
+    #[must_use]
+    pub fn new(always: bool) -> Self {
+        Self {
+            always,
+            ..Self::default()
+        }
+    }
+
     /// The group's draw from a block, or why nothing is drawn. None when a block cannot serve
     /// it: the caller converts it on its own.
     ///
@@ -151,6 +168,9 @@ impl Blocks {
         let mem = Memory::new(ask.host, &mut copies);
         let ix = Indices::new(ask.rsx);
         let as_is = primitive == TRIANGLES && be.draw_cached_vi16.is_some();
+        if be.draw_cached_kept16.is_some() {
+            self.reader.lists.turn(ask.frame);
+        }
         // SAFETY: the caller's contract.
         let found = unsafe { self.reader.read(&ix, group, as_is, &mem) }.and_then(|e| {
             // SAFETY: the caller's contract.
@@ -181,7 +201,7 @@ impl Blocks {
                 }
             }
         } else {
-            (e.n - e.n % 3, List::Guest(e.be16))
+            (e.n - e.n % 3, List::Guest(e.be16, e.name))
         };
         if draw == 0 {
             return Some(Err(Dropped::Nothing));
@@ -296,6 +316,28 @@ impl Blocks {
             None => content(host, ranges.iter())?,
         };
         let bytes = rounded(u64::from(hi - lo + 1) * u64::from(layout.stride))?;
+        // Most blocks are never written, so their bytes are hashed from the first write on.
+        let mut source = 0;
+        if let Some(at) = old
+            && let Some(epoch) = epoch
+            && !self.always
+            && let block = &mut self.table[at]
+            && (block.lo, block.hi) == (lo, hi)
+        {
+            source = self::content(host, ranges.iter())?;
+            if block.source == source {
+                (block.epoch, block.frame) = (epoch, frame);
+                (block.place, block.arranged) = (place, arranged);
+                (block.clean_at, block.clean_lo, block.clean_hi) = (epoch, lo, hi);
+                // SAFETY: the caller's contract.
+                if self.copies.is_empty()
+                    || unsafe { self.verify(at, builder, ask, mem, key, lo, hi) }
+                {
+                    count!(block_alike);
+                    return Some(at);
+                }
+            }
+        }
         // The block it replaces goes, so that one does not count.
         let need = u64::from(bytes).saturating_sub(replaced);
         if self.held + need > BUDGET && self.swept != frame {
@@ -329,6 +371,7 @@ impl Blocks {
             clean_at: epoch.unwrap_or_else(|| frame.wrapping_add(1)),
             clean_lo: lo,
             clean_hi: hi,
+            source,
         };
         self.table.put(at, key, block);
         self.held += u64::from(bytes);
@@ -364,6 +407,12 @@ impl Blocks {
             }
         }
         self.swept = 0;
+        self.reader.lists.forget();
+    }
+
+    /// The lists the backend keeps.
+    pub const fn lists(&mut self) -> &mut Lists {
+        &mut self.reader.lists
     }
 
     /// Adds what is held to `u`.

@@ -11,25 +11,23 @@
 static uint32_t g_out = 0;
 static int g_wrote = 0;
 
-u128 spu_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
-uint32_t spu_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
-/* Lifted MFC parameter writes go through this spu_wrch, not inline into ctx. */
-int g_spu_chhist_wr = 1;
-void spu_wrch(spu_context* ctx, uint32_t channel, u128 value) {
+u128 program_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
+uint32_t program_rchcnt(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return 1; }
+/* Lifted MFC parameter writes go through program_wrch, not inline into ctx. */
+int g_program_chhist_wr = 1;
+void program_wrch(spu_context* ctx, uint32_t channel, u128 value) {
     if (channel == SPU_WrOutMbox) { g_out = value._u32[0]; g_wrote = 1; return; }
-    /* All other MFC-bound channels go through the real DMA engine in
-     * spu_dma.h. mfc_channel_write handles staging registers AND the
-     * MFC_Cmd write that triggers the transfer. */
-    mfc_channel_write(&g_mfc, ctx, channel, value._u32[0]);
+    /* Everything else goes to the runtime's channels, and its DMA engine. */
+    spu_wrch(ctx, channel, value);
 }
-void spu_indirect_branch(spu_context* ctx) {
+void program_indirect_branch(spu_context* ctx) {
     (void)ctx; fprintf(stderr, "FAIL: unexpected indirect branch\n");
 }
-void spu_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr; (void)fn; }
+void program_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr; (void)fn; }
 
 /* stop/halt hooks required by current lifter output */
-void spu_stop(spu_context* ctx) { (void)ctx; }
-void spu_halt(spu_context* ctx) { (void)ctx; }
+void program_stop(spu_context* ctx) { (void)ctx; }
+void program_halt(spu_context* ctx) { (void)ctx; }
 
 int main(void) {
     /* Pre-fill "main memory" at MAIN with a recognizable BE pattern.
@@ -39,7 +37,6 @@ int main(void) {
 
     spu_context ctx;
     spu_context_init(&ctx, 0);
-    mfc_engine_init(&g_mfc);
 
     spu_func_00000000(&ctx);
 

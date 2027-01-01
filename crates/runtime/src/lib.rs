@@ -57,6 +57,7 @@ pub mod pad;
 mod parking;
 pub mod photo;
 pub mod platform;
+pub mod pool;
 pub mod ppu;
 pub mod prewarm;
 pub mod pump;

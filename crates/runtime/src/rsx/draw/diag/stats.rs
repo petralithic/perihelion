@@ -28,6 +28,10 @@ pub struct Watch {
     pub heap_mb: u32,
     pub range_us: [u64; 3],
     pub first_checks: u64,
+    /// Windows only.
+    pub calls: u64,
+    pub heap_calls: u64,
+    pub heap_pages: u64,
 }
 
 /// The counts and the tick of the last report.
@@ -80,7 +84,7 @@ fn lines(
         s,
         "\n[rsx engine] geometry cache: {} hits, {} misses, {} uncacheable, {:.1} MB held, {} let go\
          \n[rsx engine] geometry misses: new {}, changed {}, promoted {}, no-content {}; {:.1} MB converted\
-         \n[rsx engine] vertex blocks: {} hits, {} builds ({} grown, {} rewritten), {} fell back; \
+         \n[rsx engine] vertex blocks: {} hits, {} builds, {} grown, {} written to, of those {} kept, {} fell back; \
          {:.1} MB converted, {:.1} MB held",
         c.geom_hits,
         c.geom_misses,
@@ -96,6 +100,7 @@ fn lines(
         c.block_builds,
         c.block_grown,
         c.block_rewritten,
+        c.block_alike,
         c.block_fallback,
         mb(c.block_bytes),
         mb(held.block_bytes),
@@ -103,12 +108,11 @@ fn lines(
     let per = |n: u64, of: u64| if of == 0 { 0.0 } else { n as f64 / of as f64 };
     write!(
         s,
-        "\n[rsx engine] textures: {} lookups ({:.1} probes each), {}/{} cached, {} evicted; \
+        "\n[rsx engine] textures: {} lookups, {}/{} cached, {} evicted; \
          {} hashes {:.1} MB {:.1} Mcyc, {} uploads {:.1} Mcyc; {} units kept, {} resolved\
          \n[rsx engine] targets: {} colour, {} depth; depth snapshots {}, depth-as-colour builds {}\
          \n[rsx engine] constants: {} of the draws saw uploads, {:.1} slots each",
         c.tex_lookups,
-        per(c.tex_probes, c.tex_lookups),
         held.textures,
         held.max_textures,
         c.tex_evicted,
@@ -132,7 +136,8 @@ fn lines(
         "\n[rsx engine] write watch: {} polls {:.1} ms, {} pages written; skipped hashing {} texture \
          and {} geometry checks\
          \n[rsx engine] write watch split: {} heap polls {:.1} ms (span {} MB); full polls by range \
-         {a:.1} / {b:.1} / {d:.1} ms; {} chunks read at their first check",
+         {a:.1} / {b:.1} / {d:.1} ms; {} chunks read at their first check\
+         \n[rsx engine] write watch calls: {} in all; {} in heap polls, which found {} pages",
         ww.polls,
         ms(ww.poll_us),
         ww.pages,
@@ -142,6 +147,9 @@ fn lines(
         ms(ww.heap_us),
         ww.heap_mb,
         ww.first_checks,
+        ww.calls,
+        ww.heap_calls,
+        ww.heap_pages,
     )?;
     Ok(s)
 }

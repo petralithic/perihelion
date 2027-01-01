@@ -1,6 +1,6 @@
 /*
  * SPURS taskset `signalled` bitset: the host's read-modify-write of a task's
- * bit against an SPU commit to the same line (runtime/spu/spu_workload.c).
+ * bit against an SPU commit to the same line (crates/runtime spurs/task_signal.rs).
  *
  * A task's signal is one bit in the taskset's signalled bitset (+0x40). The
  * host sets it in spu_taskset_signal_task and clears it when the task consumes
@@ -19,20 +19,6 @@
  * let through. Afterwards both bits must be right: the host's own change and
  * the SPU's commit.
  *
- * spu_channels.c is compiled in, as in the other SPU fixtures, for the symbols
- * spu_workload.c needs.
- *
- * Build:
- *   cc -std=gnu17 -I include -I runtime/spu -I runtime/platform \
- *      -o /tmp/test_spurs_signalled_atomic \
- *      runtime/spu/tests/test_spurs_signalled_atomic.c \
- *      runtime/spu/spu_drain.c runtime/spu/spu_lockstep.c \
- *      runtime/spu/spu_coherency.c runtime/spu/spu_workload.c \
- *      runtime/spu/spurs_policy.c runtime/spu/spurs_job.c \
- *      runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
- *      runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
- *      runtime/platform/win32_compat.c -lpthread -lm
- *
  * Exit code: 0 if all passed, 1 if any failed. Final line prints a summary.
  */
 
@@ -45,9 +31,10 @@
 
 static uint8_t g_guest_mem[1u << 20];
 uint8_t* vm_base = g_guest_mem;
-uint32_t ppu_vm_size = 0;
 
-#include "../spu_channels.c"
+#include "../spu_context.h"
+#include "../spu_dma.h"
+#include "../spu_helpers.h"
 
 /* The runtime beyond the SPU layer, stubbed as in test_spu_mfc_slots.c. None
  * of it is on the path this test drives. */
@@ -56,17 +43,14 @@ void ps3_ww_report_inline(uint32_t a, uint64_t v, int w)
 {
     (void)a; (void)v; (void)w;
 }
-unsigned long long ps3_ms_now(void)                    { return 0; }
 uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
 int      g_resv_store_active = 0;
-uint32_t g_barrier_sync_watch = 0;
 
 void (*g_spurs_kernel_hook)(uint32_t) = 0;
 uint32_t g_ydkj_spurs_ctx_ea = 0;
 uint32_t g_ydkj_real_spurs_ea = 0;
 uint32_t g_ydkj_real_taskset_ea = 0;
 uint32_t g_ydkj_real_taskid = 0;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
 void ydkj_wake_all_event_flags(void)                   { }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d)
 {
@@ -74,7 +58,7 @@ void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d)
 }
 uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
 
-int  spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId);
+void spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId);
 void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId);
 
 static int g_pass, g_fail;

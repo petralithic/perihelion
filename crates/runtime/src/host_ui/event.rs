@@ -16,7 +16,7 @@ use super::{
     toggle_fullscreen, update_cursor, win, with_opts,
 };
 use crate::host_options::DISPLAY_WINDOWED;
-use crate::host_saves::Input as Sv;
+use crate::host_saves::{By, Input as Sv};
 #[cfg(target_os = "android")]
 use crate::mouse_capture::Report;
 
@@ -211,47 +211,41 @@ fn sv_event(e: &Event) {
         return;
     }
     let finger = |e: &Event| {
-        let (ww, wh) = sdl::window_size(sdl::window_from_id(e.finger_window()));
-        let (fx, fy, _, dy) = e.finger();
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "window points"
-        )]
-        let p = to_px(((fx * ww as f32) as i32, (fy * wh as f32) as i32));
-        let (_, wh) = to_px((0, wh));
-        let (y, dy) = (fy * wh, dy * wh);
-        (p, y, dy)
+        let (fx, fy, ..) = e.finger();
+        let (w, h) = to_px(sdl::window_size(sdl::window_from_id(e.finger_window())));
+        (fx * w, fy * h)
     };
+    let id = || (e.finger_id(), e.time_ms());
     let input = match k {
-        ev::FINGERDOWN => {
-            let (p, y, _) = finger(e);
-            Sv::FingerDown(p.0, y)
-        }
-        ev::FINGERMOTION => {
-            let (_, y, dy) = finger(e);
-            Sv::FingerMotion { y, dy }
+        ev::FINGERDOWN | ev::FINGERMOTION => {
+            let ((x, y), (id, ms)) = (finger(e), id());
+            if k == ev::FINGERDOWN {
+                Sv::FingerDown { id, x, y, ms }
+            } else {
+                Sv::FingerMotion { id, x, y, ms }
+            }
         }
         ev::FINGERUP => {
-            let ((x, y), _, _) = finger(e);
-            Sv::FingerUp(x, y)
+            let (id, ms) = id();
+            Sv::FingerUp { id, ms }
         }
         ev::KEYDOWN => match e.key() {
-            key::UP | key::W => Sv::Up,
-            key::DOWN | key::S => Sv::Down,
-            key::LEFT | key::RIGHT | key::A | key::D => Sv::Toggle,
-            key::RETURN | key::KP_ENTER | key::SPACE if !e.key_repeat() => Sv::Activate,
-            key::ESCAPE | key::BACKSPACE if !e.key_repeat() => Sv::Back,
-            key::DELETE | key::X if !e.key_repeat() => Sv::Delete,
+            key::UP | key::W => Sv::Up(By::Keys),
+            key::DOWN | key::S => Sv::Down(By::Keys),
+            key::LEFT | key::RIGHT | key::A | key::D => Sv::Toggle(By::Keys),
+            key::RETURN | key::KP_ENTER | key::SPACE if !e.key_repeat() => Sv::Activate(By::Keys),
+            key::ESCAPE | key::BACKSPACE if !e.key_repeat() => Sv::Back(By::Keys),
+            key::AC_BACK if !e.key_repeat() => Sv::Back(By::Touch),
+            key::DELETE | key::X if !e.key_repeat() => Sv::Delete(By::Keys),
             _ => return,
         },
         ev::PADBUTTONDOWN => match e.pad_button() {
-            pad::UP => Sv::Up,
-            pad::DOWN => Sv::Down,
-            pad::LEFT | pad::RIGHT => Sv::Toggle,
-            pad::A => Sv::Activate,
-            pad::B => Sv::Back,
-            pad::Y => Sv::Delete,
+            pad::UP => Sv::Up(By::Pad),
+            pad::DOWN => Sv::Down(By::Pad),
+            pad::LEFT | pad::RIGHT => Sv::Toggle(By::Pad),
+            pad::A => Sv::Activate(By::Pad),
+            pad::B => Sv::Back(By::Pad),
+            pad::Y => Sv::Delete(By::Pad),
             _ => return,
         },
         ev::PADAXIS if matches!(e.pad_button(), pad::AXIS_LEFTX | pad::AXIS_LEFTY) => Sv::Stick {

@@ -1,7 +1,7 @@
 //! The draw engine's texture-derived modes, from the sixteen fragment texture units' registers
 //! in one pass.
 //!
-//! ps3recomp's `eng_pipeline_get` (`libs/video/rsx_draw_engine.c`) keys its pipeline on eight
+//! ps3recomp's draw engine (now `draw::programs`) keyed its pipeline on eight
 //! per-unit masks (cube, volume, 3D, unnormalised, shadow compare, biased, gamma, signed) and
 //! the vertex-texture units. It recomputed them whenever a texture register took a new value,
 //! which in A Crack in Time is most draws, and each mask decoded all sixteen units again
@@ -65,7 +65,7 @@ pub const fn height_limit(device_max: u32) -> u32 {
 
 /// What [`compute`] finds, bit `u` (four bits `4u..4u+4` for `gamma` and `signed`) for unit `u`.
 #[repr(C)]
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Masks {
     /// A square cube map (`eng_cube_mask`).
     pub cube: u32,

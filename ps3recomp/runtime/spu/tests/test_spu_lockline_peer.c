@@ -1,6 +1,6 @@
 /*
  * SPU-to-SPU lock-line coherence: a write by one SPU against a line another
- * SPU has reserved (runtime/spu/spu_channels.c, runtime/spu/spu_dma.h).
+ * SPU has reserved (crates/runtime spu/lockline.rs, spu/mfc).
  *
  * test_spu_coherency.c covers the PPU as the writer. This covers the other
  * writer, which is the one a SPURS title actually spends its time on: five SPU
@@ -33,20 +33,6 @@
  * time, because the point is the memory ordering -- that a write racing it is
  * either in the copy or ends the reservation with SPU_EVENT_LR, never neither.
  *
- * spu_channels.c is compiled in rather than linked, because spu_mfc_atomic()
- * is file-static: the same reason test_spu_mfc_slots.c does it.
- *
- * Build:
- *   clang -std=gnu17 -I include -I runtime/spu -I runtime/platform \
- *         -o /tmp/test_spu_lockline_peer \
- *         runtime/spu/tests/test_spu_lockline_peer.c \
- *         runtime/spu/spu_drain.c runtime/spu/spu_lockstep.c \
- *         runtime/spu/spu_coherency.c runtime/spu/spu_workload.c \
- *         runtime/spu/spurs_policy.c runtime/spu/spurs_job.c \
- *         runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
- *         runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
- *         runtime/platform/win32_compat.c -lpthread -lm
- *
  * Exit code: 0 if all passed, 1 if any failed. Final line prints a summary.
  */
 
@@ -62,10 +48,11 @@
  * (the null-destination guard), so the lines live well above that. */
 static uint8_t g_guest_mem[1u << 20];
 uint8_t* vm_base = g_guest_mem;
-uint32_t ppu_vm_size = 0;
 
 /* The unit under test. */
-#include "../spu_channels.c"
+#include "../spu_context.h"
+#include "../spu_dma.h"
+#include "../spu_helpers.h"
 
 /* ---------------------------------------------------------------------------
  * Harness
@@ -700,7 +687,7 @@ int main(void)
 
 /* ---------------------------------------------------------------------------
  * The runtime beyond the SPU channel layer, stubbed. These are what
- * spu_channels.c reaches for outside its own subsystem: the PPU's reservation
+ * it reaches for outside its own subsystem: the PPU's reservation
  * and watch helpers, the host clock, and the title-specific SPURS hooks. None
  * of them is on the path this test drives.
  * -----------------------------------------------------------------------*/
@@ -709,17 +696,14 @@ void ps3_ww_report_inline(uint32_t a, uint64_t v, int w)
 {
     (void)a; (void)v; (void)w;
 }
-unsigned long long ps3_ms_now(void)                    { return 0; }
 uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
 int      g_resv_store_active = 0;
-uint32_t g_barrier_sync_watch = 0;
 
 void (*g_spurs_kernel_hook)(uint32_t) = 0;
 uint32_t g_ydkj_spurs_ctx_ea = 0;
 uint32_t g_ydkj_real_spurs_ea = 0;
 uint32_t g_ydkj_real_taskset_ea = 0;
 uint32_t g_ydkj_real_taskid = 0;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
 void ydkj_wake_all_event_flags(void)                   { }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d)
 {

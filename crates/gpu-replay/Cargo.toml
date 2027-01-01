@@ -13,6 +13,9 @@ crate-type = ["staticlib"]
 test = false
 doctest = false
 
+[features]
+glslang = ["perihelion-runtime/glslang"]
+
 [dependencies]
 perihelion-runtime = { path = "../runtime" }
 # --texpack: PNG and zstd-compressed DDS images (texpack.rs).

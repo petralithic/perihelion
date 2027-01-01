@@ -7,10 +7,13 @@
 //!
 //! A wait also returns after `LWCOND_SLICE_US` (2000; 0 for never) with nothing signalled. That is
 //! always legal, since the guest checks its predicate again, and it bounds what a signal sent
-//! without holding the lwmutex can cost. The guest's own timeout counts on its clock, which a
+//! without holding the lwmutex can cost. A thread that waits again at once found nothing: its next
+//! slice is twice as long, up to 16 times, so idle file threads don't wake 500 times a second
+//! each. A signal, or work done in between, brings the short slice back. The guest's own timeout counts on its clock, which a
 //! pause stops ([`crate::world`]); the slice counts on the host's, because the title's other
 //! threads go on during a pause and a lost wake must not hold them until it ends.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex as HostMutex, MutexGuard, OnceLock, PoisonError};
@@ -158,13 +161,39 @@ pub fn wait(addr: u32, timeout_us: u64, release: impl FnOnce()) -> bool {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(2000)
     });
-    wait_sliced(addr, timeout_us, slice, release)
+    let (last, doubled, since) = QUIET.get();
+    let doubled = if last == addr && since.is_some_and(|t| t.elapsed() < AT_ONCE) {
+        (doubled + 1).min(MOST_DOUBLED)
+    } else {
+        0
+    };
+    let ended = wait_sliced(addr, timeout_us, slice << doubled, release);
+    let looked = (ended == Ended::Slice).then(Instant::now);
+    QUIET.set((addr, doubled, looked));
+    ended != Ended::TimedOut
 }
 
-fn wait_sliced(addr: u32, timeout_us: u64, slice_us: u64, release: impl FnOnce()) -> bool {
+/// The next wait comes this soon when the guest found nothing.
+const AT_ONCE: Duration = Duration::from_micros(200);
+const MOST_DOUBLED: u32 = 4;
+
+thread_local! {
+    /// This thread's last wait: its condition, how often its slice was doubled, and when it ended
+    /// if it was the slice that ended it.
+    static QUIET: Cell<(u32, u32, Option<Instant>)> = const { Cell::new((0, 0, None)) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Signalled,
+    Slice,
+    TimedOut,
+}
+
+fn wait_sliced(addr: u32, timeout_us: u64, slice_us: u64, release: impl FnOnce()) -> Ended {
     let Some((s, mut g)) = enter(addr) else {
         release();
-        return true;
+        return Ended::Signalled;
     };
     let ticket = g.next;
     g.next += 1;
@@ -185,10 +214,10 @@ fn wait_sliced(addr: u32, timeout_us: u64, slice_us: u64, release: impl FnOnce()
             .flat_map(|q| q.iter())
             .any(|&(t, p)| t == ticket && p);
         if picked {
-            break true;
+            break Ended::Signalled;
         }
         let guest = match end.map(Deadline::left) {
-            Some(None) => break false,
+            Some(None) => break Ended::TimedOut,
             Some(left) => left,
             None => None,
         };
@@ -198,7 +227,7 @@ fn wait_sliced(addr: u32, timeout_us: u64, slice_us: u64, release: impl FnOnce()
             .filter(|_| !timed || crate::clock::stopped())
             .map(|t| t.saturating_duration_since(Instant::now()));
         if host.is_some_and(|left| left.is_zero()) {
-            break true;
+            break Ended::Slice;
         }
         g = match guest.into_iter().chain(host).min() {
             None => s.wake.wait(g).unwrap_or_else(PoisonError::into_inner),
@@ -226,7 +255,7 @@ pub fn waiters(addr: u32) -> usize {
 /// The pause between two calls of a wait that is only meant to end by a signal (tests).
 #[cfg(test)]
 pub fn wait_strict(addr: u32, timeout_us: u64, release: impl FnOnce()) -> bool {
-    wait_sliced(addr, timeout_us, 0, release)
+    wait_sliced(addr, timeout_us, 0, release) != Ended::TimedOut
 }
 
 /// The slice as a duration (tests).
@@ -235,6 +264,7 @@ pub const SLICE: std::time::Duration = std::time::Duration::from_millis(2);
 
 #[cfg(test)]
 mod tests {
+    use super::{AT_ONCE, MOST_DOUBLED, QUIET};
     use super::{SLICE, find, forget, signal, wait, wait_strict, waiters};
     use crate::lv2::sync_tests::until;
     use std::sync::mpsc;
@@ -306,6 +336,43 @@ mod tests {
         assert!(t.elapsed() >= SLICE && t.elapsed() < Duration::from_secs(1));
         assert!(wait(AT, 60_000_000, || {}));
         assert!(!wait(AT, 500, || {}), "shorter than a slice");
+    }
+
+    #[test]
+    fn a_thread_that_finds_nothing_looks_less_often() {
+        const AT: u32 = 0x9000_00A0;
+        let doubled = || QUIET.get().1;
+        let _one = crate::world::test_lock();
+        // Work in between is no idling, whatever the host's load does to the waits below.
+        for _ in 0..2 {
+            std::thread::sleep(AT_ONCE);
+            assert!(wait(AT, 0, || {}));
+            assert_eq!(doubled(), 0);
+        }
+        for n in 1..=6 {
+            // As if it came back at once.
+            QUIET.set((AT, doubled(), Some(Instant::now())));
+            let t = Instant::now();
+            assert!(wait(AT, 0, || {}));
+            if doubled() != 0 {
+                assert_eq!(doubled(), n.min(MOST_DOUBLED));
+                assert!(t.elapsed() >= SLICE * (1 << doubled()));
+            }
+        }
+        // Its own timeout is still kept.
+        QUIET.set((AT, MOST_DOUBLED, Some(Instant::now())));
+        assert!(!wait(AT, 3000, || {}) || doubled() == 0);
+        // A signal ends the quiet.
+        let signalled = (0..20).any(|_| {
+            QUIET.set((AT, MOST_DOUBLED, Some(Instant::now())));
+            assert!(wait(AT, 0, || signal_from_another_thread(AT)));
+            QUIET.get().2.is_none()
+        });
+        assert!(signalled);
+    }
+
+    fn signal_from_another_thread(addr: u32) {
+        std::thread::spawn(move || signal(addr, true));
     }
 
     /// A pause stops the guest's clock: no time-out comes of it, and the waits still come back to

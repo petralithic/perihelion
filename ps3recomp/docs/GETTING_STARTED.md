@@ -196,11 +196,11 @@ finds, plus `spu_workloads.c`, `jobmods_register.c` and
 `taskset_policy_bytes.c` when they exist.
 
 The generated file registers each lifted image with the runtime by content
-fingerprint (`spu_workload_register` / `spu_workload_register_img` in
-`runtime/spu/spu_workload.c`); cellSpurs then runs the lifted code when the
+fingerprint (`spu_workload_register_img` in
+`crates/runtime/src/spu/images.rs`); cellSpurs then runs the lifted code when the
 game hands it a matching image. SPU code that is not lifted (for example a job
 body the game DMAs into local store at run time) is not an error: it runs in
-the SPU interpreter (`runtime/spu/spu_interp.c`), slower, and when it branches
+the SPU interpreter (`crates/runtime/src/spu/interp`), slower, and when it branches
 to a lifted entry the lifted code resumes
 ([SPU_INTERPRETER_LIFTED_HANDOFF.md](SPU_INTERPRETER_LIFTED_HANDOFF.md)).
 The lifter itself is documented in [SPU_LIFTER.md](SPU_LIFTER.md).

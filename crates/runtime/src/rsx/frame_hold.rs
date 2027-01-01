@@ -55,18 +55,6 @@ impl FrameHold {
     }
 }
 
-/// `int rsx_frame_hold(rsx_frame_hold_state* s, u32 skipped, u32 limit)`: [`FrameHold::present`].
-///
-/// # Safety
-///
-/// `s` points to a state only this thread uses during the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_frame_hold(s: *mut FrameHold, skipped: u32, limit: u32) -> i32 {
-    let held = crate::prewarm::ffi::held();
-    // SAFETY: the caller's contract.
-    unsafe { s.as_mut() }.map_or(0, |s| i32::from(s.present_during(held, skipped, limit)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

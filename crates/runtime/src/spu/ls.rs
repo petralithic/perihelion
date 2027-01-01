@@ -111,6 +111,58 @@ pub mod cmd {
     pub const GETL: u32 = 0x44;
 }
 
+/// Main memory that a job reads where it is, in place of a copy in local store. Other threads can
+/// write it, so it is a pointer and not a slice: whoever reads it has a reason to know they don't.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    p: *const u8,
+    len: u32,
+}
+
+impl View {
+    /// # Safety
+    /// `p` is readable for `len` bytes for as long as the view is used.
+    #[must_use]
+    pub const unsafe fn new(p: *const u8, len: u32) -> Self {
+        Self { p, len }
+    }
+    #[must_use]
+    pub const fn as_ptr(self) -> *const u8 {
+        self.p
+    }
+    #[must_use]
+    pub const fn len(self) -> u32 {
+        self.len
+    }
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+    /// Asks for up to `most` bytes of it from the start, to have them near when they are read: what
+    /// the MFC's transfer did beside the SPU's work. Reads nothing and never faults.
+    #[inline]
+    pub fn fetch(self, most: u32) {
+        /// A cache line: Apple's are twice everyone else's.
+        const LINE: usize = if cfg!(target_vendor = "apple") {
+            128
+        } else {
+            64
+        };
+        for at in (0..self.len.min(most) as usize).step_by(LINE) {
+            super::mfc::prefetch(self.p.wrapping_add(at));
+        }
+    }
+    /// The view from `at` on, empty past its end.
+    #[must_use]
+    pub const fn from(self, at: u32) -> Self {
+        let at = if at < self.len { at } else { self.len };
+        Self {
+            p: self.p.wrapping_add(at as usize),
+            len: self.len - at,
+        }
+    }
+}
+
 /// The SPU's MFC as a native kernel drives it: each call is the channel writes compiled SPU
 /// code makes (LSA, EAL, size, tag, command; EAH left as it is), so the runtime's DMA engine
 /// does exactly what it would for the lifted code. `ls` is the kernel's view of the local
@@ -119,6 +171,11 @@ pub trait Mfc {
     fn dma(&mut self, ls: &Ls, lsa: u32, eal: u32, size: u32, tag: u32, cmd: u32);
     /// Write the tag mask, request "all" completion and read the tag status.
     fn wait_all(&mut self, mask: u32);
+    /// `[ea, ea + size)` of main memory to read in place of a GET, for a job that knows nothing
+    /// writes it until the job is done with it. None: make the GET.
+    fn view(&mut self, _ls: &Ls, _ea: u32, _size: u32) -> Option<View> {
+        None
+    }
 }
 
 #[cfg(test)]

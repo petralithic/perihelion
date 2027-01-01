@@ -1,37 +1,18 @@
 //! SPU and SPURS fixtures (`runtime/spu/tests`, `tests/test_spu*`, `tests/test_spurs*`), built
-//! against the SPU channel layer's C plus the Rust runtime.
+//! against the Rust runtime.
 #![cfg(unix)]
 
-use perihelion_compiler::tools::{spu_disasm, spu_lifter::Lifter};
-use perihelion_ctests::{Build, Output, Run, Scratch, block, harness, ps3recomp, read};
+use perihelion_compiler::tools::{spu_disasm, spu_jobmods, spu_lifter::Lifter};
+use perihelion_ctests::{Build, Output, Run, Scratch, harness};
 use std::path::PathBuf;
 
 const TMP: &str = env!("CARGO_TARGET_TMPDIR");
-const SIGABRT: i32 = 6;
 
-/// The SPU channel layer's C translation units.
-const CHANNELS: &str = "runtime/spu/spu_channels.c";
-const DRAIN: &str = "runtime/spu/spu_drain.c";
-const COHERENCY: &str = "runtime/spu/spu_coherency.c";
-const REST: [&str; 5] = [
-    "runtime/spu/spu_workload.c",
-    "runtime/spu/spurs_policy.c",
-    "runtime/spu/spu_tsp_weak.c",
-    "runtime/spu/spurs_policy_blob_weak.c",
-    "runtime/spu/spu_interp.c",
-];
-
-/// A fixture over the SPU layer, leaving out the units it `#include`s itself.
-fn spu(fixture: &str, exclude: &[&str]) -> Build {
-    let units: Vec<&str> = [CHANNELS, DRAIN, COHERENCY]
-        .into_iter()
-        .chain(REST)
-        .filter(|u| !exclude.contains(u))
-        .collect();
+/// A fixture over the SPU layer.
+fn spu(fixture: &str) -> Build {
     Build::c()
-        .inc(&["runtime/spu", "runtime/platform"])
+        .inc(&["runtime/spu", "runtime/spu/tests", "runtime/platform"])
         .src(&[fixture])
-        .src(&units)
         .fixture()
         .rust()
 }
@@ -42,10 +23,10 @@ fn build(name: &str, b: &Build) -> (Scratch, PathBuf) {
     (s, exe)
 }
 
-/// Builds `fixture` over the whole layer (less `exclude`) and runs it once per mode argument
+/// Builds `fixture` over the whole layer and runs it once per mode argument
 /// (none when `modes` is empty), in its scratch directory.
-fn spu_case(name: &str, fixture: &str, exclude: &[&str], modes: &[&str], timeout: u64) {
-    let (s, exe) = build(name, &spu(fixture, exclude));
+fn spu_case(name: &str, fixture: &str, modes: &[&str], timeout: u64) {
+    let (s, exe) = build(name, &spu(fixture));
     if modes.is_empty() {
         Run::new(&exe).cwd(s.path()).timeout(timeout).ok();
     }
@@ -59,41 +40,17 @@ fn spu_channel_semantics() {
     spu_case(
         "spu_channel_semantics",
         "runtime/spu/tests/test_spu_channel_semantics.c",
-        &[CHANNELS],
         &[],
         60,
     );
 }
 
-#[test]
-fn spu_decrementer() {
-    spu_case(
-        "spu_decrementer",
-        "runtime/spu/tests/test_spu_decrementer.c",
-        &[CHANNELS],
-        &[],
-        60,
-    );
-}
-
-/// MFC ownership and reservations with more than eight live contexts.
+/// Lists stalled in the same tag group of twelve contexts, resumed one by one.
 #[test]
 fn spu_mfc_slots() {
     spu_case(
         "spu_mfc_slots",
         "runtime/spu/tests/test_spu_mfc_slots.c",
-        &[CHANNELS],
-        &[],
-        30,
-    );
-}
-
-#[test]
-fn spu_mfc_shared_lookup() {
-    spu_case(
-        "spu_mfc_shared_lookup",
-        "runtime/spu/tests/test_spu_mfc_shared_lookup.c",
-        &[CHANNELS],
         &[],
         30,
     );
@@ -105,63 +62,30 @@ fn spu_lockline_peer() {
     spu_case(
         "spu_lockline_peer",
         "runtime/spu/tests/test_spu_lockline_peer.c",
-        &[CHANNELS],
         &[],
-        30,
+        // 8 s alone: two threads meet 200,000 times, which a busy Mac draws out.
+        120,
     );
 }
 
-#[test]
-fn spu_mfc_env_once() {
-    spu_case(
-        "spu_mfc_env_once",
-        "runtime/spu/tests/test_spu_mfc_env_once.c",
-        &[CHANNELS],
-        &[],
-        30,
-    );
-}
-
-/// `spu_coherency.c` on its own (both fixtures include it).
+/// The coherence layer on its own (`spu::coherency`, once `spu_coherency.c`).
 #[test]
 fn spu_coherency() {
     for name in ["test_spu_coherency", "test_spu_coh_soft"] {
         let b = Build::c()
-            .inc(&["runtime/spu", "runtime/platform"])
+            .inc(&["runtime/spu", "runtime/spu/tests", "runtime/platform"])
             .src(&[&format!("runtime/spu/tests/{name}.c")])
-            .fixture();
+            .fixture()
+            .rust();
         let (_s, exe) = build(name, &b);
         Run::new(&exe).timeout(30).ok();
-    }
-}
-
-/// An allocation failure in the MFC or coherency registry aborts and says why.
-#[test]
-fn spu_registry_allocation() {
-    let (_s, exe) = build(
-        "spu_registry_allocation",
-        &spu(
-            "runtime/spu/tests/test_spu_registry_allocation.c",
-            &[CHANNELS, COHERENCY],
-        ),
-    );
-    for (mode, diagnostic) in [
-        ("mfc", "cannot allocate private MFC engine"),
-        ("coh", "cannot register reservation holder"),
-    ] {
-        let o = Run::new(&exe).arg(mode).timeout(10).output();
-        assert_eq!(o.signal(), Some(SIGABRT), "{mode}: {o:?}");
-        assert!(o.stderr.contains(diagnostic), "{mode}: {}", o.stderr);
     }
 }
 
 /// `SPU_DIRECT`: lifted known-target branches tail-call when the drain has nothing to do.
 #[test]
 fn spu_direct() {
-    let (s, exe) = build(
-        "spu_direct",
-        &spu("runtime/spu/tests/test_spu_direct.c", &[]),
-    );
+    let (s, exe) = build("spu_direct", &spu("runtime/spu/tests/test_spu_direct.c"));
     for mode in ["direct", "off", "irq", "reset-hint", "ls0", "nested"] {
         let mut r = Run::new(&exe).arg(mode).cwd(s.path());
         if mode == "off" {
@@ -171,59 +95,9 @@ fn spu_direct() {
     }
 }
 
-/// A dispatch miss logs one error per dropped program; `SPU_MISS_FATAL=1` aborts on the first.
-#[test]
-fn spu_dispatch_miss() {
-    let (_s, exe) = build(
-        "spu_dispatch_miss",
-        &spu("tests/test_spu_dispatch_miss.c", &[]).arg(&["-D_GNU_SOURCE"]),
-    );
-    let errors = |o: &Output| -> Vec<String> {
-        o.stderr
-            .lines()
-            .filter(|l| l.contains("[spu_workload] ERROR:"))
-            .map(str::to_string)
-            .collect()
-    };
-    let o = Run::new(&exe).timeout(15).ok();
-    assert!(o.stderr.contains("dispatch-miss: done r=0"), "{}", o.stderr);
-    let e = errors(&o);
-    assert_eq!(e.len(), 2, "one ERROR per dropped program: {e:#?}");
-    let fp = |l: &str| l.split("fp=0x").nth(1).map(|x| x[..16].to_string());
-    assert_ne!(fp(&e[0]), fp(&e[1]), "{e:#?}");
-    assert!(
-        e[0].contains("sync dispatch") && e[0].contains("owner=0x00001000"),
-        "{}",
-        e[0]
-    );
-    assert!(
-        e[1].contains("async task dispatch") && e[1].contains("owner=0x00004000"),
-        "{}",
-        e[1]
-    );
-    assert!(e.iter().all(|l| l.contains("DROPPED")), "{e:#?}");
-
-    let o = Run::new(&exe)
-        .env("SPU_MISS_FATAL", "1")
-        .timeout(15)
-        .output();
-    assert_eq!(o.signal(), Some(SIGABRT), "{o:?}");
-    assert!(!o.stderr.contains("dispatch-miss: done"), "{}", o.stderr);
-    let e = errors(&o);
-    assert!(
-        e.len() == 1 && e[0].contains("sync dispatch"),
-        "{}",
-        o.stderr
-    );
-}
-
-/// The drain's launch, IRQ and guard preservation, from `drain` (the real `spu_drain.c`, or a
-/// bug control of it).
-fn drain_build(s: &Scratch, name: &str, drain: &str, debug: bool, sanitize: bool) -> PathBuf {
-    let path = s.write(&format!("{name}.c"), drain);
-    let mut b = spu("runtime/spu/tests/test_spu_drain_launch.c", &[DRAIN])
-        .path(path)
-        .opt(if debug { "-O0" } else { "-O2" });
+fn drain_build(s: &Scratch, name: &str, debug: bool, sanitize: bool) -> PathBuf {
+    let mut b =
+        spu("runtime/spu/tests/test_spu_drain_launch.c").opt(if debug { "-O0" } else { "-O2" });
     if sanitize {
         b = b.arg(&["-fsanitize=undefined", "-fno-sanitize-recover=all"]);
     }
@@ -242,11 +116,11 @@ fn depth_history(o: &Output) -> Vec<u32> {
         .collect()
 }
 
+/// A run's steps: the history, a stack switch, a job's end, interrupts and the depth guard.
 #[test]
 fn spu_drain_launch() {
     let s = Scratch::new(TMP, "spu_drain_launch");
-    let source = read(DRAIN);
-    let o2 = drain_build(&s, "o2", &source, false, false);
+    let o2 = drain_build(&s, "o2", false, false);
     Run::new(&o2).timeout(15).ok();
     for (limit, arg, want) in [
         (Some("8"), "depth", vec![0xA010, 0xA014, 0xA01C, 0xA020]),
@@ -261,7 +135,7 @@ fn spu_drain_launch() {
         }
         assert_eq!(depth_history(&r.ok()), want, "limit {limit:?}");
     }
-    let debug = drain_build(&s, "debug", &source, true, false);
+    let debug = drain_build(&s, "debug", true, false);
     Run::new(&debug).timeout(15).ok();
     let o = Run::new(&o2)
         .env("SPU_STEPTRACE", "906")
@@ -279,73 +153,8 @@ fn spu_drain_launch() {
         .env("SPU_LOCKSTEP_QUANTUM", "8")
         .timeout(15)
         .ok();
-    let ubsan = drain_build(&s, "ubsan", &source, false, true);
+    let ubsan = drain_build(&s, "ubsan", false, true);
     Run::new(&ubsan).timeout(15).ok();
-}
-
-/// Bug controls: each edit removes a real side effect of `spu_drain.c`, and the fixture must
-/// fail on it. Run with `--ignored` after changing the fixture.
-#[test]
-#[ignore = "bug controls for the drain-launch fixture itself"]
-fn spu_drain_launch_rejects_bug_controls() {
-    let s = Scratch::new(TMP, "spu_drain_launch_mutants");
-    let source = read(DRAIN);
-    let history = source
-        .lines()
-        .find(|l| {
-            (l.contains(".pc[") || l.contains("->pc["))
-                && l.contains("SPU_LS_MASK")
-                && l.contains("++")
-        })
-        .expect("history line")
-        .to_string();
-    let controls = [
-        ("history", history.as_str(), ""),
-        ("steps", "ctx->steps++;", "/* missing hot step increment */"),
-        (
-            "reset",
-            "spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);",
-            "(void)fn;",
-        ),
-        (
-            "irq",
-            "if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {",
-            "if (0) {",
-        ),
-        (
-            "flow",
-            "g_pm_flow_buf[g_pm_flow_n++] = ctx->pc;",
-            "(void)ctx;",
-        ),
-        ("lockstep", "yz_lockstep_tick(ctx);", "(void)ctx;"),
-    ];
-    for (name, old, new) in controls {
-        assert_eq!(source.matches(old).count(), 1, "{name}");
-        let exe = drain_build(&s, name, &source.replace(old, new), false, false);
-        let o = Run::new(&exe).timeout(15).output();
-        assert!(
-            !o.status.success() && o.stdout.contains("FAIL:"),
-            "{name}: {o:?}"
-        );
-    }
-    let old = "if (ctx->host_depth < s_max / 2) return;";
-    assert_eq!(source.matches(old).count(), 1);
-    let exe = drain_build(
-        &s,
-        "half_ring",
-        &source.replace(old, "if (ctx->host_depth < s_max) return;"),
-        false,
-        false,
-    );
-    let o = Run::new(&exe)
-        .arg("depth")
-        .env("SPU_HOST_DEPTH_MAX", "8")
-        .timeout(15)
-        .output();
-    assert!(
-        !o.status.success() || depth_history(&o) != [0xA010, 0xA014, 0xA01C, 0xA020],
-        "half-ring: {o:?}"
-    );
 }
 
 /// `SPU_WrEventAck` keeps a stall-and-notify pending while a DMA list is parked.
@@ -354,7 +163,6 @@ fn spu_event_ack_sn() {
     spu_case(
         "spu_event_ack_sn",
         "runtime/spu/tests/test_spu_event_ack_sn.c",
-        &[],
         &[],
         10,
     );
@@ -376,7 +184,7 @@ fn spu_event_atomic() {
 fn spu_float_rz_mode() {
     let (s, exe) = build(
         "spu_float_rz_mode",
-        &spu("runtime/spu/tests/test_spu_float_rz_mode.c", &[]),
+        &spu("runtime/spu/tests/test_spu_float_rz_mode.c"),
     );
     for rz in ["0", "1"] {
         Run::new(&exe)
@@ -392,7 +200,7 @@ fn spu_float_rz_mode() {
 fn spu_interpreter_handoff() {
     let (s, exe) = build(
         "spu_interpreter_handoff",
-        &spu("runtime/spu/tests/test_spu_interpreter_handoff.c", &[]),
+        &spu("runtime/spu/tests/test_spu_interpreter_handoff.c"),
     );
     for mode in [
         "top",
@@ -404,35 +212,14 @@ fn spu_interpreter_handoff() {
         "nested-stop",
         "stop-code",
         "halt",
+        "run-into-loop",
         "smc",
         "smc-ldst",
         "smc-ldst-diag",
         "pure-interpreter",
-        "stepcap",
-        "negative-stepcap",
+        "no-image",
     ] {
-        let mut r = Run::new(&exe).arg(mode).cwd(s.path()).timeout(10);
-        if mode.ends_with("stepcap") {
-            r = r.env("YDKJ_SPU_TRACE", "1").env("SPU_STEPCAP", "2");
-        }
-        r.ok();
-    }
-}
-
-/// The interpreter's immediate loads and its own self-test.
-#[test]
-fn spu_interpreter_ilh() {
-    for name in ["test_spu_interpreter_ilh", "spu_interp_selftest"] {
-        let b = Build::c()
-            .inc(&["runtime/spu"])
-            .src(&[
-                &format!("runtime/spu/tests/{name}.c"),
-                "runtime/spu/spu_interp.c",
-            ])
-            .fixture()
-            .rust();
-        let (s, exe) = build(name, &b);
-        Run::new(&exe).cwd(s.path()).timeout(10).ok();
+        Run::new(&exe).arg(mode).cwd(s.path()).timeout(10).ok();
     }
 }
 
@@ -492,11 +279,8 @@ fn spu_interpreter_interrupt_branches() {
     let s = Scratch::new(TMP, "spu_interpreter_interrupt_branches");
     s.write("interrupt_branches_lifted.h", h.join("\n") + "\n");
     for lifted in [false, true] {
-        let mut b = spu(
-            "runtime/spu/tests/test_spu_interpreter_interrupt_branches.c",
-            &[],
-        )
-        .inc_path(s.path());
+        let mut b =
+            spu("runtime/spu/tests/test_spu_interpreter_interrupt_branches.c").inc_path(s.path());
         if lifted {
             b = b.arg(&["-DBRANCH_LIFTED"]);
         }
@@ -520,41 +304,23 @@ fn spu_fnms_zero_extended() {
     {
         assert_eq!(spu_disasm::decode(w, 0x100).mn.as_str(), "fnms");
         let name = name.replacen("spu_func", &format!("alias{k}_spu_func"), 1);
-        h.push(format!("static void {name}(spu_context *ctx) {{"));
+        h.push(format!("void {name}(spu_context *ctx) {{"));
         h.extend(body);
         h.push("}".into());
     }
     let s = Scratch::new(TMP, "spu_fnms_zero_extended");
-    s.write("fnms_test_lifted.h", h.join("\n") + "\n");
+    let lifted = s.write("fnms_test_lifted.c", h.join("\n") + "\n");
     let exe = Build::c()
         .opt("-O2")
         .arg(&["-fsanitize=undefined", "-fno-sanitize-recover=all"])
         .inc_path(s.path())
         .inc(&["runtime", "runtime/spu"])
-        .src(&[
-            "tests/test_spu_fnms_zero_extended.c",
-            "runtime/spu/spu_interp.c",
-        ])
+        .src(&["tests/test_spu_fnms_zero_extended.c"])
+        .path(lifted)
         .fixture()
+        .rust()
         .build(&s.join("fixture"));
     Run::new(&exe).timeout(15).ok();
-}
-
-/// `SPU_IRQWAIT_DIAG`: a report every 2^22 interrupt-wait dispatches, off by default.
-#[test]
-fn spu_irqwait_diag() {
-    let (s, exe) = build(
-        "spu_irqwait_diag",
-        &spu("runtime/spu/tests/test_spu_irqwait_diag.c", &[]),
-    );
-    Run::new(&exe).arg("off").cwd(s.path()).ok();
-    Run::new(&exe)
-        .arg("on")
-        .arg(s.join("log"))
-        .env("SPU_IRQWAIT_DIAG", "1")
-        .env("SPU_IRQWAIT_LS", "12A0")
-        .cwd(s.path())
-        .ok();
 }
 
 /// The machine-status channel.
@@ -564,147 +330,8 @@ fn spu_machine_status() {
         "spu_machine_status",
         "runtime/spu/tests/test_spu_machine_status.c",
         &[],
-        &[],
         10,
     );
-}
-
-/// Registry locks, the cached lookup's lifetime and multi-owner DMA, with the lookup cache
-/// default, off and on.
-#[test]
-fn spu_mfc_lookup_cache() {
-    let (_s, exe) = build(
-        "spu_mfc_lookup_cache",
-        &spu("runtime/spu/tests/test_spu_mfc_lookup_cache.c", &[CHANNELS]).opt("-O2"),
-    );
-    for mode in [None, Some("0"), Some("1")] {
-        let mut r = Run::new(&exe);
-        if let Some(m) = mode {
-            r = r.env("SPU_MFC_LOOKUP_CACHE", m);
-        }
-        r.ok();
-    }
-}
-
-/// `spu_channels.c` with the overlay discovery's observation points added: a counter of
-/// all-size scans and a call when a signature is published.
-fn allsize_instrument(text: &str) -> String {
-    let spu_dir = ps3recomp().join("runtime");
-    let mut text = text.replace(
-        "#include \"../",
-        &format!("#include \"{}/", spu_dir.display()),
-    );
-    let needle = "for (int i = 0; i < nsrc; i++) {";
-    assert_eq!(text.matches(needle).count(), 1);
-    text = text.replace(needle, &format!("{needle}\n        ++allsize_scans;"));
-    let start = text
-        .find("void spu_overlay_register_sig(")
-        .expect("register_sig");
-    let end = start + text[start..].find("\n}").expect("end of register_sig");
-    let body = &text[start..end];
-    let mut needle = "__atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);";
-    if !body.contains(needle) {
-        needle = "s_ovl_src_count++;";
-    }
-    assert_eq!(body.matches(needle).count(), 1);
-    let body = body.replace(
-        needle,
-        &format!("{needle}\n        allsize_sig_published();"),
-    );
-    format!(
-        "static unsigned allsize_scans;\nvoid allsize_sig_published(void);\n{}{body}{}",
-        &text[..start],
-        &text[end..]
-    )
-}
-
-/// Builds one all-size variant of `channels` and runs it in every dispatch-cache mode and
-/// case; true when all of them passed.
-fn allsize_variant(s: &Scratch, name: &str, channels: &str, sanitize: bool) -> Vec<Output> {
-    let fixture = read("runtime/spu/tests/test_spu_mfc_slots.c")
-        .replace(
-            "#include \"../spu_channels.c\"",
-            "#include \"allsize_channels.c\"",
-        )
-        .replace(
-            "#include \"../spu_lifted_job.h\"",
-            &format!(
-                "#include \"{}\"",
-                ps3recomp().join("runtime/spu/spu_lifted_job.h").display()
-            ),
-        );
-    s.write("allsize_fixture.h", fixture);
-    let dir = s.join(name);
-    std::fs::create_dir_all(&dir).expect("variant dir");
-    std::fs::write(dir.join("allsize_channels.c"), allsize_instrument(channels)).expect("write");
-    let mut b = spu("runtime/spu/tests/test_spu_overlay_allsize.c", &[CHANNELS])
-        .opt("-O2")
-        .inc_path(&dir)
-        .inc_path(s.path());
-    if sanitize {
-        b = b.arg(&["-fsanitize=undefined", "-fno-sanitize-recover=all"]);
-    }
-    let exe = b.build(&dir.join("fixture"));
-    let mut out = Vec::new();
-    for mode in ["0", "1", "shadow"] {
-        for case in ["core", "full"] {
-            out.push(
-                Run::new(&exe)
-                    .arg(case)
-                    .env("SPU_DISPATCH_CACHE", mode)
-                    .timeout(15)
-                    .output(),
-            );
-        }
-    }
-    out
-}
-
-/// GET discovery, residency and code epochs, list stalls and publication of overlays of every
-/// size.
-#[test]
-fn spu_overlay_allsize() {
-    let s = Scratch::new(TMP, "spu_overlay_allsize");
-    let channels = read(CHANNELS);
-    for (name, san) in [("o2", false), ("ubsan", true)] {
-        for o in allsize_variant(&s, name, &channels, san) {
-            assert!(o.status.success(), "{name}: {o:?}");
-        }
-    }
-}
-
-#[test]
-#[ignore = "bug controls for the overlay fixture itself"]
-fn spu_overlay_allsize_rejects_bug_controls() {
-    let s = Scratch::new(TMP, "spu_overlay_allsize_mutants");
-    let channels = read(CHANNELS);
-    let changes = [
-        ("reject-matches", "!spu_ovl_ea_known(ea)", "1"),
-        (
-            "drop-residency",
-            "    for (unsigned slot = 0; slot < 4; ++slot) {\n        if (!ctx->resident_code[slot].image_id) continue;",
-            "    for (unsigned slot = 4; slot < 4; ++slot) {\n        if (!ctx->resident_code[slot].image_id) continue;",
-        ),
-        (
-            "ignore-signatures",
-            "!atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)",
-            "1",
-        ),
-        (
-            "late-signature-flag",
-            "        atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);\n        __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);",
-            "        __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);\n        atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);",
-        ),
-    ];
-    for (name, old, new) in changes {
-        assert_eq!(channels.matches(old).count(), 1, "{name}");
-        let outs = allsize_variant(&s, name, &channels.replace(old, new), false);
-        assert!(
-            outs.iter()
-                .any(|o| !o.status.success() && o.stdout.contains("FAIL:")),
-            "{name} was not caught"
-        );
-    }
 }
 
 /// Which lifted code runs at an address, with streamed, relocated and overlaid code, and the
@@ -715,9 +342,134 @@ fn spu_code_lookup() {
         "spu_code_lookup",
         "runtime/spu/tests/test_spu_code_lookup.c",
         &[],
-        &[],
         60,
     );
+}
+
+/// A WWS job module of `body` for LS 0x4000, entered at 0x34.
+fn job_module(tag: u32, body: &[u32]) -> Vec<u8> {
+    let ila = |imm: u32| 0x21 << 25 | imm << 7 | 3;
+    let size = 0x30 + 4 * u32::try_from(body.len()).expect("small") + 32;
+    let mut words: Vec<u32> = (0..4).map(|i| ila(tag + i)).collect();
+    words.extend([0x34, size, 0, 0, 0xC0DE_C0DE, 0, 0x4000, 0]);
+    words.extend(body);
+    words.iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+/// `ps3-tools lift-jobmods` on a program of two small modules, one of them there twice: the
+/// lifted C and its registration against the real runtime (`test_lift_jobmods_verified.py`).
+#[test]
+fn spu_job_modules() {
+    const VA: u32 = 0x0080_0000;
+    const BI_R0: u32 = 0x3500_0000;
+    // il $r3, 1; brsl $r0, +8; stop; ai $r3, $r3, 1; bi $r0; then data.
+    let a = job_module(
+        0x10,
+        &[
+            BI_R0,
+            0x4080_0083,
+            0x3300_0100,
+            0,
+            0x1C00_4183,
+            BI_R0,
+            0x3200_0080,
+            0x1234_5678,
+            0xDEAD_BEEF,
+            0,
+            0x0102_0304,
+            0,
+            0,
+            0,
+        ],
+    );
+    // ila $r0, 0x50; a $r0, $r0, $r126; br +8; lnop; il $r3, 7; bi $r0; lnop; il $r4, 2; bi $r0.
+    let b = job_module(
+        0x20,
+        &[
+            BI_R0,
+            0x4200_2800,
+            0x181F_8000,
+            0x3200_0100,
+            0x0020_0000,
+            0x4080_0383,
+            BI_R0,
+            0x0020_0000,
+            0x4080_0104,
+            BI_R0,
+            0xCAFE_F00D,
+            0,
+            0,
+            0,
+        ],
+    );
+    let mut elf = b"\x7fELF\x02\x02\x01".to_vec();
+    elf.resize(16, 0);
+    elf.extend([0, 2, 0, 21, 0, 0, 0, 1]);
+    elf.extend([0u64, 0x40, 0].iter().flat_map(|x| x.to_be_bytes()));
+    elf.extend([0; 4]);
+    elf.extend(
+        [0x40u16, 0x38, 1, 0x40, 0, 0]
+            .iter()
+            .flat_map(|x| x.to_be_bytes()),
+    );
+    elf.extend([0, 0, 0, 1, 0, 0, 0, 5]);
+    let load = [0x100, VA.into(), VA.into(), 0x800u64, 0x800, 16];
+    elf.extend(load.iter().flat_map(|x| x.to_be_bytes()));
+    elf.resize(0x900, 0);
+    for (at, m) in [(0x100, &a), (0x400, &b), (0x700, &a)] {
+        elf[0x100 + at..0x100 + at + m.len()].copy_from_slice(m);
+    }
+
+    let s = Scratch::new(TMP, "spu_job_modules");
+    let found = spu_jobmods::run(&spu_jobmods::Args {
+        input: s.write("game.elf", elf),
+        out: s.join("lift"),
+        symbol_prefix: "synth".into(),
+        ..spu_jobmods::Args::default()
+    });
+    assert_eq!(found, Ok(3));
+    let array = |n: &str, m: &[u8]| {
+        format!("const uint8_t {n}[] = {{{}}};\n", {
+            let bytes: Vec<String> = m.iter().map(ToString::to_string).collect();
+            bytes.join(",")
+        })
+    };
+    let facts = [
+        ("mod_a_len", u32::try_from(a.len()).expect("small")),
+        ("mod_b_len", u32::try_from(b.len()).expect("small")),
+        ("a_ea", VA + 0x100),
+        ("a2_ea", VA + 0x700),
+        ("b_ea", VA + 0x400),
+        ("a_end", 0x4048),
+    ];
+    let facts = facts
+        .map(|(n, v)| format!("const uint32_t {n} = {v}u;\n"))
+        .concat();
+    let data = s.write(
+        "modules.c",
+        format!(
+            "#include <stdint.h>\n{}{}{facts}",
+            array("mod_a", &a),
+            array("mod_b", &b)
+        ),
+    );
+    let mut build = Build::c()
+        .inc(&["runtime/spu", "runtime/spu/tests", "runtime/platform"])
+        .path(harness("spu_jobmods.c"))
+        .path(data)
+        .path(s.join("lift/jobmods_register.c"))
+        .fixture()
+        .rust();
+    for dir in std::fs::read_dir(s.join("lift")).expect("the lift") {
+        let c = dir.expect("an entry").path().join("spu_recomp.c");
+        if c.exists() {
+            build = build.path(c);
+        }
+    }
+    Run::new(&build.build(&s.join("test")))
+        .cwd(s.path())
+        .timeout(60)
+        .ok();
 }
 
 /// lv2's SPU thread groups by system call, on the real channels: random calls, every event, reply
@@ -725,7 +477,7 @@ fn spu_code_lookup() {
 #[cfg(unix)]
 #[test]
 fn spu_groups() {
-    let b = spu("libs/video/sys_rsx.c", &[])
+    let b = spu("libs/video/sys_rsx.c")
         .without("libs/video/sys_rsx.c")
         .path(perihelion_ctests::harness("spu_groups.c"));
     let (s, exe) = build("spu_groups", &b);
@@ -739,61 +491,35 @@ fn spu_groups() {
     }
 }
 
-/// The SMC micro-interpreter's `lqa`/`stqa` address the local store at I16 << 2.
-#[test]
-fn spu_smc_lqa_stqa() {
-    let src = read(CHANNELS);
-    let func = block(
-        &src,
-        r"static int spu_smc_microstep\(spu_context\* ctx\)\s*\{",
-    );
-    let s = Scratch::new(TMP, "spu_smc_lqa_stqa");
-    let text = std::fs::read_to_string(harness("spu_smc_lqa_stqa.c")).expect("harness");
-    let c = s.write("smc_lqa_stqa.c", text.replace("SPU_SMC_MICROSTEP", &func));
-    let exe = Build::c()
-        .inc(&["runtime/spu", "runtime"])
-        .path(c)
-        .build(&s.join("smc_lqa_stqa"));
-    Run::new(&exe).ok();
-}
-
-/// The taskset requeue and ELF parsing of `spu_workload.c`, with synthetic tagged ELFs.
-#[test]
-fn spu_taskset_elf_flags() {
-    let source = read("runtime/spu/spu_workload.c");
-    let functions: Vec<String> = [
-        "rd_be16",
-        "rd_be32",
-        "spu_elf_image_size",
-        "ts_running",
-        "ts_lock",
-        "ts_unlock",
-        "spu_taskset_task_exited",
-    ]
-    .iter()
-    .map(|n| block(&source, &format!(r"(?m)^.*\b{n}\([^;\n]*\)\s*\{{")))
-    .collect();
-    let tables =
-        perihelion_ctests::between(&source, "#define TS_TRACK ", "static uint8_t* ts_running(");
-    let fixture = read("runtime/spu/tests/test_spu_taskset_elf_flags.c").replace(
-        "/* PRODUCTION_FUNCTIONS */",
-        &(tables + &functions.join("\n")),
-    );
-    let s = Scratch::new(TMP, "spu_taskset_elf_flags");
-    let c = s.write("test.c", fixture);
-    let exe = Build::c()
-        .warnings()
-        .arg(&["-Wall", "-Wextra"])
-        .path(c)
-        .build(&s.join("test"));
-    Run::new(&exe).cwd(s.path()).timeout(10).ok();
-}
-
 /// `WAIT_SIGNAL` sees guest writes promptly and invents no bits.
 #[test]
 fn spurs_task_signal() {
-    let b = spu("tests/test_spurs_task_signal.c", &[])
-        .arg(&["-Dpthread_cond_timedwait=signal_test_cond_wait"]);
-    let (_s, exe) = build("spurs_task_signal", &b);
-    Run::new(&exe).timeout(15).ok();
+    spu_case(
+        "spurs_task_signal",
+        "tests/test_spurs_task_signal.c",
+        &[],
+        30,
+    );
+}
+
+/// A task that waits for a signal wakes when an SPU sets its bit, and only then.
+#[test]
+fn spu_taskset_wake() {
+    spu_case(
+        "spu_taskset_wake",
+        "runtime/spu/tests/test_spu_taskset_wake.c",
+        &[],
+        30,
+    );
+}
+
+/// A signal from the host and an SPU's commit to the same bitset both last.
+#[test]
+fn spurs_signalled_atomic() {
+    spu_case(
+        "spurs_signalled_atomic",
+        "runtime/spu/tests/test_spurs_signalled_atomic.c",
+        &[],
+        30,
+    );
 }

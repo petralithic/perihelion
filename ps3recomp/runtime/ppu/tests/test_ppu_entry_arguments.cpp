@@ -8,13 +8,6 @@
 extern "C" {
 uint8_t* vm_base;
 // This loader fixture has no guest threads, SPUs, RSX, or diagnostic watchers.
-// Any attempt to use those subsystems is a test failure, not a success stub.
-uint32_t ppu_hle_inject_base=0x20000000;
-int spu_coh_is_reserved(uint32_t) { return 0; }
-void spu_coh_notify_write(uint32_t) { std::abort(); }
-void spu_lockline_lock(void) { std::abort(); }
-void spu_lockline_unlock(void) { std::abort(); }
-void cellGcm_ref_on_poll(void) { std::abort(); }
 uint32_t ppu_load_elf(const char*);
 int ppu_run(uint32_t, uint32_t);
 extern uint32_t ppu_vm_size;
@@ -49,6 +42,7 @@ static void entry(ppu_context* ctx) {
 }
 extern const func_entry function_table[]={{0x10000,entry,"entry"},{0,nullptr,nullptr}};
 extern const uint64_t function_table_count=1;
+#include "ppu_program.h"   // what the lifter writes after its table
 int main(int argc,char** argv) {
     if(argc!=3)return 2;
     vm_base=(uint8_t*)mmap(nullptr,0xE0000000ull,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);

@@ -20,7 +20,9 @@ pub mod np_lookup;
 pub mod np_offline;
 pub mod np_tus;
 pub mod np_util;
+pub mod offline_calls;
 pub mod rudp;
+pub mod sockets;
 pub mod ssl;
 pub mod sys_net;
 pub mod trophy;
@@ -30,8 +32,9 @@ pub mod trophy;
     reason = "the export table names every handler"
 )]
 use {
-    avc2::*, game_update::*, http::*, http_util::*, net::*, netctl::*, np::*, np_basic::*,
-    np_lookup::*, np_offline::*, np_tus::*, np_util::*, rudp::*, ssl::*, sys_net::*, trophy::*,
+    avc2::*, game_update::*, http::settings::*, http::*, http_util::*, net::*, netctl::*, np::*,
+    np_basic::*, np_lookup::*, np_offline::*, np_tus::*, np_util::*, rudp::setup::*, rudp::*,
+    sockets::*, ssl::*, sys_net::*, trophy::*,
 };
 
 /// The firmware names this directory serves.
@@ -86,6 +89,17 @@ pub static EXPORTS: &[crate::hle::Export] = crate::hle_exports![
     cellRudpGetState,
     cellRudpFlush,
     cellRudpPoll,
+    cellRudpSetEventHandler,
+    cellRudpEnableInternalIOThread,
+    cellRudpSetOption,
+    cellRudpTerminate,
+    cellRudpInitiate,
+    cellRudpRead,
+    cellRudpWrite,
+    cellRudpGetContextStatus,
+    cellRudpGetRemoteInfo,
+    cellRudpGetSizeReadable,
+    cellRudpGetSizeWritable,
     cellSslInit,
     cellSslEnd,
     cellSslCertificateLoader,
@@ -248,6 +262,19 @@ pub static EXPORTS: &[crate::hle::Export] = crate::hle_exports![
     cellHttpClientSetConnTimeout,
     cellHttpClientSetSendTimeout,
     cellHttpClientSetRecvTimeout,
+    cellHttpClientSetUserAgent,
+    cellHttpClientSetHeader,
+    cellHttpClientSetProxy,
+    cellHttpClientSetPipeline,
+    cellHttpClientSetKeepAlive,
+    cellHttpClientSetAutoRedirect,
+    cellHttpClientSetAutoAuthentication,
+    cellHttpClientSetCookieStatus,
+    cellHttpClientSetResponseBufferMax,
+    cellHttpClientSetVersion,
+    cellHttpClientSetSslCallback,
+    cellHttpClientCloseAllConnections,
+    cellHttpClientPollConnections,
     cellHttpCreateTransaction,
     cellHttpDestroyTransaction,
     cellHttpAbortTransaction,
@@ -269,4 +296,19 @@ pub static EXPORTS: &[crate::hle::Export] = crate::hle_exports![
     sys_net_open_dump,
     sys_net_read_dump,
     sys_net_close_dump,
+    accept,
+    bind,
+    connect,
+    inet_addr,
+    inet_ntop,
+    listen,
+    recv,
+    recvfrom,
+    send,
+    sendto,
+    setsockopt,
+    shutdown,
+    socket,
+    socketclose,
+    socketselect,
 ];

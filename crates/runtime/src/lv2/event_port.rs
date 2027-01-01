@@ -6,7 +6,7 @@
 
 use std::sync::{Mutex as HostMutex, MutexGuard, PoisonError};
 
-use super::cell::{EAGAIN, EBUSY, EISCONN, ENOTCONN, ESRCH, OK};
+use super::cell::{EBUSY, EISCONN, ENOTCONN, ESRCH, OK, Turn};
 use super::event_queue::{self as queue, Event, Refused};
 
 /// Ports alive at once.
@@ -23,6 +23,7 @@ struct Port {
 }
 
 static TABLE: [HostMutex<Option<Port>>; MAX] = [const { HostMutex::new(None) }; MAX];
+static TURN: Turn = Turn::new();
 
 fn lock(m: &'static HostMutex<Option<Port>>) -> MutexGuard<'static, Option<Port>> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -43,14 +44,14 @@ fn connected(link: Option<Link>) -> bool {
 /// # Errors
 /// `EAGAIN` when all [`MAX`] are in use.
 pub fn create(name: u64) -> Result<u32, i32> {
-    for (id, m) in (1..).zip(&TABLE) {
-        let mut p = lock(m);
-        if p.is_none() {
+    TURN.give(MAX, |i| {
+        let mut p = lock(&TABLE[i]);
+        let free = p.is_none();
+        if free {
             *p = Some(Port { name, link: None });
-            return Ok(id);
         }
-    }
-    Err(EAGAIN)
+        free
+    })
 }
 
 /// `sys_event_port_destroy`.
@@ -159,36 +160,13 @@ pub mod ffi {
     /// Offers an event to the interpreted worker behind queue `q`, whose completion queue is the
     /// next one. The worker's `sys_spu_thread_receive_event` reads the event staged here. True
     /// when a worker took it: nothing else drains its start queue, so it must not be queued too.
-    #[allow(clippy::missing_const_for_fn, reason = "const only in test builds")]
     fn offer_to_worker(q: u32, data: [u64; 3]) -> bool {
-        #[cfg(not(test))]
-        {
-            unsafe extern "C" {
-                static g_spu_pending_evt: [AtomicU32; 3];
-                static g_spu_pending_evt_valid: AtomicU32;
-            }
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "an SPU takes the low words"
-            )]
-            let words = data.map(|d| d as u32);
-            // SAFETY: C globals of the same size and alignment (`spu_interp.c`).
-            let (staged, valid) = unsafe { (&g_spu_pending_evt, &g_spu_pending_evt_valid) };
-            for (s, w) in staged.iter().zip(words) {
-                s.store(w, Ordering::Relaxed);
-            }
-            valid.store(1, Ordering::Release);
-            let taken = run_worker(q + 1, words[1]);
-            if !taken {
-                valid.store(0, Ordering::Release);
-            }
-            taken
-        }
-        #[cfg(test)]
-        {
-            let _ = (q, data);
-            false
-        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "an SPU takes the low words"
+        )]
+        let words = data.map(|d| d as u32);
+        crate::spu::interp::with_event(words, || run_worker(q + 1, words[1]))
     }
 
     /// `int64_t sys_event_port_create(ppu_context*)`: r3 = id out (u32*), r4 = type, r5 = name.

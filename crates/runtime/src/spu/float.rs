@@ -7,10 +7,11 @@
 //!
 //! The `*_exact` functions compute those rules with integers. [`Fpu`] picks a faster form
 //! when the thread runs with the floating-point control register at round toward zero with
-//! flush to zero (on ARM64, FPCR = [`FPCR_RZ_FZ`], which the PS3 runtime sets on its SPU
-//! threads): the host's own single-precision op then gives the SPU's answer whenever that
-//! answer is finite and below the largest single, and every other lane takes the exact form.
-//! Both give the same bits; the fast one is a single host instruction for the common case.
+//! flush to zero (on ARM64, FPCR = [`FPCR_RZ_FZ`]; on x86-64, MXCSR with [`MXCSR_RZ_FZ`]; the
+//! PS3 runtime sets it around SPU code, `spu::float_mode`): the host's
+//! own single-precision op then gives the SPU's answer whenever that answer is finite and below
+//! the largest single, and every other lane takes the exact form. Both give the same bits; the
+//! fast one is a host instruction or a few for the common case.
 //!
 //! The rsqrt and reciprocal estimates ([`frsqest`], [`frest`], [`fi`]) follow the SPU's tables and
 //! interpolation step exactly, so code that refines them with a Newton step gets the SPU's
@@ -18,6 +19,11 @@
 
 /// ARM64 FPCR with FZ (bit 24) set and RMode = round toward zero (bits 22 and 23).
 pub const FPCR_RZ_FZ: u64 = 0x01C0_0000;
+
+/// The MXCSR bits that make x86-64's single-precision ops truncate and flush: round toward zero
+/// (bits 13 and 14), results flushed to zero (FTZ, bit 15) and exponent-0 operands read as zeros
+/// (DAZ, bit 6). The other bits change no result: exception flags and masks.
+pub const MXCSR_RZ_FZ: u32 = 0xE040;
 
 const SIGN: u32 = 0x8000_0000;
 
@@ -33,7 +39,16 @@ pub fn host_truncates() -> bool {
         };
         v == FPCR_RZ_FZ
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut v = 0u32;
+        // SAFETY: stores MXCSR to a local.
+        unsafe {
+            core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut v, options(nostack, preserves_flags));
+        }
+        v & MXCSR_RZ_FZ == MXCSR_RZ_FZ
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         false
     }
@@ -41,7 +56,7 @@ pub fn host_truncates() -> bool {
 
 /// Biased exponent 0: an SPU zero.
 #[inline(always)]
-pub fn is_zero(x: u32) -> bool {
+pub const fn is_zero(x: u32) -> bool {
     x & 0x7F80_0000 == 0
 }
 
@@ -74,6 +89,11 @@ fn pack(sign: u32, sig: u128, e2: i32) -> u32 {
         (sig << (23 - top)) as u32
     };
     sign | (biased as u32) << 23 | (m24 & 0x7F_FFFF)
+}
+
+/// `n * 2^e2` with the sign bit `sign`, truncated.
+pub fn from_integer(sign: u32, n: u32, e2: i32) -> u32 {
+    if n == 0 { 0 } else { pack(sign, n.into(), e2) }
 }
 
 /// The exact sum of two nonzero signed terms `s*m*2^e` (m < 2^48), truncated.
@@ -229,7 +249,7 @@ pub fn fcgt(x: u32, y: u32) -> u32 {
 /// [`key`] in 32 bits and without branches (a magnitude below 2^31 and its negation
 /// both fit), so a lane-wise fcgt vectorizes.
 #[inline(always)]
-fn key32(x: u32) -> i32 {
+pub fn key32(x: u32) -> i32 {
     let neg = (x as i32) >> 31;
     (((x & 0x7FFF_FFFF) as i32 ^ neg).wrapping_sub(neg)) & !(zero_mask(x) as i32)
 }
@@ -241,14 +261,15 @@ pub struct Fpu {
 }
 
 impl Fpu {
-    /// For the calling thread: the fast path when its FPCR truncates and flushes.
+    /// For the calling thread: the fast path when its FPCR or MXCSR truncates and
+    /// flushes. Reading MXCSR goes through memory: ask once per kernel, not per op.
     pub fn current() -> Self {
         Self {
             fast: host_truncates(),
         }
     }
 
-    /// The exact integer forms only, whatever the FPCR says.
+    /// The exact integer forms only, whatever the FPCR or MXCSR says.
     pub fn exact() -> Self {
         Self { fast: false }
     }
@@ -309,17 +330,17 @@ impl Fpu {
         self.fma_gen(x, y, z, SIGN, 0)
     }
 
-    /// [`Fpu::fa`] on four lanes. The fast path is one [`neon::Block`] op and one branch on
+    /// [`Fpu::fa`] on four lanes. The fast path is one [`lanes::Block`] op and one branch on
     /// whether every lane is one the SPU agrees with; otherwise each lane goes through
     /// [`Fpu::fa`]. Same bits either way.
     #[inline(always)]
     pub fn fa4(self, x: [u32; 4], y: [u32; 4]) -> [u32; 4] {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if self.fast {
-            let mut b = neon::Block::new();
-            let r = b.fa(neon::v(x), neon::v(y));
+            let mut b = lanes::Block::new();
+            let r = b.fa(lanes::v(x), lanes::v(y));
             if b.in_range() {
-                return neon::q(r);
+                return lanes::q(r);
             }
         }
         self.fa4_lanes(x, y)
@@ -340,12 +361,12 @@ impl Fpu {
     /// [`Fpu::fm`] on four lanes, as [`Fpu::fa4`] does it.
     #[inline(always)]
     pub fn fm4(self, x: [u32; 4], y: [u32; 4]) -> [u32; 4] {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if self.fast {
-            let mut b = neon::Block::new();
-            let r = b.fm(neon::v(x), neon::v(y));
+            let mut b = lanes::Block::new();
+            let r = b.fm(lanes::v(x), lanes::v(y));
             if b.in_range() {
-                return neon::q(r);
+                return lanes::q(r);
             }
         }
         self.fm4_lanes(x, y)
@@ -361,17 +382,17 @@ impl Fpu {
     /// [`Fpu::fa4`] does it.
     #[inline(always)]
     fn fma4_gen(self, x: [u32; 4], y: [u32; 4], z: [u32; 4], negp: u32) -> [u32; 4] {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if self.fast {
-            let (vx, vy, vz) = (neon::v(x), neon::v(y), neon::v(z));
-            let mut b = neon::Block::new();
+            let (vx, vy, vz) = (lanes::v(x), lanes::v(y), lanes::v(z));
+            let mut b = lanes::Block::new();
             let r = if negp == 0 {
                 b.fma(vx, vy, vz)
             } else {
                 b.fnms(vx, vy, vz)
             };
             if b.in_range() {
-                return neon::q(r);
+                return lanes::q(r);
             }
         }
         self.fma4_lanes(x, y, z, negp)
@@ -399,7 +420,27 @@ impl Fpu {
 // The fast path for one lane, without branches: the host op's result made an SPU result
 // (an exponent-0 word made +0) and a mask, all ones when the host result can't stand for
 // the SPU's (it's past the largest single, infinite or NaN) and the exact form must run.
-// They need the FPCR [`Fpu::current`] checks for.
+// They need the mode [`Fpu::current`] checks for.
+
+/// The host's ops as the thread's mode has them.
+#[cfg(not(target_arch = "x86_64"))]
+mod host {
+    #[inline(always)]
+    pub fn add(a: f32, b: f32) -> f32 {
+        a + b
+    }
+    #[inline(always)]
+    pub fn mul(a: f32, b: f32) -> f32 {
+        a * b
+    }
+    /// `a*b + c`, one rounding.
+    #[inline(always)]
+    pub fn mul_add(a: f32, b: f32, c: f32) -> f32 {
+        a.mul_add(b, c)
+    }
+}
+#[cfg(target_arch = "x86_64")]
+use sse::scalar as host;
 
 /// All ones when `x` is an SPU zero (biased exponent 0), else 0.
 #[inline(always)]
@@ -422,7 +463,7 @@ fn out_of_range(s: f32) -> u32 {
 
 #[inline(always)]
 fn fa_host(x: u32, y: u32) -> (u32, u32) {
-    let s = f32::from_bits(x) + f32::from_bits(y);
+    let s = host::add(f32::from_bits(x), f32::from_bits(y));
     (flush_mask(s.to_bits()), out_of_range(s))
 }
 
@@ -430,7 +471,7 @@ fn fa_host(x: u32, y: u32) -> (u32, u32) {
 #[inline(always)]
 fn fm_host(x: u32, y: u32) -> (u32, u32) {
     let z = zero_mask(x) | zero_mask(y);
-    let s = f32::from_bits(x) * f32::from_bits(y);
+    let s = host::mul(f32::from_bits(x), f32::from_bits(y));
     (flush_mask(s.to_bits()) & !z, out_of_range(s) & !z)
 }
 
@@ -439,7 +480,11 @@ fn fm_host(x: u32, y: u32) -> (u32, u32) {
 fn fma_host(x: u32, y: u32, z: u32, negp: u32, negc: u32) -> (u32, u32) {
     let zi = (z ^ negc) & !zero_mask(z);
     let p0 = zero_mask(x) | zero_mask(y);
-    let s = f32::from_bits(x ^ negp).mul_add(f32::from_bits(y), f32::from_bits(zi));
+    let s = host::mul_add(
+        f32::from_bits(x ^ negp),
+        f32::from_bits(y),
+        f32::from_bits(zi),
+    );
     (
         (flush_mask(s.to_bits()) & !p0) | (zi & p0),
         out_of_range(s) & !p0,
@@ -458,7 +503,7 @@ fn fma_host(x: u32, y: u32, z: u32, negp: u32, negc: u32) -> (u32, u32) {
 /// operand of fm or fma is not special-cased: zero times an extended-range value is a NaN on
 /// the host, out of range, so that lane takes the exact form like any other.
 ///
-/// Only aarch64 has it, since only there can [`host_truncates`] hold.
+/// [`sse`] is the same for x86-64, and [`lanes`] is the one the build has.
 #[cfg(target_arch = "aarch64")]
 pub mod neon {
     use core::arch::aarch64::*;
@@ -593,6 +638,250 @@ pub mod neon {
     }
 }
 
+/// [`neon`] for x86-64: the same names, rules and bits, in baseline SSE2.
+///
+/// The arithmetic is inline assembly, not intrinsics. Rust and LLVM assume MXCSR is at its
+/// default (round to nearest, denormals kept), and an intrinsic such as `_mm_add_ps` is an
+/// ordinary LLVM `fadd`: the compiler may evaluate it at build time with that rounding, rewrite
+/// it, or move it across the code that sets the mode. An `asm!` block's instructions run as
+/// written. These don't say `pure`, so the compiler must also keep them, in order with the asm
+/// that reads or writes MXCSR, wherever they are inlined. They don't say `preserves_flags`
+/// either: the exception flags it promises to keep include MXCSR's, which every op here may
+/// set. What isn't arithmetic (bit logic, integer compares) doesn't depend on MXCSR and is
+/// intrinsics.
+///
+/// SSE2 has no fused multiply-add, and `f32::mul_add` without FMA calls a library routine that
+/// needn't follow the mode. [`sse::Block::fma`] goes through doubles instead, and is exact:
+///
+/// * A single has 24 significant bits, so a product of two has at most 48 and is exact in a
+///   double (53).
+/// * The double sum is the exact sum truncated to 53 bits. The conversion truncates that to 24.
+///   Every 24-bit value is also a 53-bit value, so the largest one not above the exact
+///   magnitude is still not above the truncated one: two truncations toward zero are one.
+/// * Nonzero products and sums here lie between 2^-300 and 2^257 in magnitude, inside a
+///   double's normal range, so nothing overflows or is flushed before the conversion. The
+///   conversion flushes below 2^-126, as the SPU does, and at 2^128 or more it gives the largest
+///   single, which is out of range here and goes to the exact form.
+/// * DAZ makes an exponent-0 single a zero when it's widened. An extended-range one becomes an
+///   infinity or a NaN, and so does every result it reaches, which is out of range.
+#[cfg(target_arch = "x86_64")]
+pub mod sse {
+    use core::arch::asm;
+    use core::arch::x86_64::*;
+
+    // SAFETY (every unsafe block in this module): SSE2 is part of the x86-64 baseline, so these
+    // instructions are always available. None of them touches memory or the stack; the asm blocks
+    // write only their operands and MXCSR's exception flags. The transmutes are between
+    // [u32; 4] and a vector of the same size with no invalid bit patterns.
+
+    /// Four SPU words in one SSE register.
+    pub type V = __m128i;
+
+    /// The words of `q` in an SSE register.
+    #[inline(always)]
+    pub fn v(q: [u32; 4]) -> V {
+        unsafe { core::mem::transmute::<[u32; 4], V>(q) }
+    }
+
+    /// The words of an SSE register.
+    #[inline(always)]
+    pub fn q(v: V) -> [u32; 4] {
+        unsafe { core::mem::transmute::<V, [u32; 4]>(v) }
+    }
+
+    /// One host op on a register of either width: `a = a op b`.
+    macro_rules! op {
+        ($op:literal, $a:expr, $b:expr) => {{
+            let mut r = $a;
+            unsafe {
+                asm!(concat!($op, " {}, {}"), inout(xmm_reg) r, in(xmm_reg) $b, options(nomem, nostack));
+            }
+            r
+        }};
+    }
+
+    /// `a*b + c` in four lanes with one truncation, two lanes at a time (see the module docs).
+    #[inline(always)]
+    fn mul_add(a: V, b: V, c: V) -> V {
+        let r;
+        unsafe {
+            asm!(
+                "cvtps2pd {lo}, {a}",
+                "cvtps2pd {t}, {b}",
+                "mulpd {lo}, {t}",
+                "cvtps2pd {t}, {c}",
+                "addpd {lo}, {t}",
+                "cvtpd2ps {lo}, {lo}",
+                "movhlps {a}, {a}",
+                "movhlps {b}, {b}",
+                "movhlps {c}, {c}",
+                "cvtps2pd {a}, {a}",
+                "cvtps2pd {b}, {b}",
+                "mulpd {a}, {b}",
+                "cvtps2pd {c}, {c}",
+                "addpd {a}, {c}",
+                "cvtpd2ps {a}, {a}",
+                "movlhps {lo}, {a}",
+                a = inout(xmm_reg) a => _,
+                b = inout(xmm_reg) b => _,
+                c = inout(xmm_reg) c => _,
+                lo = out(xmm_reg) r,
+                t = out(xmm_reg) _,
+                options(nomem, nostack),
+            );
+        }
+        r
+    }
+
+    /// One lane's ops, for [`super::Fpu`]'s scalar forms.
+    pub(super) mod scalar {
+        use super::asm;
+
+        #[inline(always)]
+        pub fn add(a: f32, b: f32) -> f32 {
+            op!("addss", a, b)
+        }
+        #[inline(always)]
+        pub fn mul(a: f32, b: f32) -> f32 {
+            op!("mulss", a, b)
+        }
+        /// `a*b + c`, one truncation. Packed converts of whatever the second lane holds: the
+        /// scalar ones would wait for their destination's old value.
+        #[inline(always)]
+        pub fn mul_add(a: f32, b: f32, c: f32) -> f32 {
+            let r;
+            unsafe {
+                asm!(
+                    "cvtps2pd {a}, {a}",
+                    "cvtps2pd {b}, {b}",
+                    "mulsd {a}, {b}",
+                    "cvtps2pd {c}, {c}",
+                    "addsd {a}, {c}",
+                    "cvtpd2ps {a}, {a}",
+                    a = inout(xmm_reg) a => r,
+                    b = inout(xmm_reg) b => _,
+                    c = inout(xmm_reg) c => _,
+                    options(nomem, nostack),
+                );
+            }
+            r
+        }
+    }
+
+    #[inline(always)]
+    fn neg(v: V) -> V {
+        unsafe { _mm_xor_si128(v, _mm_set1_epi32(i32::MIN)) }
+    }
+
+    /// As [`super::neon::Block`]. `ok` has every bit set in each lane where every result so far
+    /// was in range.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Block {
+        ok: V,
+    }
+
+    impl Default for Block {
+        #[inline(always)]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Block {
+        #[inline(always)]
+        pub fn new() -> Self {
+            Self {
+                ok: unsafe { _mm_set1_epi32(!0) },
+            }
+        }
+
+        /// True when every result since [`Block::new`] is the SPU's.
+        #[inline(always)]
+        pub fn in_range(&self) -> bool {
+            unsafe { _mm_movemask_epi8(self.ok) == 0xFFFF }
+        }
+
+        /// Notes whether each lane of `s` is in range and returns it as the host left it.
+        /// Magnitudes order as integers, infinities and NaNs above the largest single.
+        #[inline(always)]
+        fn noted(&mut self, s: V) -> V {
+            unsafe {
+                let magnitude = _mm_and_si128(s, _mm_set1_epi32(i32::MAX));
+                let below = _mm_cmpgt_epi32(_mm_set1_epi32(0x7F7F_FFFF), magnitude);
+                self.ok = _mm_and_si128(self.ok, below);
+            }
+            s
+        }
+
+        /// [`Block::noted`] with -0 made +0. With FTZ no other exponent-0 word but +0 comes
+        /// out of an op, so this is [`flush`] for less.
+        #[inline(always)]
+        fn done(&mut self, s: V) -> V {
+            let s = self.noted(s);
+            unsafe { _mm_andnot_si128(_mm_cmpeq_epi32(s, _mm_set1_epi32(i32::MIN)), s) }
+        }
+
+        /// fa: `a + b`.
+        #[inline(always)]
+        pub fn fa(&mut self, a: V, b: V) -> V {
+            self.done(op!("addps", a, b))
+        }
+
+        /// fs: `a - b`.
+        #[inline(always)]
+        pub fn fs(&mut self, a: V, b: V) -> V {
+            self.done(op!("subps", a, b))
+        }
+
+        /// fm: `a * b`.
+        #[inline(always)]
+        pub fn fm(&mut self, a: V, b: V) -> V {
+            self.done(op!("mulps", a, b))
+        }
+
+        /// fma: `a*b + c`, one rounding.
+        #[inline(always)]
+        pub fn fma(&mut self, a: V, b: V, c: V) -> V {
+            self.done(mul_add(a, b, c))
+        }
+
+        /// fnms: `c - a*b`, one rounding.
+        #[inline(always)]
+        pub fn fnms(&mut self, a: V, b: V, c: V) -> V {
+            self.done(mul_add(neg(a), b, c))
+        }
+
+        /// [`Block::fm`] without making -0 lanes +0, for a value that only feeds further ops:
+        /// `neon::Block::fm_unflushed` says when that is right.
+        #[inline(always)]
+        pub fn fm_unflushed(&mut self, a: V, b: V) -> V {
+            self.noted(op!("mulps", a, b))
+        }
+
+        /// [`Block::fma`] without making -0 lanes +0; see [`Block::fm_unflushed`].
+        #[inline(always)]
+        pub fn fma_unflushed(&mut self, a: V, b: V, c: V) -> V {
+            self.noted(mul_add(a, b, c))
+        }
+    }
+
+    /// Makes `v`'s exponent-0 lanes +0, for the end of an unflushed chain
+    /// ([`Block::fm_unflushed`]).
+    #[inline(always)]
+    pub fn flush(v: V) -> V {
+        unsafe {
+            let exponent = _mm_and_si128(v, _mm_set1_epi32(0x7F80_0000));
+            _mm_andnot_si128(_mm_cmpeq_epi32(exponent, _mm_setzero_si128()), v)
+        }
+    }
+}
+
+/// The four-lane fast path of the processor this build is for.
+#[cfg(target_arch = "aarch64")]
+pub use neon as lanes;
+#[cfg(target_arch = "x86_64")]
+pub use sse as lanes;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,65 +1001,178 @@ mod tests {
         }
     }
 
-    /// Runs `f` on a new thread whose FPCR truncates and flushes, as the SPU threads' does.
-    #[cfg(target_arch = "aarch64")]
-    fn on_spu_fpcr(f: impl FnOnce() + Send + 'static) {
+    /// The calling thread's FPCR or MXCSR.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn mode() -> u64 {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: reading FPCR has no side effects.
+        unsafe {
+            let v: u64;
+            core::arch::asm!("mrs {}, fpcr", out(reg) v);
+            v
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: stores MXCSR to a local.
+        unsafe {
+            let mut v = 0u32;
+            core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut v);
+            v.into()
+        }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn set_mode(v: u64) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: this thread's FPCR; `in_spu_mode` puts the old one back.
+        unsafe {
+            core::arch::asm!("msr fpcr, {}", in(reg) v);
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: this thread's MXCSR, a value with no reserved bits; as above.
+        unsafe {
+            let v = v as u32;
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &raw const v);
+        }
+    }
+
+    /// Runs `f` on a new thread in the mode the runtime runs SPU code in, and puts the thread's
+    /// own mode back, also when `f` panics.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn in_spu_mode(f: impl FnOnce() + Send + 'static) {
+        struct Restore(u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_mode(self.0);
+            }
+        }
         std::thread::spawn(move || {
-            // SAFETY: this thread's FPCR, set before any float work it does.
-            unsafe { core::arch::asm!("msr fpcr, {}", in(reg) FPCR_RZ_FZ) };
-            assert!(host_truncates());
-            f()
+            assert!(!host_truncates());
+            let before = mode();
+            {
+                let _restore = Restore(before);
+                #[cfg(target_arch = "aarch64")]
+                set_mode(FPCR_RZ_FZ);
+                #[cfg(target_arch = "x86_64")]
+                set_mode(SPU_MXCSR_RZFZ);
+                assert!(host_truncates());
+                f();
+                assert!(host_truncates());
+            }
+            assert!(!host_truncates());
         })
         .join()
         .unwrap();
     }
 
-    /// [`neon::Block`] ops on every combination of edge values (each splatted to all four
+    /// spu_helpers.h's `SPU_MXCSR_RZFZ`, what `spu::float_mode` loads: the bits
+    /// [`host_truncates`] asks for, with every exception masked.
+    #[cfg(target_arch = "x86_64")]
+    const SPU_MXCSR_RZFZ: u64 = 0xFFC0;
+
+    /// All three of round toward zero, FTZ and DAZ are needed. Exception flags, which any op may
+    /// set, and the exception masks don't matter.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mxcsr_mode_needs_every_bit() {
+        in_spu_mode(|| {
+            for (v, want) in [
+                (SPU_MXCSR_RZFZ, true),
+                (SPU_MXCSR_RZFZ | 0x3F, true),
+                (0x1F80, false), // the default
+                (0x9FC0, false), // round to nearest
+                (0xBFC0, false), // round down
+                (0xDFC0, false), // round up
+                (0x7FC0, false), // no FTZ
+                (0xFF80, false), // no DAZ
+            ] {
+                set_mode(v);
+                let got = host_truncates();
+                set_mode(SPU_MXCSR_RZFZ);
+                assert_eq!(got, want, "{v:X}");
+            }
+        });
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    const EDGES: [u32; 26] = [
+        0,
+        SIGN,
+        1, // exponent 0 with a fraction: flushed on the way in
+        SIGN | 1,
+        0x007F_FFFF, // the largest exponent-0 pattern
+        0x0080_0000, // the smallest normal
+        0x8080_0000,
+        0x0080_0001,
+        0x00FF_FFFF,
+        0x3F00_0000, // 0.5
+        0x3F80_0000, // 1.0
+        0xBF80_0000,
+        0x3F80_0001,
+        0x3EAA_AAAB, // 1/3, which round to nearest would round up
+        0x3400_0000, // 1 ulp of 1.0
+        0x33C0_0000, // 0.75 ulp of 1.0: truncated away, kept by round to nearest
+        0x4000_0000,
+        0x7F00_0000,
+        0x7F7F_FFFE,
+        0x7F7F_FFFF, // the largest single
+        0xFF7F_FFFF,
+        0x7F80_0000, // extended range: infinity on the host
+        0xFF80_0000,
+        0x7FC0_0000, // extended range: NaN on the host
+        0x7FFF_FFFF,
+        !0,
+    ];
+
+    /// Every [`Fpu`] op, one lane and four, against the exact forms.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn fast_is_exact(fast: Fpu, x: [u32; 4], y: [u32; 4], z: [u32; 4]) {
+        let exact = Fpu::exact();
+        let (x, y, z) = std::hint::black_box((x, y, z));
+        let lanes = |g: &dyn Fn(u32, u32, u32) -> u32| [0, 1, 2, 3].map(|i| g(x[i], y[i], z[i]));
+        let fa = lanes(&|x, y, _| exact.fa(x, y));
+        let fs = lanes(&|x, y, _| exact.fs(x, y));
+        let fm = lanes(&|x, y, _| exact.fm(x, y));
+        let fma = lanes(&|x, y, z| exact.fma(x, y, z));
+        let fms = lanes(&|x, y, z| exact.fms(x, y, z));
+        let fnms = lanes(&|x, y, z| exact.fnms(x, y, z));
+        for (op, got, want) in [
+            ("fa", lanes(&|x, y, _| fast.fa(x, y)), fa),
+            ("fs", lanes(&|x, y, _| fast.fs(x, y)), fs),
+            ("fm", lanes(&|x, y, _| fast.fm(x, y)), fm),
+            ("fma", lanes(&|x, y, z| fast.fma(x, y, z)), fma),
+            ("fms", lanes(&|x, y, z| fast.fms(x, y, z)), fms),
+            ("fnms", lanes(&|x, y, z| fast.fnms(x, y, z)), fnms),
+            ("fa4", fast.fa4(x, y), fa),
+            ("fs4", fast.fs4(x, y), fs),
+            ("fm4", fast.fm4(x, y), fm),
+            ("fma4", fast.fma4(x, y, z), fma),
+            ("fnms4", fast.fnms4(x, y, z), fnms),
+        ] {
+            assert!(
+                got == want,
+                "{op} {x:08X?} {y:08X?} {z:08X?}: {got:08X?}, not {want:08X?}"
+            );
+        }
+    }
+
+    /// [`lanes::Block`] ops on every combination of edge values (each splatted to all four
     /// lanes, so the block's range note is that combination's): where the block says its
     /// result is in range, it is the exact form's, and the edges the rule must send to the
     /// exact form do go there.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
-    fn neon_block_edges_match_exact() {
-        on_spu_fpcr(|| {
+    fn block_edges_match_exact() {
+        in_spu_mode(|| {
             const MAX: u32 = 0x7F7F_FFFF;
-            let edges = [
-                0,
-                SIGN,
-                1, // exponent 0 with a fraction: flushed on the way in
-                SIGN | 1,
-                0x007F_FFFF, // the largest exponent-0 pattern
-                0x0080_0000, // the smallest normal
-                0x8080_0000,
-                0x0080_0001,
-                0x00FF_FFFF,
-                0x3F00_0000, // 0.5
-                0x3F80_0000, // 1.0
-                0xBF80_0000,
-                0x3F80_0001,
-                0x3EAA_AAAB, // 1/3, which round to nearest would round up
-                0x3400_0000, // 1 ulp of 1.0
-                0x33C0_0000, // 0.75 ulp of 1.0: truncated away, kept by round to nearest
-                0x4000_0000,
-                0x7F00_0000,
-                0x7F7F_FFFE,
-                MAX,
-                MAX | SIGN,
-                0x7F80_0000, // extended range: infinity on the host
-                0xFF80_0000,
-                0x7FC0_0000, // extended range: NaN on the host
-                0x7FFF_FFFF,
-                !0,
-            ];
             let exact = Fpu::exact();
-            fn s(q: [u32; 4]) -> neon::V {
-                neon::v(q)
+            fn s(q: [u32; 4]) -> lanes::V {
+                lanes::v(q)
             }
-            type Op = fn(&mut neon::Block, neon::V, neon::V, neon::V) -> neon::V;
+            type Op = fn(&mut lanes::Block, lanes::V, lanes::V, lanes::V) -> lanes::V;
             let (mut kept, mut redone) = (0, 0);
-            for &x in &edges {
-                for &y in &edges {
-                    for &z in &edges {
+            for &x in &EDGES {
+                for &y in &EDGES {
+                    for &z in &EDGES {
                         let ops: [(&str, Op, u32); 7] = [
                             ("fa", |b, x, y, _| b.fa(x, y), exact.fa(x, y)),
                             ("fs", |b, x, y, _| b.fs(x, y), exact.fs(x, y)),
@@ -779,20 +1181,24 @@ mod tests {
                             ("fnms", |b, x, y, z| b.fnms(x, y, z), exact.fnms(x, y, z)),
                             (
                                 "fm_unflushed",
-                                |b, x, y, _| neon::flush(b.fm_unflushed(x, y)),
+                                |b, x, y, _| lanes::flush(b.fm_unflushed(x, y)),
                                 exact.fm(x, y),
                             ),
                             (
                                 "fma_unflushed",
-                                |b, x, y, z| neon::flush(b.fma_unflushed(x, y, z)),
+                                |b, x, y, z| lanes::flush(b.fma_unflushed(x, y, z)),
                                 exact.fma(x, y, z),
                             ),
                         ];
                         for (name, op, want) in ops {
-                            let mut b = neon::Block::new();
+                            let mut b = lanes::Block::new();
                             let r = op(&mut b, s([x; 4]), s([y; 4]), s([z; 4]));
                             if b.in_range() {
-                                assert_eq!(neon::q(r), [want; 4], "{name} {x:08X} {y:08X} {z:08X}");
+                                assert_eq!(
+                                    lanes::q(r),
+                                    [want; 4],
+                                    "{name} {x:08X} {y:08X} {z:08X}"
+                                );
                                 kept += 1;
                             } else {
                                 redone += 1;
@@ -807,9 +1213,9 @@ mod tests {
             );
 
             // The cases the rule turns on, one by one.
-            let one = |op: fn(&mut neon::Block) -> neon::V| {
-                let mut b = neon::Block::new();
-                let r = neon::q(op(&mut b))[0];
+            let one = |op: fn(&mut lanes::Block) -> lanes::V| {
+                let mut b = lanes::Block::new();
+                let r = lanes::q(op(&mut b))[0];
                 (r, b.in_range())
             };
             // |result| == f32::MAX goes to the exact form (it may stand for a saturated sum).
@@ -843,13 +1249,13 @@ mod tests {
         });
     }
 
-    /// Chains of [`neon::Block`] ops on random quadwords, flushing and unflushed mixed, as a
+    /// Chains of [`lanes::Block`] ops on random quadwords, flushing and unflushed mixed, as a
     /// kernel runs a block: when the block ends in range, every result in the chain, flushed,
     /// is the exact form's.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
-    fn neon_block_chains_match_exact() {
-        on_spu_fpcr(|| {
+    fn block_chains_match_exact() {
+        in_spu_mode(|| {
             let exact = Fpu::exact();
             let mut s = 0x0123_4567_89AB_CDEFu64;
             let mut next = move || {
@@ -873,7 +1279,7 @@ mod tests {
                 let mut regs: [[u32; 4]; 4] =
                     std::array::from_fn(|_| [word(), word(), word(), word()]);
                 let mut want = regs;
-                let mut b = neon::Block::new();
+                let mut b = lanes::Block::new();
                 for _ in 0..8 {
                     let k = next();
                     let (d, i, j, l) = (
@@ -882,7 +1288,7 @@ mod tests {
                         (k >> 4) as usize & 3,
                         (k >> 6) as usize & 3,
                     );
-                    let (x, y, z) = (neon::v(regs[i]), neon::v(regs[j]), neon::v(regs[l]));
+                    let (x, y, z) = (lanes::v(regs[i]), lanes::v(regs[j]), lanes::v(regs[l]));
                     let (wx, wy, wz) = (want[i], want[j], want[l]);
                     let lanes = |g: &dyn Fn(usize) -> u32| [0, 1, 2, 3].map(g);
                     let (r, w) = match (k >> 8) % 7 {
@@ -897,14 +1303,14 @@ mod tests {
                             lanes(&|n| exact.fma(wx[n], wy[n], wz[n])),
                         ),
                     };
-                    regs[d] = neon::q(r);
+                    regs[d] = lanes::q(r);
                     want[d] = w;
                 }
                 if b.in_range() {
                     // Unflushed results may hold -0 for the SPU's +0 until flushed. Both sides
                     // flushed: the exact results already are, and a register no op wrote keeps
                     // its starting word, which may be an exponent-0 pattern, on both.
-                    let flushed = |q: [[u32; 4]; 4]| q.map(|r| neon::q(neon::flush(neon::v(r))));
+                    let flushed = |q: [[u32; 4]; 4]| q.map(|r| lanes::q(lanes::flush(lanes::v(r))));
                     assert_eq!(flushed(regs), flushed(want));
                     kept += 1;
                 } else {
@@ -918,73 +1324,89 @@ mod tests {
         });
     }
 
-    /// The fast forms against the exact ones, on a thread whose FPCR truncates and flushes.
-    #[cfg(target_arch = "aarch64")]
+    /// The fast forms against the exact ones: every combination of the edge values, each beside
+    /// lanes of ordinary ones, then random quadwords. `SPU_FLOAT_QUADS` sets how many of those
+    /// each of eight threads takes.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn fast_forms_match_exact() {
-        std::thread::spawn(|| {
-            // SAFETY: this thread's FPCR, set before any float work it does.
-            unsafe { core::arch::asm!("msr fpcr, {}", in(reg) FPCR_RZ_FZ) };
+        in_spu_mode(|| {
             let fast = Fpu::current();
-            assert!(host_truncates());
-            let exact = Fpu::exact();
-            let mut s = 0x9E37_79B9_7F4A_7C15u64;
-            let mut next = || {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                // Mostly ordinary values, sometimes zero, denormal or extended-range patterns.
-                let r = s as u32;
-                match (s >> 40) & 15 {
-                    0 => r & 0x807F_FFFF,
-                    1 => r | 0x7F80_0000,
-                    2 => (r & 0x80FF_FFFF) | 0x3F00_0000,
-                    _ => (r & 0x87FF_FFFF) | 0x3800_0000,
+            for x in EDGES {
+                for y in EDGES {
+                    for z in EDGES {
+                        let (a, b) = (0x3FC0_0001, 0xC049_0FDB);
+                        fast_is_exact(fast, [x, a, y, z], [y, b, z, x], [z, a, x, y]);
+                    }
                 }
-            };
-            for _ in 0..2_000_000 {
-                let (x, y, z) = (next(), next(), next());
-                let (x, y, z) = std::hint::black_box((x, y, z));
-                assert_eq!(fast.fa(x, y), exact.fa(x, y), "fa {x:08X} {y:08X}");
-                assert_eq!(fast.fm(x, y), exact.fm(x, y), "fm {x:08X} {y:08X}");
-                assert_eq!(
-                    fast.fma(x, y, z),
-                    exact.fma(x, y, z),
-                    "fma {x:08X} {y:08X} {z:08X}"
-                );
-                assert_eq!(
-                    fast.fms(x, y, z),
-                    exact.fms(x, y, z),
-                    "fms {x:08X} {y:08X} {z:08X}"
-                );
-                assert_eq!(
-                    fast.fnms(x, y, z),
-                    exact.fnms(x, y, z),
-                    "fnms {x:08X} {y:08X} {z:08X}"
-                );
             }
-            // The four-lane forms, mostly with every lane in range and sometimes with one
-            // lane that needs the exact form.
-            for _ in 0..500_000 {
-                let mut q = || [next(), next(), next(), next()];
-                let (x, y, z) = std::hint::black_box((q(), q(), q()));
-                let lanes = |g: &dyn Fn(usize) -> u32| [0, 1, 2, 3].map(g);
-                assert_eq!(fast.fa4(x, y), lanes(&|i| exact.fa(x[i], y[i])), "fa4");
-                assert_eq!(fast.fs4(x, y), lanes(&|i| exact.fs(x[i], y[i])), "fs4");
-                assert_eq!(fast.fm4(x, y), lanes(&|i| exact.fm(x[i], y[i])), "fm4");
-                assert_eq!(
-                    fast.fma4(x, y, z),
-                    lanes(&|i| exact.fma(x[i], y[i], z[i])),
-                    "fma4"
-                );
-                assert_eq!(
-                    fast.fnms4(x, y, z),
-                    lanes(&|i| exact.fnms(x[i], y[i], z[i])),
-                    "fnms4"
-                );
+        });
+        let quads = std::env::var("SPU_FLOAT_QUADS").map_or(1_000_000, |n| n.parse().unwrap());
+        std::thread::scope(|s| {
+            for seed in 1..=8u64 {
+                s.spawn(move || in_spu_mode(move || random_quads(seed, quads)));
             }
-        })
-        .join()
-        .unwrap();
+        });
+    }
+
+    /// A quarter of the quadwords are raw random bits. The rest are made to meet the rules: near
+    /// magnitudes, cancelling sums, and results about the smallest and largest singles.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn random_quads(seed: u64, quads: u64) {
+        let fast = Fpu::current();
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for n in 0..quads {
+            let mut q = [[0u32; 4]; 3];
+            for i in 0..4 {
+                let (r, t) = (next(), next());
+                let (mut x, mut y, mut z) = (r as u32, (r >> 32) as u32, t as u32);
+                let k = t >> 32;
+                // The word with its exponent replaced.
+                let at = |w: u32, e: u64| (w & 0x807F_FFFF) | ((e.min(255) as u32) << 23);
+                match n & 3 {
+                    0 => {}
+                    // Ordinary values, now and then a zero, denormal or extended-range pattern.
+                    1 => {
+                        for (w, k) in [(&mut x, k), (&mut y, k >> 8), (&mut z, k >> 16)] {
+                            *w = match k & 63 {
+                                0 => *w & 0x807F_FFFF,
+                                1 => *w | 0x7F80_0000,
+                                _ => at(*w, 112 + (k & 31)),
+                            };
+                        }
+                    }
+                    // z near -x*y, for sums that cancel and for the fused product's low bits.
+                    2 => {
+                        (x, y) = (at(x, 100 + (k & 31)), at(y, 110 + (k >> 8 & 31)));
+                        let p = fm_exact(x, y) ^ SIGN;
+                        z = p.wrapping_add((k >> 16 & 7) as u32).wrapping_sub(3);
+                    }
+                    // Products and sums about 2^-126 and 2^128.
+                    _ => {
+                        let e = k & 127;
+                        let sum = if k >> 8 & 1 == 0 { 127 } else { 381 };
+                        x = at(x, if sum == 127 { e + 1 } else { e + 127 });
+                        let ex = u64::from(x >> 23 & 0xFF);
+                        y = at(y, (sum + (k >> 16 & 3)).saturating_sub(ex + 1));
+                        z = at(
+                            z,
+                            if sum == 127 {
+                                k >> 24 & 31
+                            } else {
+                                230 + (k >> 24 & 31)
+                            },
+                        );
+                    }
+                }
+                (q[0][i], q[1][i], q[2][i]) = (x, y, z);
+            }
+            fast_is_exact(fast, q[0], q[1], q[2]);
+        }
     }
 }

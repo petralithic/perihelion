@@ -1,5 +1,5 @@
 //! When a widening game's render targets follow a change of the aspect setting or the window's
-//! shape while it runs (the Vulkan backend's `vk_reshape_check`): which presents look, and when
+//! shape while it runs (`vulkan::engine::display`): which presents look, and when
 //! a wanted shape has held long enough to rebuild the targets for it.
 //!
 //! Reading the wanted shape costs a settings read and a window query, so it happens on every
@@ -90,7 +90,7 @@ impl Poll {
     }
 }
 
-/// `v` scaled by `s` the way the backend sizes a target (`vk_rsx`).
+/// `v` scaled by `s` the way the backend sizes a target.
 #[must_use]
 #[allow(
     clippy::cast_possible_truncation,

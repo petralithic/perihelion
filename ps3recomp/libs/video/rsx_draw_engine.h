@@ -1,19 +1,9 @@
 /*
  * ps3recomp - platform-neutral RSX draw engine over the register file
  *
- * The vtable backends in rsx_commands.c are driven by rsx_state, a curated
- * dirty-flag struct that models no primitive restart, no vertex textures and
- * no two-sided stencil, and whose setters fire only at SET_BEGIN_END. The
- * register-file dispatcher (crates/runtime/src/rsx/dispatch) has all of it,
- * behind the rsx_dispatch_sink interface. This engine implements
- * that sink and drives a backend through the record-oriented interface below,
- * so a title's frame reaches the host API the way the hardware issued it.
- *
- * The engine logic is carried across from libs/video/rsx_live_draw.c, the
- * NV4097 -> D3D12 engine a title has actually shipped on. That file was
- * deleted on 2026-12-21 (nothing selected it); Git history has it for the
- * comments that name it. The mathematics is already shared and already portable -- rsx_vertex_compact.c,
- * rsx_restart_cuts.h, rsx_texture_layout.c, the two decompilers.
+ * The engine itself is Rust (crates/runtime/src/rsx/draw): it turns the register file into calls on
+ * a backend, through the interface below. This header is what the C backends, a runner and a game see
+ * of it.
  *
  * The split between engine and backend is semantic, at the granularity the
  * engine thinks in, not a 1:1 wrapper over one host API's calls: resources by
@@ -27,6 +17,8 @@
 #ifndef PS3RECOMP_RSX_DRAW_ENGINE_H
 #define PS3RECOMP_RSX_DRAW_ENGINE_H
 
+#include <stddef.h>
+#include <stdint.h>
 #include "rsx_dispatch.h"
 #include "rsx_primitives.h"
 #include "rsx_texture_layout.h"
@@ -120,17 +112,6 @@ typedef struct rsx_be_render_state {
 #define RSX_BE_MAX_VERTEX_TEXTURES RSX_DSP_NUM_VERTEX_TEXTURES
 /* Colour targets a draw can name: A alone, or an MRT set of A, B, C and D. */
 #define RSX_BE_MAX_COLOR_TARGETS   4
-
-/* How many distinct guest textures the engine keeps before it evicts the
- * least recently used one. Public so the eviction test can be exact about
- * where the boundary is rather than assuming a number. Desktop doubles
- * Android's cap so levels with >14k small textures do not thrash the cache
- * well below the byte budget. */
-#ifdef __ANDROID__
-#define RSX_DRAW_ENGINE_TEXTURE_CACHE 16384
-#else
-#define RSX_DRAW_ENGINE_TEXTURE_CACHE 32768
-#endif
 
 /* ---- the backend interface ---------------------------------------------- */
 
@@ -232,6 +213,8 @@ typedef struct rsx_draw_backend {
      * (rsx_be_render_state.depth_bounds_test); a backend that leaves this
      * NULL draws as if the test were off. */
     void (*set_depth_bounds)(void* user, float min, float max);
+    /* Optional: the next draws shade once per 2x2 pixels, as a 4x surface does on the RSX. */
+    void (*set_half_rate)(void* user, u32 on);
     /* One draw. `indices` is NULL for a non-indexed one. Everything the
      * hardware has and the host does not -- quads, quad strips, fans,
      * polygons -- has already been expanded into a triangle list by the time
@@ -388,6 +371,30 @@ typedef struct rsx_draw_backend {
      * draws; callers discard their cached geometry handles alongside it. */
     void (*geom_reset)(void* user);
 
+    /* Optional: whether draws are seen, in order with the draws. `what`:
+     *   0  the count of visible pixels begins again
+     *   1  the draws from here on are counted (`arg` 1) or not (0)
+     *   2  the count so far is report `arg`'s; the numbers go up from 1
+     *   3  the draws from here on are made only when report `arg`'s count is
+     *      not 0; with 0 they all are
+     *   4  a draw that should have been counted was left out: the count since
+     *      the last clear is not known
+     * A backend draws what it cannot decide. */
+    void (*visibility)(void* user, u32 what, u32 arg);
+
+    /* Optional: draw_cached_vi16 of a list the backend keeps as `list`, whose
+     * upper 16 bits number its frame: `be_indices` comes once, and NULL after
+     * that. Returns where they lie, in the host's order, until a list of another
+     * frame comes; NULL when they are not there. Draws nothing for geom 0. */
+    const u8* (*draw_cached_kept16)(void* user, u32 geom, u32 vertex_count, u32 stride,
+                                    const u8* be_indices, u32 index_count, int vertex_offset,
+                                    u32 list);
+
+    /* Optional: the game's own renderer puts its picture and depth in these two
+     * targets, w x h from their first corner, before the draws that come next
+     * (rsx::own_scene). */
+    void (*put_scene)(void* user, u32 color, u32 depth, u32 w, u32 h);
+
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
@@ -402,6 +409,8 @@ const rsx_draw_backend* rsx_draw_engine_backend(void);
  * once per call of this setter; set from any thread. */
 typedef const rsx_draw_backend* (*rsx_backend_wrap_fn)(const rsx_draw_backend* be);
 void rsx_draw_engine_set_backend_wrap(rsx_backend_wrap_fn fn);
+/* What the backend prints after the engine's own statistics (RSX_ENG_STATS=1), or NULL. */
+void rsx_draw_engine_set_report(void (*fn)(void));
 
 /* A scaled-image blit with its row pitches: a source that starts inside a
  * colour target (not at its base) is found by its pitch. */
@@ -428,9 +437,11 @@ void rsx_draw_engine_set_guest_memory(rsx_vertex_guest_ptr_fn reader, void* user
 int  rsx_draw_engine_init(u32 width, u32 height);
 void rsx_draw_engine_shutdown(void);
 
-/* Drop all cached geometry entries and compact the backend's geometry heap
- * (for level changes). Safe to call on the engine's render thread. */
-void rsx_draw_engine_reset_geometry(void);
+/* The scales the backend's images are made at, and what it tells the engine of its memory. */
+extern float g_rsx_res_scale, g_rsx_res_scale_x, g_rsx_res_scale_y, g_rsx_shadow_scale;
+extern unsigned g_rsx_depth_bpp, g_rsx_vram_budget_mb;
+extern volatile int g_rsx_vram_tight, g_rsx_vram_pressure;
+float rsx_depth_target_scale(u32 w, u32 h);
 
 /* One FIFO method, with its subchannel bits still on: the engine masks them
  * out itself, as rsx_live_draw_method (6902-6976) does, because a title whose
@@ -629,7 +640,7 @@ void rsx_draw_engine_set_fx_params(const float* v, u32 n_float4);
  * copies the target right after that draw, so a HUD drawn over it later is not in it; on the
  * first frame, or after the target changed size, it is a 1x1 placeholder (GetDimensions
  * tells). While a frame has such a draw, the next frame's depth-tested draws into other
- * targets are offset by a sub-pixel jitter (the 2, 3 Halton sequence over 8 frames), so the
+ * targets are offset by a sub-pixel jitter (the 2, 3 Halton sequence over 8 frames, more where the picture is sharper than the scene), so the
  * program can resolve a supersampled image (TAA). Such a program has no depth of its own: if
  * it names rsx_scene_depth it reads a copy of the frame's scene depth instead (the largest
  * depth buffer drawn this frame, as it stood after the most draws into it: before a clear, or at
@@ -691,15 +702,10 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
  * out with the same pitch take part; anything else is left alone. */
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
-/* An NV3089 scaled-image blit whose ends may be GPU targets (locations are
- * RSX_LOCATION_*; rectangles in pixels). Copies depth to depth when the
- * source is a tracked depth buffer, else colour to colour when both ends are
- * colour targets. Returns 1 when it copied on the GPU. */
+/* For a copy out of guest memory: every surface there it has not seen goes into it. How many did. */
 int rsx_draw_engine_sync_range(u32 loc, u32 off, u32 bytes);
 void rsx_draw_engine_frame_mark(unsigned long long frame_us);
 extern unsigned long long g_rt_drain_total_us, g_rt_present_total_us;
-int rsx_draw_engine_blit(u32 src_loc, u32 src_off, u32 sx, u32 sy, u32 sw, u32 sh,
-                         u32 dst_loc, u32 dst_off, u32 dx, u32 dy, u32 dw, u32 dh);
 
 /* --- test hooks ---------------------------------------------------------- */
 
@@ -712,99 +718,6 @@ u32  rsx_draw_engine_guest_draws(void);
  * two. Zero when nothing has been presented or the surface is not an
  * 8-bit-per-channel one. */
 u32  rsx_draw_engine_readback_center(void);
-
-/* ---- pieces the engine exposes for its own tests ------------------------ */
-/*
- * These are the neutral parts the unit tests in libs/video/tests exercise
- * without a GPU: the surface set's keying, the texture cache's revalidation
- * and eviction, the pipeline key's stability, and restart-cut expansion.
- */
-
-/* The first five are Rust: crates/runtime/src/rsx/draw. Decode the NV4097 render state out
- * of the register file. */
-void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
-                                         rsx_be_render_state* out);
-
-/* Fold the structural render state into a pipeline key. The alpha REFERENCE
- * and everything else that lives in a constant buffer are deliberately left
- * out, so a title changing constants per draw does not multiply pipelines --
- * rsx_live_draw.c's ld_hash_structural_render_state (3148-3187). */
-u64  rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash);
-
-/* How many indices the topology expansion produces for `source_refs`
- * references cut at `cuts`, and the indices themselves. `indices` must have
- * room for the count. Triangle strips alternate winding per segment; a quad
- * strip pairs its vertices from each segment's own start, and a polygon is a
- * fan around each segment's own first vertex. */
-u32  rsx_draw_engine_topology_index_count(u32 primitive, u32 source_refs,
-                                          const u32* cuts, u32 cut_count);
-void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
-                                            const u32* cuts, u32 cut_count,
-                                            const u32* occurrence_to_unique,
-                                            u32* indices);
-/* How `refs` references cut at `cuts` are drawn: -1, not as triangles; 0, the first
- * *n_draw references in order are a triangle list already (`remapped`: they no longer
- * stand in order); 1, through *n_draw indices. */
-int  rsx_draw_engine_topology_plan(u32 primitive, int remapped, u32 refs,
-                                   const u32* cuts, u32 cut_count, u32* n_draw);
-
-/* A draw's geometry (Rust: crates/runtime/src/rsx/draw/geometry/ffi.rs). `rsx_geom` is the
- * `user` of the sinks below, which fill its group from BEGIN to END. */
-typedef struct rsx_geom rsx_geom;
-/* Which of the backend's draws takes a draw. */
-typedef enum {
-    RSX_GEOM_MEMORY,        /* draw: vertices and indices */
-    RSX_GEOM_WHOLE,         /* draw_cached: gpu has all of it */
-    RSX_GEOM_BLOCK,         /* draw_cached_vi: gpu has the vertices; indices, with base added */
-    RSX_GEOM_BLOCK_GUEST    /* draw_cached_vi16: the same with be16, the guest's own indices */
-} rsx_geom_source;
-typedef struct {
-    rsx_geom_source call;
-    u32 gpu;
-    const u8*  vertices;
-    const u32* indices;     /* RSX_GEOM_MEMORY, NULL: the vertices in order */
-    const u8*  be16;
-    u32 n_vertices;         /* where they are, not in the draw */
-    u32 n_draw;             /* indices, or without them vertices */
-    int base;
-    int indexed;
-    u32 first;              /* the first element the group names */
-    int first_indexed;      /* it is one of the index array */
-} rsx_geom_drawn;
-rsx_geom* rsx_geom_new(void);
-void rsx_geom_free(rsx_geom* geom);
-void rsx_geom_begin(void* geom, const rsx_dispatch* rsx, u32 prim);
-void rsx_geom_draw_arrays(void* geom, const rsx_dispatch* rsx, u32 first, u32 count);
-void rsx_geom_draw_indices(void* geom, const rsx_dispatch* rsx, u32 first, u32 count);
-void rsx_geom_inline_array(void* geom, const rsx_dispatch* rsx, const u8* data, u32 bytes);
-void rsx_geom_immediate_vertex(void* geom, const rsx_dispatch* rsx);
-/* At END: whether the group can be drawn. */
-int  rsx_geom_ready(const rsx_geom* geom, const rsx_dispatch* rsx);
-/* Its draw, as triangles or as its vertices in order: from the caches, else converted. Good until
- * the next. 0, or why it is not drawn (diag/counts.rs, OUTCOMES). */
-int  rsx_geom_get(rsx_geom* geom, const rsx_dispatch* rsx, const rsx_tiled_mem* mem,
-                  const rsx_draw_backend* be, const rsx_vertex_layout_plan* layout,
-                  u32 prim, int triangles, u32 frame, rsx_geom_drawn* out);
-/* After a present with `draws` draws: empties the caches when the game has left a level. */
-void rsx_geom_present(rsx_geom* geom, const rsx_draw_backend* be, u64 now_us, u32 frame, u32 draws);
-/* Empties the caches and has the backend pack its heap. */
-void rsx_geom_reset(rsx_geom* geom, const rsx_draw_backend* be, u32 frame);
-/* Gives back all that is held, and starts anew: before the backend shuts down or its heap is
- * reset, or when frames count from 0 again. */
-void rsx_geom_clear(rsx_geom* geom, const rsx_draw_backend* be);
-/* Bytes held for whole draws, and in vertex blocks. */
-void rsx_geom_held(const rsx_geom* geom, u64* whole, u64* blocks);
-
-/* A colour target's host format, by SURFACE_FORMAT's colour field. */
-rsx_be_format rsx_draw_engine_surface_format(u32 color_format);
-/* A unit's SET_TEXTURE_FILTER, _ADDRESS, _CONTROL0 and _BORDER_COLOR. */
-void rsx_draw_engine_decode_sampler(u32 filter, u32 wrap, u32 control0, u32 border,
-                                    rsx_be_sampler_desc* out);
-/* A run of guest bytes. A texture's hash (seed 0x746578) is the name texture packs know it
- * by: what a host computes may not change. */
-u64  rsx_draw_engine_hash_content(const void* data, size_t n, u64 seed);
-/* The same for the 8 words a texture is found by. */
-u64  rsx_draw_engine_hash_texture_id(const u32 id[8], u64 seed);
 
 /* What a pipeline's shader text is generated from besides the two programs' bytes: the
  * texture-derived masks, SHADER_CONTROL, the input layout mask, branch bits and alpha test.
@@ -826,16 +739,9 @@ typedef struct rsx_prog_inputs {
     u32 wpos_grid[2];            /* v2: 0 unless WPOS is scaled */
 } rsx_prog_inputs;
 
-/* Set by the engine around each backend pipeline_create call (NULL otherwise).
- * Thread-local: with the backend on its own thread (rsx_be_proxy.c) the walker
- * sets them around p_pipe_create while the backend worker sets and clears them
- * around the real call it replays. As plain globals the worker's clear could land
- * between p_pipe_create's NULL check and its memcpy: a NULL read on the walker
- * (seen on an AMD iGPU during a level load, where creates are slow), or a
- * program record copied from the wrong pipeline. */
-extern _Thread_local const rsx_prog_inputs* rsx_draw_engine_cur_prog;
-extern _Thread_local const u8* rsx_draw_engine_cur_vp;
-extern _Thread_local const u8* rsx_draw_engine_cur_fp;
+/* The record of the pipeline_create this thread is in, and its programs; NULL outside of one (the
+ * game's calls and the backend's worker each have their own), or with nothing to record. */
+const rsx_prog_inputs* rsx_draw_engine_current_program(const u8** vp, const u8** fp);
 
 /* The vertex and pixel shader text for `in` and its programs, as the engine builds it.
  * *vi / *fi: the decompilers' results (> 0 ok); *nconst: the fragment constants it reads. */
@@ -843,11 +749,9 @@ void rsx_draw_engine_gen_hlsl(const rsx_prog_inputs* in, const u8* vp, const u8*
                               char* vs, u32 vs_size, char* ps, u32 ps_size,
                               int* vi, int* fi, u32* nconst, u32* dbz_bit);
 /* Generated text kept by what it was made from (crates/runtime/src/rsx/hlsl_memo.rs): the start's
-* program-list rescan keeps it, the draw engine looks it up before generating. */
+* program-list rescan keeps it, a new pipeline looks it up before generating. */
 u64 rsx_hlsl_memo_key(const u8* inputs, u32 inputs_len, const u8* vp, u32 vp_len, const u8* fp, u32 fp_len);
 void rsx_hlsl_memo_put(u64 key, const char* vs, const char* ps, int vi, int fi, u32 nconst, u32 dbz);
-int rsx_hlsl_memo_get(u64 key, char* vs, u32 vs_size, char* ps, u32 ps_size, int* vi, int* fi, u32* nconst, u32* dbz);
-int rsx_hlsl_memo_check(u64 key, const char* vs, const char* ps, int vi, int fi, u32 nconst, u32 dbz);
 
 #ifdef __cplusplus
 }

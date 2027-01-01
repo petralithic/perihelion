@@ -1,4 +1,4 @@
-//! Drawing the host UI: triangles into the overlay's vertex list (`rsx_ui_vtx`), textured from
+//! Drawing the host UI: triangles into the overlay's vertex list ([`Vtx`]), textured from
 //! the font atlas (`host_font.rs`), whose glyph 127 is a solid block every rectangle samples.
 //! Ported from `libs/video/rsx_host_ui.c` (`quad`, `rect`, `text`) and
 //! `libs/video/rsx_perf_graph.h` (the FPS counter's summary and graphs).
@@ -11,7 +11,7 @@ use crate::host_present::{self, FpsSnap};
 use crate::host_ui::text::{self, Style};
 use crate::msg_dialog::{self, Op};
 
-/// `rsx_ui_vtx`: a position in target pixels, an atlas UV and a colour (`rgba`, R lowest).
+/// A position in target pixels, an atlas UV and a colour (`rgba`, R lowest).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vtx {
@@ -22,19 +22,6 @@ pub struct Vtx {
     pub rgba: u32,
 }
 const _: () = assert!(size_of::<Vtx>() == 20);
-
-/// `ui_out` in the C: where the triangles go and the atlas they sample.
-#[repr(C)]
-pub struct COut {
-    pub v: *mut Vtx,
-    pub n: c_int,
-    pub cap: c_int,
-    pub f: *const Font,
-    pub aw: f32,
-    pub ah: f32,
-}
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<COut>() == 32);
 
 /// A colour: red in the low byte.
 #[must_use]
@@ -131,6 +118,28 @@ impl Draw<'_> {
     pub fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: u32) {
         let (u, v) = (2.0 / self.aw, 2.0 / self.ah);
         self.quad(x0, y0, x1, y1, [u, v, u, v], c);
+    }
+
+    /// Cuts what was drawn since vertex `from` to the rows of pixels from `top` to `bottom`.
+    /// Rectangles, pictures and text only: each is six vertices, upright.
+    pub fn clip_rows(&mut self, from: usize, top: f32, bottom: f32) {
+        let mut to = from;
+        for at in (from..self.n).step_by(6) {
+            let mut q: [Vtx; 6] = std::array::from_fn(|k| self.v[at + k]);
+            let (a, b) = (q[0], q[2]);
+            if b.y <= top || a.y >= bottom {
+                continue;
+            }
+            let per = (b.v - a.v) / (b.y - a.y);
+            for p in &mut q {
+                let y = p.y.clamp(top, bottom);
+                p.v += (y - p.y) * per;
+                p.y = y;
+            }
+            self.v[to..to + 6].copy_from_slice(&q);
+            to += 6;
+        }
+        self.n = to;
     }
 
     /// `s`'s width: in this font, which has printable ASCII only, or a line with other letters
@@ -459,45 +468,6 @@ fn cstr(b: &[std::ffi::c_char]) -> &str {
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
-/// Runs `f` on the C's `ui_out`, then writes back how many vertices it holds.
-///
-/// # Safety
-/// `o` is null or a valid `ui_out` whose `v` holds `cap` vertices and whose font is valid.
-pub(crate) unsafe fn with_out(o: *mut COut, f: impl FnOnce(&mut Draw<'_>)) {
-    // SAFETY: as the caller promises.
-    let Some(o) = (unsafe { o.as_mut() }) else {
-        return;
-    };
-    // SAFETY: as above.
-    let Some(font) = (unsafe { o.f.as_ref() }) else {
-        return;
-    };
-    if o.v.is_null() || o.cap <= 0 {
-        return;
-    }
-    // SAFETY: `v` holds `cap` vertices.
-    let v = unsafe { std::slice::from_raw_parts_mut(o.v, usize::try_from(o.cap).unwrap_or(0)) };
-    let mut d = Draw {
-        v,
-        n: usize::try_from(o.n).unwrap_or(0),
-        font,
-        aw: o.aw,
-        ah: o.ah,
-    };
-    f(&mut d);
-    o.n = c_int::try_from(d.n).unwrap_or(o.cap);
-}
-
-/// `void ph_draw_fps_hud(ui_out* o, int mode)`: [`Draw::fps_hud`].
-///
-/// # Safety
-/// As [`with_out`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_draw_fps_hud(o: *mut COut, mode: c_int) {
-    // SAFETY: as the caller promises.
-    unsafe { with_out(o, |d| d.fps_hud(mode)) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,7 +490,7 @@ mod tests {
             ascent: 15,
             atlas_w: 1024,
             atlas_h: 64,
-            pixels: std::ptr::null_mut(),
+            pixels: Vec::new(),
             g,
             gen_: 1,
         }
@@ -556,6 +526,30 @@ mod tests {
         assert_eq!(d.n, 12, "no room: dropped");
         d.tri([(0.0, 0.0, 0); 3]);
         assert_eq!(d.n, 15);
+    }
+
+    #[test]
+    fn a_clip_cuts_pictures_and_drops_what_is_outside() {
+        let f = font();
+        let mut v = vec![Vtx::default(); 64];
+        let mut d = Draw {
+            v: &mut v,
+            n: 0,
+            font: &f,
+            aw: 1024.0,
+            ah: 64.0,
+        };
+        d.rect(0.0, 0.0, 5.0, 100.0, 9);
+        d.quad(0.0, 0.0, 10.0, 8.0, [0.0; 4], 1); // above
+        d.quad(0.0, 0.0, 10.0, 40.0, [0.0, 0.0, 1.0, 1.0], 2); // across the top
+        d.quad(0.0, 30.0, 10.0, 40.0, [0.0, 0.0, 1.0, 1.0], 3); // inside
+        d.quad(0.0, 50.0, 10.0, 60.0, [0.0; 4], 4); // below
+        d.clip_rows(6, 10.0, 50.0);
+        assert_eq!(d.n, 18);
+        assert_eq!(d.v[2].y, 100.0, "drawn before");
+        assert_eq!((d.v[6].y, d.v[6].v), (10.0, 0.25));
+        assert_eq!((d.v[8].y, d.v[8].v), (40.0, 1.0));
+        assert_eq!((d.v[12].y, d.v[12].rgba), (30.0, 3));
     }
 
     #[test]

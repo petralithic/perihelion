@@ -1,0 +1,28 @@
+#version 450
+
+// Whether anything of a report's draws was seen, 0 or 1, as the instance count of the draws that wait for it.
+// A report is a run of queries, whose counts were just copied here. The rings' sizes are engine/visible.rs's.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Counts { uvec2 counts[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Reports { uvec2 reports[]; };
+layout(set = 0, binding = 2, std430) buffer Draws { uint draws[]; };
+layout(push_constant) uniform Which { uint first; uint n; };
+
+const uint QUERIES = 8192;
+const uint REPORTS = 8192;
+const uint LANES = 4;
+const uint WORDS = 5;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    uint r = (first + i) & (REPORTS - 1);
+    uvec2 run = reports[r];
+    uint seen = 0;
+    for (uint q = 0; q < run.y; q++) {
+        uvec2 count = counts[(run.x + q) & (QUERIES - 1)];
+        seen |= count.x | count.y;
+    }
+    for (uint l = 0; l < LANES; l++) draws[(r * LANES + l) * WORDS + 1] = min(seen, 1);
+}

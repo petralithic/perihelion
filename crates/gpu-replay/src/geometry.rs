@@ -34,16 +34,19 @@ unsafe extern "C" {
     pub(crate) fn rsx_draw_engine_set_backend(be: *const Table);
 }
 
-/// `sizeof(rsx_draw_backend)` on 64-bit hosts: 55 pointer-sized slots (its one `int`
+/// `sizeof(rsx_draw_backend)` on 64-bit hosts: 59 pointer-sized slots (its one `int`
 /// field is padded to a slot). Checked against the C header with offsetof.
-const SLOTS: usize = 55;
+const SLOTS: usize = 59;
 const PIPELINE_CREATE: usize = 16;
 const BIND_TARGETS: usize = 18;
 const BIND_PIPELINE: usize = 19;
-const DRAW: usize = 28;
-const DRAW_CACHED: usize = 37;
-const DRAW_CACHED_VI: usize = 39;
-const DRAW_CACHED_VI16: usize = 50;
+const DRAW: usize = 29;
+const DRAW_CACHED: usize = 38;
+const DRAW_CACHED_VI: usize = 40;
+const DRAW_CACHED_VI16: usize = 51;
+/// Empty in the hook's table: a list sent by name alone has no indices to look at, so each comes with its
+/// bytes, by `draw_cached_vi16`.
+const DRAW_CACHED_KEPT16: usize = 57;
 
 /// `rsx_be_render_state` word indices.
 const RS_BLEND: usize = 4;
@@ -335,6 +338,7 @@ pub fn install() -> Result<(), String> {
     // SAFETY: as above; the engine never frees its table.
     let real: &'static Table = unsafe { &*cur };
     let mut t = Box::new(Table(real.0));
+    t.0[DRAW_CACHED_KEPT16] = 0;
     let wraps: [(usize, usize); 7] = [
         (PIPELINE_CREATE, pipeline_create as *const () as usize),
         (BIND_TARGETS, bind_targets as *const () as usize),

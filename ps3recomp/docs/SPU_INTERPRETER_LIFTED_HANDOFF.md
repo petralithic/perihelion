@@ -3,11 +3,15 @@
 Base: `5244db92669b54831c6d3ebb7a96d58c4dbfa6df`.
 Branch: `fix/spu-interpreter-lifted-handoff`.
 
-The SMC fallback in `runtime/spu/spu_channels.c` entered
+This describes the C interpreter of that time. It is `spu::interp` in Rust now, whose `run` says
+how it ended. The step limit is gone, with its two modes of the test. Another mode has a program without an image pass an address
+where another image has lifted code.
+
+The SMC fallback (`spu_channels.c` then, `spu::code::stub` now) entered
 `spu_interp_run_until()` and treated its numeric return as a success flag. When
 interpretation reached a registered lifted entry, it returned that PC without
 queuing a trampoline. A nested `spu_drain_call()` could repair that empty
-trampoline, but the top-level `SPU_DRAIN` simply finished, leaving the context
+trampoline, but the top-level `spu_drain_all` simply finished, leaving the context
 RUNNING at a function that had never executed.
 
 A second route makes the defect reachable after an initially nested call:

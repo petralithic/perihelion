@@ -1,5 +1,5 @@
 //! The host UI's font: the 95 printable ASCII glyphs rasterized at the size the menu draws,
-//! packed into an R8 coverage atlas (`rsx_ui_font`) that the backends upload. Ported from
+//! packed into an R8 coverage atlas that the backend uploads. Ported from
 //! `libs/video/rsx_host_ui.c`.
 //!
 //! Each platform's own text engine where it has one, so the text looks native: Segoe UI
@@ -13,9 +13,9 @@
 //! ascent, and glyph 127 a solid 4x4 block in the top-left corner (the UV every rectangle
 //! samples).
 
-use std::ffi::{c_int, c_short, c_uint, c_void};
+use std::ffi::{c_int, c_short, c_uint};
 
-/// `rsx_ui_glyph`: a glyph's cell in the atlas and how it advances.
+/// A glyph's cell in the atlas and how it advances.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Glyph {
@@ -27,27 +27,24 @@ pub struct Glyph {
     pub adv: c_short,
 }
 
-/// `rsx_ui_font` (rsx_host_ui.h). `pixels` is the C heap's (`calloc`): a backend frees it.
-#[repr(C)]
+/// The font as the overlay uses it, empty until [`Self::fit`].
+#[derive(Debug)]
 pub struct Font {
+    /// The size it was made for.
     pub px: c_int,
     pub line_h: c_int,
     pub ascent: c_int,
     pub atlas_w: c_int,
     pub atlas_h: c_int,
-    pub pixels: *mut u8,
+    /// Coverage, `atlas_w` a row.
+    pub pixels: Vec<u8>,
+    /// Characters 32 to 126, and the solid block.
     pub g: [Glyph; 96],
+    /// Another whenever the pixels change.
     pub gen_: c_uint,
 }
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Font>() == 1192);
 
-unsafe extern "C" {
-    fn calloc(n: usize, size: usize) -> *mut c_void;
-    fn free(p: *mut c_void);
-}
-
-/// A built atlas, before it goes into the C struct.
+/// A built atlas, before it goes into a [`Font`].
 #[derive(Debug)]
 pub struct Atlas {
     pub w: usize,
@@ -839,50 +836,54 @@ pub fn build(px: i32) -> Atlas {
     a.unwrap_or_else(|| pixel(px))
 }
 
+impl Default for Font {
+    fn default() -> Self {
+        Self {
+            px: 0,
+            line_h: 0,
+            ascent: 0,
+            atlas_w: 0,
+            atlas_h: 0,
+            pixels: Vec::new(),
+            g: [Glyph::default(); 96],
+            gen_: 0,
+        }
+    }
+}
+
 impl Font {
+    /// Makes it again for text `px` tall, unless it is that size. Whether it changed.
+    pub fn fit(&mut self, px: c_int) -> bool {
+        if self.px == px && !self.pixels.is_empty() {
+            return false;
+        }
+        self.install(build(px), px);
+        true
+    }
+
     /// Puts `rows` (whole rows of the atlas) under its first `h` ones, in place of what is there.
-    /// False when there is no memory for it.
+    /// False when it has no such rows.
     pub fn set_below(&mut self, h: i32, rows: &[u8]) -> bool {
         let (Ok(w), Ok(top)) = (usize::try_from(self.atlas_w), usize::try_from(h)) else {
             return false;
         };
-        if w == 0 || self.pixels.is_null() || h > self.atlas_h {
+        if w == 0 || self.pixels.is_empty() || h > self.atlas_h {
             return false;
         }
         let n = rows.len() / w;
-        // SAFETY: calloc of the new atlas; the old one holds `atlas_h` >= `h` rows and is the C
-        // heap's.
-        unsafe {
-            let p = calloc(w * (top + n), 1).cast::<u8>();
-            if p.is_null() {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(self.pixels, p, w * top);
-            std::ptr::copy_nonoverlapping(rows.as_ptr(), p.add(w * top), w * n);
-            free(self.pixels.cast());
-            self.pixels = p;
-        }
+        self.pixels.truncate(w * top);
+        self.pixels.extend_from_slice(&rows[..w * n]);
         self.atlas_h = h + i32::try_from(n).unwrap_or(0);
         self.gen_ = self.gen_.wrapping_add(1);
         true
     }
 
-    /// Puts `a` in place of the old atlas: the C heap's copy, glyph 127 the solid block.
-    fn install(&mut self, a: &Atlas, px: i32) -> bool {
-        // SAFETY: calloc of the atlas' size; the old buffer was this module's (or null).
-        let p = unsafe { calloc(a.w * a.h, 1) }.cast::<u8>();
-        if p.is_null() {
-            return false;
+    /// Puts `a` in place of the old atlas, glyph 127 the solid block.
+    fn install(&mut self, a: Atlas, px: i32) {
+        self.pixels = a.pixels;
+        for row in self.pixels.chunks_mut(a.w).take(4) {
+            row[..4].fill(255);
         }
-        // SAFETY: `p` holds w * h bytes; the old pixels are the C heap's.
-        unsafe {
-            std::ptr::copy_nonoverlapping(a.pixels.as_ptr(), p, a.w * a.h);
-            for y in 0..4 {
-                std::ptr::write_bytes(p.add(y * a.w), 255, 4);
-            }
-            free(self.pixels.cast());
-        }
-        self.pixels = p;
         self.atlas_w = i32::try_from(a.w).unwrap_or(0);
         self.atlas_h = i32::try_from(a.h).unwrap_or(0);
         self.g[..95].copy_from_slice(&a.glyphs);
@@ -898,25 +899,7 @@ impl Font {
         self.ascent = a.ascent;
         self.px = px;
         self.gen_ = self.gen_.wrapping_add(1);
-        true
     }
-}
-
-/// `int ph_font_build(rsx_ui_font* f, int px)`: rebuilds `f` for text `px` tall unless it is
-/// already that size; 1 when it changed (the GPU copy must be refreshed).
-///
-/// # Safety
-/// `f` is null or a valid `rsx_ui_font` whose `pixels` is null or the C heap's.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_font_build(f: *mut Font, px: c_int) -> c_int {
-    // SAFETY: as the caller promises.
-    let Some(f) = (unsafe { f.as_mut() }) else {
-        return 0;
-    };
-    if f.px == px && !f.pixels.is_null() {
-        return 0;
-    }
-    c_int::from(f.install(&build(px), px))
 }
 
 #[cfg(test)]
@@ -948,27 +931,13 @@ mod tests {
 
     #[test]
     fn installs_with_the_block() {
-        let mut f = Font {
-            px: 0,
-            line_h: 0,
-            ascent: 0,
-            atlas_w: 0,
-            atlas_h: 0,
-            pixels: std::ptr::null_mut(),
-            g: [Glyph::default(); 96],
-            gen_: 0,
-        };
-        // SAFETY: a valid font.
-        assert_eq!(unsafe { ph_font_build(&raw mut f, 20) }, 1);
-        assert_eq!(unsafe { ph_font_build(&raw mut f, 20) }, 0, "same size");
+        let mut f = Font::default();
+        assert!(f.fit(20));
+        assert!(!f.fit(20), "same size");
         assert_eq!((f.px, f.gen_), (20, 1));
-        // SAFETY: the atlas just built.
-        let px = unsafe { std::slice::from_raw_parts(f.pixels, 4) };
-        assert_eq!(px, &[255; 4]);
+        assert_eq!(f.pixels[..4], [255; 4]);
         assert_eq!(f.g[95].w, 4);
         assert!(f.line_h > 0 && f.g[usize::from(b'W' - 32)].adv > 0);
-        // SAFETY: the C heap's.
-        unsafe { free(f.pixels.cast()) };
     }
 
     #[cfg(target_vendor = "apple")]

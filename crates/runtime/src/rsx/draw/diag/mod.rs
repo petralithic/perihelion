@@ -2,7 +2,7 @@
 //! start:
 //!
 //! - `RSX_ENG_STATS=1`: every 120 presents, where the draws went and what the caches did
-//!   ([`stats`]).
+//!   ([`stats`]). A larger number is the presents between two reports.
 //! - `RSX_HITCH=<ms>`: one line for each frame that took longer ([`hitch`]). On Android 50 unless
 //!   it says `off`.
 //! - `RSX_ENG_VERIFY=<bits>`: the caches' shortcuts checked against guest memory. 1 textures and 2
@@ -13,11 +13,10 @@
 //!   ([`frame_log`]).
 //! - `RSX_ENGINE_SHADER_DUMP=<dir>`: each new pipeline's programs ([`shader_dump`]).
 //!
-//! The engine tests [`ffi::g_rsx_diag`] before each call or count, so with nothing asked for a
+//! The engine tests [`watchers::g_rsx_diag`] before each call or count, so with nothing asked for a
 //! draw pays for a few untaken branches.
 
 pub mod counts;
-mod ffi;
 pub mod frame_log;
 pub mod hitch;
 pub mod pass_dump;
@@ -27,11 +26,14 @@ pub mod stats;
 mod tests;
 pub mod units;
 pub mod view;
+pub mod watchers;
+
+pub use watchers::{clear, draw, frame, present, report, start, verify_say};
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Bits of `g_rsx_diag`, as `rsx_draw_engine.c` has them.
+/// Bits of `g_rsx_diag`.
 pub mod flag {
     /// Counts and stage times for the report.
     pub const STATS: u32 = 1;
@@ -42,6 +44,8 @@ pub mod flag {
     pub const SHADERS: u32 = 1 << 3;
     /// Where the bits of `RSX_ENG_VERIFY` start.
     pub const VERIFY_SHIFT: u32 = 8;
+    /// Every cached texture's bytes, though the write watch saw no write to them.
+    pub const VERIFY_TEX: u32 = 1 << VERIFY_SHIFT;
     /// A vertex block against a fresh conversion, at every draw.
     pub const VERIFY_GEOM: u32 = 2 << VERIFY_SHIFT;
     pub const VERIFY_BLOCK: u32 = 4 << VERIFY_SHIFT;
@@ -53,14 +57,7 @@ pub mod flag {
 #[inline]
 #[must_use]
 pub fn on(bits: u32) -> bool {
-    ffi::g_rsx_diag.load(std::sync::atomic::Ordering::Relaxed) & bits != 0
-}
-
-/// Whether a finding of a check (its bit of `RSX_ENG_VERIFY`) is worth a line: the first forty
-/// are, then one in 500.
-#[must_use]
-pub fn verify_say(kind: u32) -> bool {
-    ffi::rsx_diag_verify_say(kind) != 0
+    watchers::g_rsx_diag.load(std::sync::atomic::Ordering::Relaxed) & bits != 0
 }
 
 /// What was asked for.

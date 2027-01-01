@@ -80,6 +80,9 @@ pub struct HostOptions {
 pub const SIZE: usize = 244;
 const _: () = assert!(size_of::<HostOptions>() == SIZE);
 
+/// The most `APH_RES_SCALE` and `APH_OUT_SCALE` give: ten times the game's own size each way.
+pub const MOST_SCALE: f32 = 10.0;
+
 /// `RSX_UI_DISPLAY_*`.
 pub const DISPLAY_WINDOWED: c_int = 0;
 pub const DISPLAY_BORDERLESS: c_int = 1;
@@ -210,7 +213,7 @@ pub fn from_env(get: impl Fn(&str) -> Option<String>, start: Startup) -> HostOpt
     );
     #[allow(clippy::cast_possible_truncation)]
     let r = get("APH_RES_SCALE").map_or(1.0, |v| atof(&v) as f32);
-    o.res_scale = if r >= 0.25 { r.min(4.0) } else { 1.0 };
+    o.res_scale = if r >= 0.25 { r.min(MOST_SCALE) } else { 1.0 };
     let a = int("APH_ANISO", 0);
     o.aniso = [16, 8, 4, 2].into_iter().find(|&s| a >= s).unwrap_or(0);
     o.trilinear =
@@ -556,7 +559,7 @@ mod tests {
                 ("APH_WINDOW_SIZE", "2560x1440"),
                 ("APH_UPSCALE", "SHARP"),
                 ("APH_SHARPNESS", "99"),
-                ("APH_RES_SCALE", "9"),
+                ("APH_RES_SCALE", "12"),
                 ("APH_ANISO", "5"),
                 ("APH_TRILINEAR", "1"),
                 ("APH_DISCORD", "0"),
@@ -578,7 +581,7 @@ mod tests {
         assert_eq!(o.display_mode, DISPLAY_BORDERLESS);
         assert_eq!((o.win_w, o.win_h), (2560, 1440));
         assert_eq!((o.upscale, o.sharpness), (UPSCALE_SHARP, 10));
-        assert!((o.res_scale - 4.0).abs() < f32::EPSILON);
+        assert!((o.res_scale - MOST_SCALE).abs() < f32::EPSILON);
         assert_eq!((o.aniso, o.trilinear, o.discord), (4, 1, 0));
         assert_eq!(
             (o.ds_volume, o.tex_quality, o.bloom, o.cpu_mode),

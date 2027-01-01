@@ -448,11 +448,18 @@ impl Lifter {
         }
     }
 
-    const fn save_deltas(&self) -> &'static str {
+    /// Before a call that returns to `ret`: what keeps where this code is, and the address the call
+    /// comes back to. In code that moves that is worked out here, since the called code can leave its
+    /// own place in the context.
+    fn save_deltas(&self, ret: u32) -> (String, String) {
+        let ret = self.addr(ret);
         if self.reloc {
-            "uint32_t _sd = ctx->ls_delta; const int32_t _rd = ctx->reloc_delta; "
+            let save = format!(
+                "uint32_t _sd = ctx->ls_delta; const int32_t _rd = ctx->reloc_delta; const uint32_t _ret = {ret}; "
+            );
+            (save, "_ret".into())
         } else {
-            ""
+            (String::new(), ret)
         }
     }
 
@@ -779,11 +786,10 @@ impl Lifter {
                     }
                     Some(t) => {
                         self.call_targets.insert(t);
+                        let (save, ret) = self.save_deltas(addr.wrapping_add(4));
                         format!(
-                            "{l} {{ int32_t _si = (int32_t)ctx->image_id; {}ctx->host_depth++; {}spu_func_{t:08X}(ctx); spu_drain_call(ctx, {}); ctx->host_depth--; spu_img_restore(ctx, _si);{} }}",
-                            self.save_deltas(),
+                            "{l} {{ int32_t _si = (int32_t)ctx->image_id; {save}ctx->host_depth++; {}spu_func_{t:08X}(ctx); spu_drain_call(ctx, {ret}); ctx->host_depth--; spu_img_restore(ctx, _si);{} }}",
                             self.prefix,
-                            self.addr(addr.wrapping_add(4)),
                             self.restore_deltas()
                         )
                     }
@@ -826,12 +832,11 @@ impl Lifter {
             ),
             M::Bisl => {
                 let tr = reg(ops.last().copied().unwrap_or(""));
+                let (save, ret) = self.save_deltas(addr.wrapping_add(4));
                 format!(
-                    "{{ uint32_t _tg = {}._u32[0]; {} int32_t _si = (int32_t)ctx->image_id; {}{ied}ctx->pc = _tg; ctx->host_depth++; spu_call_indirect(ctx); spu_drain_call(ctx, {}); ctx->host_depth--; spu_img_restore(ctx, _si);{} }}",
+                    "{{ uint32_t _tg = {}._u32[0]; {} int32_t _si = (int32_t)ctx->image_id; {save}{ied}ctx->pc = _tg; ctx->host_depth++; spu_call_indirect(ctx); spu_drain_call(ctx, {ret}); ctx->host_depth--; spu_img_restore(ctx, _si);{} }}",
                     g(tr),
                     link(self, insn.raw & 0x7F),
-                    self.save_deltas(),
-                    self.addr(addr.wrapping_add(4)),
                     self.restore_deltas()
                 )
             }
@@ -878,7 +883,7 @@ impl Lifter {
             }
         }
         lines.push(String::new());
-        lines.push("/* Runtime glue (runtime/spu/spu_channels.c) */".into());
+        lines.push("/* Runtime glue (crates/runtime spu) */".into());
         lines.push("void spu_register_function(uint32_t addr, void (*fn)(spu_context*));".into());
         lines.push("/* Call once at init to register this image's functions for".into());
         lines.push(" * indirect-branch dispatch (spu_indirect_branch). */".into());

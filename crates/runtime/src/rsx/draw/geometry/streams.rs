@@ -134,39 +134,42 @@ impl Streams {
     pub fn new(rsx: &Rsx, layout: &Layout) -> Self {
         let base = rsx.reg(M_VERTEX_DATA_BASE);
         let modulo = rsx.reg(M_FREQUENCY_DIVIDER);
-        let mut s = Self {
-            key: mix(
-                0x7665_7274_6963_6573,
-                u64::from(layout.mask) << 32 | u64::from(layout.stride),
-                u64::from(base),
-            ),
-            divided: false,
-            list: [Stream::default(); NUM_ATTR],
-            n: 0,
-        };
+        let mut list = [Stream::default(); NUM_ATTR];
+        // Locals, not fields of the result: a field is loaded and stored again for each stream.
+        let (mut n, mut divided) = (0, false);
+        let mut key = mix(
+            0x7665_7274_6963_6573,
+            u64::from(layout.mask) << 32 | u64::from(layout.stride),
+            u64::from(base),
+        );
         for &attr in &layout.attrs[..usize::from(layout.count).min(NUM_ATTR)] {
             let attr = u32::from(attr) & (NUM_ATTR as u32 - 1);
             let fmt = rsx.reg(M_VTXFMT + attr * 4);
             let at = rsx.reg(M_VTXBUF_OFFSET + attr * 4);
-            s.key = mix(s.key, u64::from(fmt) << 32 | u64::from(at), 0);
+            key = mix(key, u64::from(fmt) << 32 | u64::from(at), 0);
             let (ty, size, frequency) = (fmt & 7, (fmt >> 4) & 0xF, fmt >> 16);
             if ty == 0 || size == 0 {
                 let [x, y, z, w] = Regs::new(rsx)
                     .default_value(attr)
                     .map(|v| u64::from(v.to_bits()));
-                s.key = mix(s.key, x << 32 | y, z << 32 | w);
+                key = mix(key, x << 32 | y, z << 32 | w);
                 continue;
             }
-            s.divided |= frequency > 1 || (frequency == 1 && (modulo >> attr) & 1 != 0);
-            s.list[s.n] = Stream {
+            divided |= frequency > 1 || (frequency == 1 && (modulo >> attr) & 1 != 0);
+            list[n] = Stream {
                 location: at >> 31,
                 offset: resolve_offset(base, at & 0x7FFF_FFFF),
                 stride: (fmt >> 8) & 0xFF,
                 size: attrib_size(ty, size),
             };
-            s.n += 1;
+            n += 1;
         }
-        s
+        Self {
+            key,
+            divided,
+            list,
+            n,
+        }
     }
 
     /// The bytes of elements `lo..=hi` of every array; None when one of them cannot be

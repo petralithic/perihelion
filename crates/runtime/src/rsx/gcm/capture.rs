@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32};
 use super::{DISPLAYS, ENGINES, FLIPS, MAP, PUMP, REFS, REGIONS, REPORTS, RING, SPU_BLOCKS};
 use crate::rsx::capture::CapVar;
 #[cfg(not(test))]
-pub use ops::drain;
+pub use ops::{drain, ranges};
 
 /// State the C kept that nothing reads any more. A capture made before names it, and the replay
 /// asks that each name exist at its size; the bytes go here.
@@ -131,34 +131,29 @@ pub fn vars() -> Vec<CapVar> {
 
 #[cfg(not(test))]
 mod engine {
-    use std::ffi::{CStr, c_int, c_void};
+    use std::ffi::CStr;
+    use std::sync::atomic::AtomicI32;
 
     use crate::rsx::capture::CapVar;
-
-    unsafe extern "C" {
-        // The draw engine's, and the game's bloom setting.
-        static g_rsx_vram_tight: c_int;
-        static g_rsx_vram_pressure: c_int;
-        static g_aph_bloom: c_int;
-        pub fn rsx_draw_engine_capture_reset(dispatch: *const c_void, bytes: u32);
-        pub fn rsx_draw_engine_capture_dispatch(bytes: *mut u32) -> *const c_void;
-        pub fn rsx_be_proxy_sync();
-    }
+    use crate::rsx::draw::engine::scale::{g_aph_bloom, g_rsx_vram_pressure, g_rsx_vram_tight};
 
     pub fn vars() -> [CapVar; 4] {
-        let var = |name: &'static CStr, v: *const c_int| CapVar {
+        let var = |name: &'static CStr, v: &AtomicI32| CapVar {
             name: name.as_ptr(),
-            ptr: v.cast_mut().cast(),
+            ptr: v.as_ptr().cast(),
             bytes: 4,
         };
         [
-            var(c"g_rsx_vram_tight", &raw const g_rsx_vram_tight),
-            var(c"g_rsx_vram_pressure", &raw const g_rsx_vram_pressure),
-            var(c"g_aph_bloom", &raw const g_aph_bloom),
-            var(
-                c"ppu_hle_inject_base",
-                (&raw const crate::vm::hle_window::ppu_hle_inject_base).cast(),
-            ),
+            var(c"g_rsx_vram_tight", &g_rsx_vram_tight),
+            var(c"g_rsx_vram_pressure", &g_rsx_vram_pressure),
+            var(c"g_aph_bloom", &g_aph_bloom),
+            CapVar {
+                name: c"ppu_hle_inject_base".as_ptr(),
+                ptr: (&raw const crate::vm::hle_window::ppu_hle_inject_base)
+                    .cast_mut()
+                    .cast(),
+                bytes: 4,
+            },
         ]
     }
 }
@@ -169,9 +164,13 @@ mod ops {
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering::Relaxed;
 
-    use super::{MAP, RING, engine};
+    use super::{MAP, RING};
     use crate::hle::guest;
+    use crate::rsx::be_proxy::rsx_be_proxy_sync;
     use crate::rsx::capture::{CapOps, OPS_VERSION, rsx_capture_drain, rsx_capture_enabled};
+    use crate::rsx::draw::engine::ffi::{
+        rsx_draw_engine_capture_dispatch, rsx_draw_engine_capture_reset,
+    };
 
     /// Lives for good, and so do its variables.
     struct Ops(CapOps);
@@ -207,12 +206,12 @@ mod ops {
                     pending: Some(pending),
                     now_ms: Some(crate::clock::named::ps3_ms_now),
                     replay_ms: crate::clock::REPLAY_MS.as_ptr(),
-                    engine_reset: Some(engine::rsx_draw_engine_capture_reset),
-                    engine_dispatch: Some(engine::rsx_draw_engine_capture_dispatch),
+                    engine_reset: Some(rsx_draw_engine_capture_reset),
+                    engine_dispatch: Some(rsx_draw_engine_capture_dispatch),
                     display_buffers_to_engine: Some(
                         super::super::ffi::cellGcm_replay_display_buffers_to_engine,
                     ),
-                    backend_sync: Some(engine::rsx_be_proxy_sync),
+                    backend_sync: Some(rsx_be_proxy_sync),
                 })
             })
             .0
@@ -230,6 +229,12 @@ mod ops {
     /// The guest ranges a capture records, as
     /// (EA, bytes); how many.
     ///
+    /// The guest ranges the RSX reads, as (address, bytes) pairs; how many.
+    pub fn ranges(pairs: &mut [u32; 64]) -> usize {
+        // SAFETY: room for the 32 pairs.
+        unsafe { regions(pairs.as_mut_ptr(), 32) as usize }
+    }
+
     /// # Safety
     ///
     /// `pairs` has room for `max` pairs.

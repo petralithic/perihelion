@@ -42,12 +42,20 @@ const ANY_SPU: u64 = RAW_SPU | SPU_THREAD;
 ///
 /// The segments are this runtime's memory map (`runtime/memory/vm.h`) and the game's own heap,
 /// which it places at `0x2000_0000`. The answers are the ones the C runtime gave, recorded
-/// from it for every segment and flag value (the tests below).
+/// from it for every segment and flag value (the tests below), but for the reservations of
+/// `sys_mmapper`, which it turned away.
 const RESERVABLE: [Option<u64>; 16] = {
     let mut t = [None; 16];
     t[0x0] = Some(ANY_SPU); // main memory
     t[0x1] = Some(ANY_SPU); // the image's upper data and its thread-local storage
     t[0x2] = Some(ANY_SPU); // the game's heap
+    // What `sys_mmapper` hands out, but for the runtime's own windows and `sys_vm`'s.
+    t[0x4] = Some(ANY_SPU);
+    let mut i = 0x7;
+    while i < 0xC {
+        t[i] = Some(ANY_SPU);
+        i += 1;
+    }
     t[0xC] = Some(ANY_SPU); // video memory
     t[0xD] = Some(0); // PPU thread stacks: private to the PPU
     t[0xE] = Some(ANY_SPU); // raw SPU windows
@@ -131,10 +139,10 @@ mod tests {
 
     /// What the C answered, a row per segment, for flags 1, 2 and 3: `.` OK, `P` `EPERM`,
     /// `I` `EINVAL`. Every address of a segment got the same answer (both ends of each 64 KB
-    /// were asked).
+    /// were asked). The C had `III` for 4 and 7 to B, where reservations are.
     const RECORDED: [&str; 16] = [
-        "...", "...", "...", "III", "III", "III", "III", "III", // 0-7
-        "III", "III", "III", "III", "...", "PPP", "...", "P.P", // 8-F
+        "...", "...", "...", "III", "...", "III", "III", "...", // 0-7
+        "...", "...", "...", "...", "...", "PPP", "...", "P.P", // 8-F
     ];
 
     #[test]

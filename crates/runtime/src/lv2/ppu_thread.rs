@@ -34,6 +34,8 @@ const HOST_STACK: usize = 256 << 20;
 const DEFAULT_PRIORITY: i32 = 1000;
 /// `SYS_PPU_THREAD_CREATE_JOINABLE`.
 const JOINABLE: u64 = 1;
+/// `SYS_PPU_THREAD_CREATE_INTERRUPT`: the thread waits until an interrupt it is bound to runs it.
+const INTERRUPT: u64 = 2;
 /// The guest stack a creator that asks for 0 gets, and the least anyone gets.
 const DEFAULT_STACK: u32 = 0x10_0000;
 const MIN_STACK: u32 = 0x4000;
@@ -297,6 +299,19 @@ impl Table {
         })
     }
 
+    /// Whether `tid` runs and can be joined.
+    fn joinable(&self, tid: u64) -> bool {
+        Self::index(tid)
+            .is_some_and(|i| matches!(self.slots[i].state, State::Running { joinable: true, .. }))
+    }
+
+    fn rename(&mut self, tid: u64, name: String) -> i32 {
+        self.slot(tid).map_or(ESRCH, |s| {
+            s.name = name;
+            OK
+        })
+    }
+
     fn stack(&self, tid: u64) -> Stack {
         Self::index(tid)
             .map(|i| self.slots[i].stack)
@@ -330,6 +345,8 @@ thread_local! {
     static WAY_OUT: Cell<*mut c_void> = const { Cell::new(null_mut()) };
     /// The status it left with.
     static LEFT_WITH: Cell<u64> = const { Cell::new(0) };
+    /// This thread runs for an interrupt it has not ended yet.
+    static SERVING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The guest's top priorities (0 is the highest, 3071 the lowest) are its audio and I/O
@@ -365,6 +382,7 @@ fn nice(name: &str, priority: i32, named: &[(&str, i32)]) -> i32 {
 struct Start {
     nice: i32,
     slot: usize,
+    interrupt: bool,
     entry: Lifted,
     name: String,
     host_name: CString,
@@ -374,6 +392,7 @@ fn thread_main(start: Start) {
     let Start {
         nice,
         slot,
+        interrupt,
         entry,
         name,
         host_name,
@@ -391,7 +410,11 @@ fn thread_main(start: Start) {
         crate::thread::host_id()
     );
     crate::tprof::ps3_tprof_thread(b'P' as std::ffi::c_char, tid as u32);
-    let status = run(ctx, entry);
+    let status = if interrupt {
+        serve(ctx, entry, tid)
+    } else {
+        run(ctx, entry).1
+    };
     crate::tprof::ps3_tprof_thread_exit();
     eprintln!("[SYS] thread {tid} \"{name}\" ended, status {status:#X}");
     let mut t = table();
@@ -400,8 +423,46 @@ fn thread_main(start: Start) {
     }
 }
 
-/// Runs `entry` until it returns or the thread exits; the exit status.
-fn run(ctx: *mut PpuContext, entry: Lifted) -> u64 {
+/// Runs `entry` once for each interrupt the thread is bound to, until it is bound no longer or
+/// exits; the exit status.
+fn serve(ctx: *mut PpuContext, entry: Lifted, tid: u64) -> u64 {
+    use crate::spu::raw::interrupts;
+    // SAFETY: this thread's context.
+    let (descriptor, stack, toc) = unsafe { ((*ctx).cia, (*ctx).gpr[1], (*ctx).gpr[2]) };
+    let mut bound = false;
+    while let Some(argument) = interrupts::wait(tid, &mut bound) {
+        // SAFETY: as above.
+        unsafe {
+            let c = &mut *ctx;
+            c.cia = descriptor;
+            c.gpr[1..4].copy_from_slice(&[stack, toc, argument]);
+        }
+        SERVING.set(true);
+        let (left, status) = run(ctx, entry);
+        // Whoever left the run without ending the interrupt left the thread.
+        if SERVING.replace(false) && left {
+            interrupts::thread_ended(tid);
+            return status;
+        }
+    }
+    0
+}
+
+/// `sys_interrupt_thread_eoi`: ends the calling thread's run for an interrupt. Returns only on a
+/// thread that serves none.
+///
+/// # Safety
+/// As [`exit`].
+pub(crate) unsafe fn end_of_interrupt() {
+    if SERVING.replace(false) {
+        // SAFETY: `run` is under way on this thread, as `serve` says; the rest is the caller's
+        // contract.
+        unsafe { jump::leave(WAY_OUT.get()) }
+    }
+}
+
+/// Runs `entry` until it returns or the thread leaves it; whether it left, and the status.
+fn run(ctx: *mut PpuContext, entry: Lifted) -> (bool, u64) {
     struct Call(*mut PpuContext, Lifted);
     unsafe extern "C-unwind" fn body(call: *mut c_void) {
         // SAFETY: `run` passes its own `Call`, and the context is this thread's.
@@ -416,12 +477,13 @@ fn run(ctx: *mut PpuContext, entry: Lifted) -> u64 {
     // dropped when `exit` cuts it short.
     let left = unsafe { jump::catch(body, (&raw mut call).cast(), way_out) };
     WAY_OUT.set(null_mut());
-    if left {
+    let status = if left {
         LEFT_WITH.get()
     } else {
         // SAFETY: this thread's context.
         unsafe { (*ctx).gpr[3] }
-    }
+    };
+    (left, status)
 }
 
 #[allow(
@@ -429,17 +491,19 @@ fn run(ctx: *mut PpuContext, entry: Lifted) -> u64 {
     reason = "what the guest passes, one for one"
 )]
 /// Creates a thread at descriptor `entry` with `arg` in r3 and the creator's table of contents,
-/// and starts it. `created` hears the id before the thread runs.
+/// and starts it. `flags` are [`JOINABLE`] and [`INTERRUPT`]. `created` hears the id before the
+/// thread runs.
 fn create(
     entry: u64,
     arg: u64,
     toc: u64,
     priority: i32,
     stack_size: u32,
-    joinable: bool,
+    flags: u64,
     name: &str,
     created: impl FnOnce(u64),
 ) -> i32 {
+    let (joinable, interrupt) = (flags & JOINABLE != 0, flags & INTERRUPT != 0);
     let new = table().create(
         priority,
         stack_size,
@@ -468,7 +532,7 @@ fn create(
     crate::ftrace::name(tid as u32, name);
     eprintln!(
         "[SYS] sys_ppu_thread_create tid={tid} name=\"{name}\" entry={entry:#010X} arg={arg:#X} \
-         stack={:#X} prio={priority} joinable={joinable}",
+         stack={:#X} prio={priority} joinable={joinable} interrupt={interrupt}",
         stack.size
     );
     // "ppu main" is the main thread's own (its class goes by the name).
@@ -483,6 +547,7 @@ fn create(
         let start = Start {
             nice,
             slot,
+            interrupt,
             entry: host::ENTRY,
             name: name.to_owned(),
             host_name: CString::new(host_name.as_str()).unwrap_or_default(),
@@ -685,8 +750,8 @@ mod host {
 
 pub mod ffi {
     //! The syscalls, and the two that games reach as imports.
-    use super::super::cell::{Table as Syscalls, ret};
-    use super::{JOINABLE, OK, PpuContext, table};
+    use super::super::cell::{EFAULT, Table as Syscalls, ret};
+    use super::{OK, PpuContext, table};
     use crate::hle::guest;
 
     /// `int64_t sys_ppu_thread_create(ppu_context*)`: r3 = id out (u64*), r4 = descriptor of
@@ -710,7 +775,7 @@ pub mod ffi {
             c.gpr[2],
             c.arg32(3).cast_signed(),
             c.arg32(4),
-            c.arg64(5) & JOINABLE != 0,
+            c.arg64(5),
             &name,
             |tid| {
                 if out != 0 {
@@ -774,6 +839,18 @@ pub mod ffi {
         |c| table().detach(c.arg64(0))
     );
     handler!(
+        /// 46 `sys_ppu_thread_get_join_state`: r3 = 1 or 0 out (s32*), whether the calling
+        /// thread can be joined.
+        get_join_state,
+        |c| {
+            let joinable = table().joinable(c.thread_id);
+            if c.arg32(0) != 0 {
+                guest::w32(c.arg32(0), joinable.into());
+            }
+            OK
+        }
+    );
+    handler!(
         /// 47 `sys_ppu_thread_set_priority`: r3 = id, r4 = priority.
         set_priority,
         |c| table().set_priority(c.arg64(0), c.arg32(1).cast_signed())
@@ -808,7 +885,28 @@ pub mod ffi {
         }
     );
 
-    /// `void sys_ppu_thread_init(lv2_syscall_table*)`: registers 43-45 and 47-49.
+    handler!(
+        /// 56 `sys_ppu_thread_rename`: r3 = id, r4 = name.
+        rename,
+        |c| match c.arg32(1) {
+            0 => EFAULT,
+            ea => {
+                let name = String::from_utf8_lossy(&guest::cstr(ea, 63)).into_owned();
+                table().rename(c.arg64(0), name)
+            }
+        }
+    );
+
+    /// 41 `_sys_ppu_thread_exit`: r3 = status.
+    ///
+    /// # Safety
+    /// As [`sys_ppu_thread_exit`].
+    unsafe extern "C" fn exit(ctx: *mut PpuContext) -> i64 {
+        // SAFETY: the caller's contract.
+        unsafe { sys_ppu_thread_exit(ctx) }
+    }
+
+    /// `void sys_ppu_thread_init(lv2_syscall_table*)`: registers 41, 43-49 and 56.
     ///
     /// # Safety
     /// `tbl` is the dispatch table.
@@ -816,12 +914,15 @@ pub mod ffi {
     pub unsafe extern "C" fn sys_ppu_thread_init(tbl: *mut Syscalls) {
         // SAFETY: the caller's contract.
         let t = unsafe { &mut *tbl };
+        t.set(41, exit);
         t.set(43, yield_now);
         t.set(44, join);
         t.set(45, detach);
+        t.set(46, get_join_state);
         t.set(47, set_priority);
         t.set(48, get_priority);
         t.set(49, get_stack_information);
+        t.set(56, rename);
     }
 
     /// `void ppu_threads_dump_stacks(ppu_context* main)`: every running guest thread's stack,
@@ -879,9 +980,16 @@ mod tests {
 
     fn start(arg: u64, joinable: bool) -> u64 {
         let mut id = 0;
-        let rc = create(0x1_0000, arg, 0x77, 1000, 0x1_0000, joinable, "t", |t| {
-            id = t
-        });
+        let rc = create(
+            0x1_0000,
+            arg,
+            0x77,
+            1000,
+            0x1_0000,
+            u64::from(joinable),
+            "t",
+            |t| id = t,
+        );
         assert_eq!(rc, OK);
         id
     }

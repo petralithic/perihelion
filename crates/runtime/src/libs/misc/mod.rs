@@ -46,6 +46,7 @@ pub static EXPORTS: &[crate::hle::Export] = crate::hle_exports![
     cellOskDialogAbort,
     cellOskDialogSetInitialInputDevice,
     cellOskDialogSetInitialKeyLayout,
+    cellOskDialogSetKeyLayoutOption,
     cellOskDialogSetLayoutMode,
     cellOskDialogSetSeparateWindowOption,
     cellOskDialogGetInputText,

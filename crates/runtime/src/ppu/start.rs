@@ -27,6 +27,9 @@ const LV2_PAGE_SIZE: u64 = 0x10_0000;
 /// Where the program is told it was started from, unless `PS3_BOOT_PATH` says otherwise.
 /// Titles compare it with `/dev_bdvd` to see that they run from the disc.
 const BOOT_PATH: &str = "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN";
+/// More arguments for the program after that path, separated by spaces: for a title's own
+/// development switches.
+const MORE_ARGS: &str = "PS3_GAME_ARGS";
 
 /// Copies the template to `at` and clears the rest of the block.
 fn write_tls(at: u32, tls: Tls) {
@@ -92,25 +95,26 @@ fn thread_pointer() -> u32 {
 }
 
 /// The program's arguments as lv2 lays them out at the top of the main stack: a fresh frame, a
-/// null-terminated list of 64-bit string addresses, an empty environment list, the string.
+/// null-terminated list of 64-bit string addresses, an empty environment list, the strings.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     sp: u32,
     argv: u32,
     envp: u32,
-    string: u32,
+    strings: u32,
 }
 
 /// The frame a program's first function may write its registers and return address into.
 const ENTRY_FRAME: u64 = 0x80;
 
 impl Entry {
-    /// The layout below `stack_top` for one argument of `len` bytes; `None` when it is over
-    /// 64 KB or would leave main memory.
-    fn below(stack_top: u32, len: usize, vm_end: u64) -> Option<Self> {
-        const LISTS: u64 = 0x20; // one argument, its null, the environment's null, padding
-        let string = (len as u64 + 1).next_multiple_of(0x10);
-        let size = (ENTRY_FRAME + LISTS + string).next_multiple_of(0x20);
+    /// The layout below `stack_top` for `args`; `None` when it is over 64 KB or would leave main
+    /// memory.
+    fn below(stack_top: u32, args: &[&str], vm_end: u64) -> Option<Self> {
+        let list = 8 * (args.len() as u64 + 1); // the arguments and their null
+        let lists = (list + 8).next_multiple_of(0x10); // the environment's null, padding
+        let strings: u64 = args.iter().map(|a| a.len() as u64 + 1).sum();
+        let size = (ENTRY_FRAME + lists + strings.next_multiple_of(0x10)).next_multiple_of(0x20);
         let top = u64::from(stack_top) & !0x1F;
         if size > 0x1_0000 || top > vm_end || top < u64::from(MAIN_MEM_BASE) + size {
             return None;
@@ -120,16 +124,21 @@ impl Entry {
         Some(Self {
             sp,
             argv,
-            envp: argv + 16,
-            string: argv + LISTS as u32,
+            envp: argv + list as u32,
+            strings: argv + lists as u32,
         })
     }
 
-    fn write(&self, arg: &[u8]) {
-        guest::zero(self.sp, self.string - self.sp);
-        guest::w64(self.argv, u64::from(self.string));
-        guest::write(self.string, arg);
-        guest::w8(self.string + arg.len() as u32, 0);
+    fn write(&self, args: &[&str]) {
+        guest::zero(self.sp, self.strings - self.sp);
+        let mut at = self.strings;
+        for (slot, arg) in (self.argv..).step_by(8).zip(args) {
+            guest::w64(slot, u64::from(at));
+            guest::write(at, arg.as_bytes());
+            at += arg.len() as u32;
+            guest::w8(at, 0);
+            at += 1;
+        }
     }
 }
 
@@ -156,7 +165,11 @@ unsafe fn run(entry_opd: u32, stack_top: u32) -> Result<(), String> {
     } else {
         &boot_path
     };
-    let entry = Entry::below(stack_top, boot_path.len(), image::vm_end())
+    let more = std::env::var(MORE_ARGS).unwrap_or_default();
+    let args: Vec<&str> = std::iter::once(boot_path)
+        .chain(more.split_whitespace())
+        .collect();
+    let entry = Entry::below(stack_top, &args, image::vm_end())
         .ok_or("no room for the program's arguments at the top of its stack")?;
     if image::loaded()
         .as_ref()
@@ -164,7 +177,7 @@ unsafe fn run(entry_opd: u32, stack_top: u32) -> Result<(), String> {
     {
         return Err("the main stack overlaps the loaded image".into());
     }
-    entry.write(boot_path.as_bytes());
+    entry.write(&args);
 
     let mut ctx = PpuContext::zeroed();
     ctx.thread_id = crate::lv2::ppu_thread::register_main(
@@ -174,7 +187,7 @@ unsafe fn run(entry_opd: u32, stack_top: u32) -> Result<(), String> {
     );
     ctx.gpr[1] = u64::from(entry.sp);
     ctx.gpr[2] = u64::from(toc);
-    ctx.gpr[3] = 1; // argc
+    ctx.gpr[3] = args.len() as u64;
     ctx.gpr[4] = u64::from(entry.argv);
     ctx.gpr[5] = u64::from(entry.envp);
     // For sys_initialize_tls: the thread id and the template.
@@ -188,7 +201,7 @@ unsafe fn run(entry_opd: u32, stack_top: u32) -> Result<(), String> {
         ctx.gpr[13] = u64::from(MAIN_TP);
     }
     eprintln!(
-        "[ppu] run: code {code:#010X}, toc {toc:#010X}, sp {:#010X}, argv[0] \"{boot_path}\"",
+        "[ppu] run: code {code:#010X}, toc {toc:#010X}, sp {:#010X}, arguments {args:?}",
         entry.sp
     );
     dispatch::set_active(&raw mut ctx);
@@ -238,7 +251,6 @@ mod host {
 
     unsafe extern "C" {
         fn ppu_resv_register(ctx: *mut PpuContext);
-        fn ppu_inl_cfg_refresh();
     }
 
     pub fn prepare() {
@@ -252,10 +264,8 @@ mod host {
     /// The last steps before the first guest instruction.
     pub unsafe fn ready(ctx: *mut PpuContext) {
         // SAFETY: the main thread's context lives as long as the program runs.
-        unsafe {
-            ppu_resv_register(ctx);
-            ppu_inl_cfg_refresh();
-        }
+        unsafe { ppu_resv_register(ctx) };
+        crate::ppu::memory::ffi::ppu_inl_cfg_refresh();
     }
 }
 
@@ -324,18 +334,18 @@ mod tests {
     #[test]
     fn the_argument_lists() {
         guest::write(0, &[0xFF; 0x1000]);
-        let e = Entry::below(0x2_0000, 5, 1 << 32).unwrap();
+        let e = Entry::below(0x2_0000, &["/boot"], 1 << 32).unwrap();
         assert_eq!(e.sp, 0x2_0000 - 0xC0);
         let low = Entry {
             sp: 0x100,
             argv: 0x180,
             envp: 0x190,
-            string: 0x1A0,
+            strings: 0x1A0,
         };
         assert_eq!(e.argv - e.sp, low.argv - low.sp);
         assert_eq!(e.envp - e.sp, low.envp - low.sp);
-        assert_eq!(e.string - e.sp, low.string - low.sp);
-        low.write(b"/boot");
+        assert_eq!(e.strings - e.sp, low.strings - low.sp);
+        low.write(&["/boot"]);
         assert!(guest::read(0x100, 0x80).iter().all(|&b| b == 0));
         assert_eq!(guest::r64(0x180), 0x1A0);
         assert_eq!((guest::r64(0x188), guest::r64(0x190)), (0, 0));
@@ -343,10 +353,33 @@ mod tests {
     }
 
     #[test]
+    fn more_arguments_follow_the_path() {
+        let args = ["/boot", "-level", "3"];
+        let top = Entry::below(0x2_0000, &args, 1 << 32).unwrap();
+        // Four addresses, the environment's null and padding; 6 + 7 + 2 bytes of text.
+        assert_eq!(top.sp, 0x2_0000 - 0xC0);
+        assert_eq!(top.argv - top.sp, 0x80);
+        assert_eq!(top.envp - top.argv, 0x20);
+        assert_eq!(top.strings - top.argv, 0x30);
+        guest::write(0, &[0xFF; 0x1000]);
+        let low = Entry {
+            sp: 0x100,
+            argv: 0x180,
+            envp: 0x1A0,
+            strings: 0x1B0,
+        };
+        low.write(&args);
+        let list = [0, 8, 16, 24, 32].map(|k| guest::r64(0x180 + k));
+        assert_eq!(list, [0x1B0, 0x1B6, 0x1BD, 0, 0]);
+        assert_eq!(guest::read(0x1B0, 16), b"/boot\0-level\x003\0\xFF");
+    }
+
+    #[test]
     fn no_room_for_the_arguments() {
-        assert!(Entry::below(MAIN_MEM_BASE + 0xBF, 5, 1 << 32).is_none());
-        assert!(Entry::below(0x2_0000, 5, 0x1_FFFF).is_none());
-        assert!(Entry::below(0xD000_0000, 0xFF60, 1 << 32).is_none());
-        assert!(Entry::below(0xD000_0000, 0xFF5F, 1 << 32).is_some());
+        let long = "x".repeat(0xFF60);
+        assert!(Entry::below(MAIN_MEM_BASE + 0xBF, &["/boot"], 1 << 32).is_none());
+        assert!(Entry::below(0x2_0000, &["/boot"], 0x1_FFFF).is_none());
+        assert!(Entry::below(0xD000_0000, &[&long], 1 << 32).is_none());
+        assert!(Entry::below(0xD000_0000, &[&long[1..]], 1 << 32).is_some());
     }
 }

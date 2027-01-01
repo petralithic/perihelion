@@ -1,4 +1,4 @@
-//! Which depth buffers the draw engine (`libs/video/rsx_draw_engine.c`) treats as shadow maps:
+//! Which depth buffers the draw engine treats as shadow maps:
 //! sized to their own pass rather than the canvas, and freed by the shadow sweep once a later
 //! map is drawn over them.
 //!
@@ -30,6 +30,14 @@ pub const fn is_square_map(w: u32, h: u32) -> bool {
 pub fn square_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| knob_on(std::env::var("RSX_ENG_Z_SQUARE").ok().as_deref()))
+}
+
+/// `RSX_ENG_ZONLY_SCENE`: a depth-only pass at the scene's scale leaves its colour target without an image; on
+/// unless it starts with `0`.
+#[must_use]
+pub fn zonly_scene_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| knob_on(std::env::var("RSX_ENG_ZONLY_SCENE").ok().as_deref()))
 }
 
 /// A knob that is on unless set to something starting with `0`.

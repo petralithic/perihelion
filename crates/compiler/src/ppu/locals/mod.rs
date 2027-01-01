@@ -992,6 +992,8 @@ fn rewrite(text: &str, b: &Body, touched: Mask, plan: &Plan, opt: Options) -> St
                 cuts.push((at, 1, 0, st));
                 cuts.push((end, 0, 0, format!(" {ld}")));
             }
+            // Running off the end: a statement of its own, after the last one.
+            _ if at == end => cuts.push((at, 1, 0, format!("    {{ {st}{ld}}}\n"))),
             _ => {
                 cuts.push((at, 1, 0, format!("{{ {st}")));
                 cuts.push((end, 0, 0, format!(" {ld}}}")));

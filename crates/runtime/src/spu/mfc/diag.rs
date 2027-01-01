@@ -21,7 +21,6 @@ pub enum Trace {
 #[derive(Default)]
 pub struct Counts {
     pub malformed: AtomicU32,
-    pub zero_size: AtomicU32,
     pub sdcrz: AtomicU32,
     pub uncommitted: AtomicU32,
     pub lane: AtomicU32,
@@ -62,8 +61,6 @@ pub struct Diag {
     pub watch_lsa: Option<u32>,
     /// `SPU_DUMP_GET=<ea>`: the source bytes of the first GET from that address.
     pub dump_get: Option<u32>,
-    /// `SPU_DMA_RING=1`: every transfer into the runtime's per-thread ring.
-    pub ring: bool,
     /// `SPU_LS_WATCH`: GETs landing on the runtime's watched local store lines.
     pub ls_watch: bool,
     /// `SPU_LOCKGUARD`: the runtime's lock guard sees every PUT.
@@ -139,7 +136,6 @@ impl Diag {
             .and_then(num)
             .map(|n| n as u32)
             .filter(|&n| n != 0);
-        let ring = var("SPU_DMA_RING").as_deref() == Some("1");
         let (ls_watch, lockguard) = (set("SPU_LS_WATCH"), set("SPU_LOCKGUARD"));
         let mfc_trace = var("SPU_MFC_TRACE").map_or(0, |e| num(&e).map_or(1, |n| n.max(1) as u32));
         let mut repeat = Policy::default();
@@ -152,13 +148,21 @@ impl Diag {
         if let Some(n) = var("SPU_DMA_REPEAT_BACKOFF_MS").as_deref().and_then(num) {
             repeat.backoff_ms = n;
         }
+        if let Some(n) = var("SPU_DMA_REPEAT_SLEEP_MS").as_deref().and_then(num) {
+            repeat.sleep_ms = n;
+        }
+        if let Some(n) = var("SPU_DMA_REPEAT_DATA").as_deref().and_then(num) {
+            repeat.data = n != 0;
+        }
+        if let Some(n) = var("SPU_DMA_REPEAT_WAKE").as_deref().and_then(num) {
+            repeat.wake = n != 0;
+        }
         Self {
             on: trace.is_some()
                 || range.is_some()
                 || watch_ea.is_some()
                 || watch_lsa.is_some()
                 || dump_get.is_some()
-                || ring
                 || ls_watch
                 || lockguard
                 || mfc_trace != 0,
@@ -176,7 +180,6 @@ impl Diag {
                 .map_or(64, |n| (n as u32).max(1)),
             watch_lsa,
             dump_get,
-            ring,
             ls_watch,
             lockguard,
             mfc_trace,

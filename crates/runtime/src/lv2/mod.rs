@@ -26,3 +26,5 @@ pub mod spu_image;
 mod sync_tests;
 pub mod syscalls;
 pub mod time;
+pub mod timer;
+pub mod tty;

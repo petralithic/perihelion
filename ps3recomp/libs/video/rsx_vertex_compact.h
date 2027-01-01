@@ -73,11 +73,6 @@ _Static_assert(offsetof(rsx_vertex_fetch_plan, divider_mask) == 1076, "rsx::vert
 _Static_assert(sizeof(rsx_vertex_fetch_plan) == 1176, "rsx::vertex_fetch::Plan");
 #endif
 
-/* Deterministic ascending-register layout; each selected register remains a
- * float4 and retains its original ATTR semantic index. */
-void rsx_vertex_layout_plan_init(
-    rsx_vertex_layout_plan* plan, u32 input_mask);
-
 /* Byte offset of each attribute within one INLINE_ARRAY vertex, and the
  * vertex size as the return value.
  *

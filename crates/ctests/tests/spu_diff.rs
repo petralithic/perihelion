@@ -485,14 +485,14 @@ fn spu_interpreter_and_lifter_match_rpcs3() {
         .object(&s.join("oracle.o"));
     let differ = Build::cxx()
         .opt("-O2")
-        .inc(&["runtime/spu"])
+        .inc(&["runtime/spu", "runtime/spu/tests"])
         .inc_path(harness("spu_diff"))
         .inc_path(s.path())
         .path(oracle)
         .path(harness("spu_diff/spu_interp_diff_test.c"))
         .fixture();
 
-    let interp = differ.build(&s.join("interp"));
+    let interp = differ.clone().rust().build(&s.join("interp"));
     let cases = Run::new(&interp).arg("--emit-cases").ok().stdout;
     check(&interp, &[]);
 

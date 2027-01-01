@@ -36,7 +36,7 @@ fn table() -> &'static Mutex<HashMap<u32, u32>> {
 fn pack() -> Option<&'static HashMap<String, u32>> {
     static P: OnceLock<Option<HashMap<String, u32>>> = OnceLock::new();
     P.get_or_init(|| {
-        let dir = std::env::var_os("PH_RT_MATERIALS").filter(|d| !d.is_empty())?;
+        let dir = super::setting("PH_RT_MATERIALS").filter(|d| !d.is_empty())?;
         let path = std::path::Path::new(&dir).join("materials.tsv");
         let text = std::fs::read_to_string(&path)
             .inspect_err(|e| eprintln!("[rt] materials {}: {e}", path.display()))
@@ -212,7 +212,7 @@ pub unsafe extern "C" fn ph_rt_tex_note(
     static NOTED: AtomicU32 = AtomicU32::new(0);
     let n = NOTED.fetch_add(1, Ordering::Relaxed) + 1;
     static LOG: OnceLock<bool> = OnceLock::new();
-    if n.is_power_of_two() && *LOG.get_or_init(|| std::env::var_os("PH_RT_LOG").is_some()) {
+    if n.is_power_of_two() && *LOG.get_or_init(|| super::setting("PH_RT_LOG").is_some()) {
         eprintln!(
             "[rt] materials: {n} textures noted, {} with a colour{}",
             t.len(),
@@ -238,6 +238,14 @@ pub extern "C" fn ph_rt_tex_material(handle: u32) -> u32 {
         .ok()
         .and_then(|t| t.get(&handle).copied())
         .unwrap_or(0)
+}
+
+/// Forgets the material of `handle`, whose image is released: the backend may give the handle to
+/// another texture.
+pub fn forget(handle: u32) {
+    if let Ok(mut t) = table().lock() {
+        t.remove(&handle);
+    }
 }
 
 #[cfg(test)]

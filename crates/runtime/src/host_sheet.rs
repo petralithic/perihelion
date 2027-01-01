@@ -1,17 +1,17 @@
-//! The overlay's image sheet (`rsx_host_ui_sheet`): RGBA8, uploaded below the font atlas.
+//! The overlay's image sheet ([`with`]): RGBA8, uploaded below the font atlas.
 //! Save icons at the top (240 x 132 cells), trophy icons from y 800 (96 px cells), the touch
 //! buttons' pictures from y 1376 (128 px cells). Ported from `libs/video/rsx_host_ui.c`.
 
-use std::ffi::{c_int, c_uint};
+use std::ffi::c_int;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// `RSX_UI_SHEET_W` x `RSX_UI_SHEET_H`.
+/// Its size.
 pub const W: usize = 1024;
 pub const H: usize = 800 + 6 * 96 + 2 * 128;
-/// `RSX_UI_TROPHY_SHEET_Y`, `RSX_UI_TROPHY_CELL`.
+/// Where the trophies' icons start, and a cell of them.
 pub const TROPHY_Y: usize = 800;
 pub const TROPHY_CELL: usize = 96;
-/// `RSX_UI_TOUCH_SHEET_Y`, `RSX_UI_TOUCH_CELL`.
+/// Where the touch buttons' pictures start, and a cell of them.
 pub const TOUCH_Y: usize = 800 + 6 * 96;
 pub const TOUCH_CELL: usize = 128;
 
@@ -96,19 +96,16 @@ pub fn put(cx: usize, cy: usize, cw: usize, ch: usize, src: &[u8], w: usize, h: 
     s.gen_ = s.gen_.wrapping_add(1);
 }
 
-/// `unsigned rsx_host_ui_sheet(unsigned char* out)`: copies the sheet into `out` (null: only
-/// the generation); its generation, which changes whenever a picture goes in.
-///
-/// # Safety
-/// `out` is null or `RSX_UI_SHEET_W * RSX_UI_SHEET_H * 4` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_host_ui_sheet(out: *mut u8) -> c_uint {
+/// The sheet's generation, another whenever a picture goes in.
+#[must_use]
+pub fn generation() -> u32 {
+    sheet().gen_
+}
+
+/// `f` on the sheet, [`W`] by [`H`] of RGBA8, and its generation.
+pub fn with<R>(f: impl FnOnce(&[u8]) -> R) -> (R, u32) {
     let s = sheet();
-    if !out.is_null() {
-        // SAFETY: as the caller promises.
-        unsafe { std::ptr::copy_nonoverlapping(s.px.as_ptr(), out, s.px.len()) };
-    }
-    s.gen_
+    (f(&s.px), s.gen_)
 }
 
 /// `void ph_sheet_put(int cx, int cy, int cw, int ch, const unsigned char* px, int w, int h,
@@ -163,7 +160,7 @@ mod tests {
     fn box_filter_and_blends() {
         // 2x2: red opaque, transparent, blue half, green opaque -> one 1x1 cell.
         let src = [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 128, 0, 255, 0, 255];
-        let g0 = unsafe { rsx_host_ui_sheet(std::ptr::null_mut()) };
+        let g0 = generation();
         put(0, TOUCH_Y, 1, 1, &src, 2, 2, Fill::Alpha);
         put(1, TOUCH_Y, 1, 1, &src, 2, 2, Fill::Over([16, 18, 26]));
         let s = sheet();

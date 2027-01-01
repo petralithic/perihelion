@@ -144,7 +144,7 @@ mod sync {
         pub fn new() -> Self {
             Self(loom::sync::Condvar::new())
         }
-        pub fn wait<'a>(&self, g: MutexGuard<'a, ()>) -> MutexGuard<'a, ()> {
+        pub fn wait<'a, T>(&self, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
             self.0.wait(g).unwrap()
         }
         pub fn notify_one(&self) {
@@ -198,6 +198,58 @@ fn an_unlock_reaches_the_thread_that_is_about_to_wait() {
         });
         m.release();
         waiter.join().unwrap();
+        assert_eq!((m.id(SeqCst), m.waiters()), (0, 0));
+    });
+}
+
+/// A signal races the owner's unlock. From the signal on the heir is next: the signaller's own
+/// try fails until the heir has had the mutex.
+#[test]
+fn a_signalled_thread_gets_the_mutex_before_the_signaller() {
+    model(|| {
+        let s = Arc::new((Owner::new(), AtomicU32::new(0)));
+        assert!(s.0.try_take(1));
+        let t = Arc::clone(&s);
+        let owner = thread::spawn(move || t.0.release());
+        s.0.bequeath(2);
+        // As in `sys_cond_wait`: an heir looks only once a signal has named it.
+        let t = Arc::clone(&s);
+        let heir = thread::spawn(move || {
+            t.0.inherit(2, |cv, g| cv.wait(g));
+            t.1.store(1, SeqCst);
+            t.0.release();
+        });
+        if s.0.try_take(3) {
+            assert_eq!(s.1.load(SeqCst), 1, "the heir was passed over");
+            s.0.release();
+        }
+        owner.join().unwrap();
+        heir.join().unwrap();
+        assert_eq!((s.0.id(SeqCst), s.0.waiters()), (0, 0));
+    });
+}
+
+/// Two heirs, and a thread that parks for the mutex the ordinary way: all get it.
+#[test]
+fn heirs_and_a_parked_thread_all_get_the_mutex() {
+    model(|| {
+        let m = Arc::new(Owner::new());
+        assert!(m.try_take(1));
+        m.bequeath(2);
+        m.bequeath(3);
+        let heirs = [2, 3].map(|id| {
+            let t = Arc::clone(&m);
+            thread::spawn(move || {
+                t.inherit(id, |cv, g| cv.wait(g));
+                t.release();
+            })
+        });
+        m.release();
+        assert!(m.take(1, |cv, g| (cv.wait(g), false)));
+        m.release();
+        for h in heirs {
+            h.join().unwrap();
+        }
         assert_eq!((m.id(SeqCst), m.waiters()), (0, 0));
     });
 }

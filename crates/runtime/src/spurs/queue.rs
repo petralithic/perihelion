@@ -9,7 +9,9 @@
 //! Ported from ps3recomp's `libs/spurs/cellSpurs.c`, MIT, see CREDITS.md.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use flate2::{Decompress, FlushDecompress, Status};
 
@@ -116,6 +118,19 @@ pub fn cellSpursQueueAttachLv2EventQueue(q: u32) -> i32 {
     0
 }
 
+/// The direction each lock-free queue was made with, by its address. The queue's line has no
+/// known place for it ([`init_line`]).
+static LF_DIRECTIONS: LazyLock<Mutex<HashMap<u32, u32>>> = LazyLock::new(Mutex::default);
+
+/// The direction of the lock-free queue at `q`; `None` when none was made there.
+pub fn lf_direction(q: u32) -> Option<u32> {
+    LF_DIRECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&q)
+        .copied()
+}
+
 #[allow(clippy::too_many_arguments, reason = "the firmware call")]
 pub fn _cellSpursLFQueueInitialize(
     owner: u32,
@@ -132,6 +147,10 @@ pub fn _cellSpursLFQueueInitialize(
         return TASK_INVAL;
     }
     init_line(q, buf, size, depth, owner);
+    LF_DIRECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(q, dir);
     if first(&INIT_LOGS, 8) {
         println!(
             "[cellSpurs] _LFQueueInitialize(owner=0x{owner:08X} q=0x{q:08X} buf=0x{buf:08X} size={size} depth={depth} dir={dir})"
@@ -161,12 +180,16 @@ struct Element {
     dst: u32,
     csz: u32,
     max: u32,
-    /// The work counter (low 2 bits are a tag).
+    /// The work counter (the low 2 bits aren't its).
     cnt: u32,
+    /// Bit 0 of the counter's word: the bytes are deflated, not stored.
+    deflated: bool,
     flag: u32,
     bits: u16,
     /// Bytes of the segment's output to drop before and after the `max` the caller wants: a
-    /// window into one segment (head + max + tail = its full size, 64 KB at most).
+    /// window into one segment (head + max + tail = its full size, 64 KB at most). Early titles
+    /// (Tools of Destruction, Quest for Booty) never write these, so they can hold anything:
+    /// [`process`] tells by the segment's size.
     head: u32,
     tail: u32,
 }
@@ -180,6 +203,7 @@ impl Element {
             csz: guest::r32(b + 8),
             max: guest::r32(b + 0x0C),
             cnt: guest::r32(b + 0x10) & !3,
+            deflated: guest::r32(b + 0x10) & 1 != 0,
             flag: guest::r32(b + 0x14),
             bits: (w6 >> 16) as u16,
             head: w6 & 0xFFFF,
@@ -210,16 +234,34 @@ fn process(e: &Element, input: &[u8]) -> (u32, bool) {
     INFLATE.with(|s| {
         let (z, win) = &mut *s.borrow_mut();
         let max = e.max as usize;
+        // Stored bytes can unpack by chance. Without the mark they are tried all the same when
+        // the sizes differ: not every title is known to set it.
+        if !e.deflated && input.len() == max {
+            guest::write(e.dst, input);
+            return (e.max, false);
+        }
         if e.head != 0 || e.tail != 0 {
             // Each is a guest word: their sum may not fit one.
             let total = [e.head, e.max, e.tail]
                 .iter()
                 .fold(0usize, |t, &n| t.saturating_add(n as usize));
+            win.resize(WINDOW, 0);
+            let (got, ok) = inflate(z, input, win);
+            // One that unpacks to, or is, just what the caller wants has nothing to drop, so head
+            // and tail were left over from something else.
+            if got != total && input.len() != total {
+                if ok && got == max {
+                    guest::write(e.dst, &win[..max]);
+                    return (e.max, true);
+                }
+                if input.len() == max {
+                    guest::write(e.dst, input);
+                    return (e.max, true);
+                }
+            }
             if total > WINDOW {
                 return (0, false);
             }
-            win.resize(WINDOW, 0);
-            let (got, ok) = inflate(z, input, &mut win[..total]);
             let head = e.head as usize;
             let mut out = 0;
             if got > head {
@@ -337,7 +379,7 @@ mod tests {
         guest::st32(b + 4, e.dst);
         guest::st32(b + 8, e.csz);
         guest::st32(b + 0x0C, e.max);
-        guest::st32(b + 0x10, e.cnt);
+        guest::st32(b + 0x10, e.cnt | u32::from(e.deflated));
         guest::st32(b + 0x14, e.flag);
         guest::st32(b + 0x18, (u32::from(e.bits) << 16) | e.head);
         guest::st32(b + 0x1C, e.tail << 16);
@@ -408,6 +450,62 @@ mod tests {
             ..e
         };
         assert_eq!(process(&huge, &short), (0, false));
+    }
+
+    /// Quest for Booty's elements: whole segments, with leftovers where head and tail are. One it
+    /// logged had a tail of 0x40AB, and nothing was written.
+    #[test]
+    fn leftovers_for_head_and_tail_drop_nothing() {
+        guest::reset();
+        let data: Vec<u8> = (0..3000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let z = deflate(&data);
+        for (head, tail) in [(0, 0x40AB), (0xFFFF, 0xFFFF), (5, 0), (2000, 9)] {
+            for input in [&z, &data] {
+                guest::fill(0x4_0000, 0xEE, 3001);
+                let e = Element {
+                    src: 0x1_0000,
+                    dst: 0x4_0000,
+                    csz: input.len() as u32,
+                    max: 3000,
+                    head,
+                    tail,
+                    ..Element::default()
+                };
+                let inflated = input.len() != 3000;
+                assert_eq!(process(&e, input), (3000, inflated), "{head:#X} {tail:#X}");
+                assert_eq!(guest::bytes(0x4_0000, 3000), data);
+                assert_eq!(guest::bytes(0x4_0000 + 3000, 1), [0xEE]);
+            }
+        }
+    }
+
+    /// A deflate stream exactly as long as the bytes it unpacks to.
+    #[test]
+    fn stored_bytes_that_would_unpack_are_copied() {
+        guest::reset();
+        let bytes = (1..=40u8)
+            .flat_map(|distinct| (3..=6).map(move |more| (distinct, more)))
+            .map(|(distinct, more)| {
+                let mut data: Vec<u8> = (0..distinct).map(|i| 200 + i).collect();
+                data.extend(vec![199 + distinct; more]);
+                (data.len(), deflate(&data))
+            })
+            .find(|(len, z)| z.len() == *len)
+            .expect("one is as long as its data")
+            .1;
+        let len = bytes.len() as u32;
+        let mut e = Element {
+            src: 0x1_0000,
+            dst: 0x4_0000,
+            csz: len,
+            max: len,
+            ..Element::default()
+        };
+        assert_eq!(process(&e, &bytes), (len, false));
+        assert_eq!(guest::bytes(0x4_0000, len), bytes);
+        e.deflated = true;
+        assert_eq!(process(&e, &bytes), (len, true));
+        assert_ne!(guest::bytes(0x4_0000, len), bytes);
     }
 
     #[test]

@@ -66,14 +66,18 @@ macro_rules! hle_exports {
 }
 
 /// Every ported library's table.
-fn tables() -> [&'static [Export]; 14] {
+fn tables() -> [&'static [Export]; 18] {
     [
         crate::libs::audio::EXPORTS,
         crate::libs::codec::EXPORTS,
+        crate::libs::fiber::EXPORTS,
         crate::libs::font::EXPORTS,
+        crate::libs::hardware::EXPORTS,
         crate::libs::input::EXPORTS,
         crate::libs::misc::EXPORTS,
         crate::libs::network::EXPORTS,
+        crate::libs::network::offline_calls::EXPORTS,
+        crate::libs::sync::EXPORTS,
         crate::libs::system::EXPORTS,
         crate::libs::system::savedata::STACK_ARG_EXPORTS,
         crate::libs::system::sys_prx::VARIADIC_EXPORTS,

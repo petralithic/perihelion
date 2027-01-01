@@ -77,6 +77,8 @@ pub enum Sub {
     Paused(bool),
     /// Rows of their own, under this heading: the items whose `sub` says so.
     Rows(&'static str),
+    /// A question over the page it came from ([`Ask`]).
+    Ask,
 }
 
 impl Sub {
@@ -88,6 +90,7 @@ impl Sub {
             Self::Cheats => "Cheats",
             Self::Paused(_) => "Paused",
             Self::Rows(n) => n,
+            Self::Ask => "",
         }
     }
 }
@@ -101,6 +104,31 @@ pub struct Done {
     pub close: bool,
 }
 
+/// A question to answer before a row's choice counts: a box over the menu, its last button Back.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    pub title: String,
+    pub text: String,
+    pub answers: Vec<Answer>,
+}
+
+/// A button of an [`Ask`].
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub label: String,
+    /// Runs on the menu's thread, as [`Act::Run`].
+    pub run: fn() -> Next,
+}
+
+/// What an [`Answer`] leaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The question stays, and its button says this.
+    Stay(String),
+    /// It is answered: back to where it came from.
+    Leave,
+}
+
 /// What a row is.
 #[derive(Clone, Copy, Debug)]
 pub enum Act {
@@ -112,7 +140,16 @@ pub enum Act {
         get: fn(&str) -> Option<String>,
         set: fn(&str, &str),
     },
+    /// A page. With choices, the row is the setting's too and shows its value: the page has an
+    /// [`Act::Pick`] for each.
     Open(Sub),
+    /// One value of setting `of`, on a row of its own. `ask` may have a question first; whoever
+    /// answers it sets the value ([`choose`]).
+    Pick {
+        of: &'static str,
+        value: &'static str,
+        ask: fn() -> Option<Ask>,
+    },
     /// Runs on the menu's thread: it should only queue work for the game's threads.
     Run(fn() -> Done),
     /// The keys or buttons for something the player does (`APH_BIND_*`, `APH_PAD_*`): the next
@@ -190,9 +227,18 @@ impl Item {
         }
     }
 
+    /// It has a value in settings.txt with choices of its own.
+    pub(super) const fn is_setting(&self) -> bool {
+        match self.act {
+            Act::Setting => true,
+            Act::Open(_) => !self.key.is_empty() && !self.choices.is_empty(),
+            _ => false,
+        }
+    }
+
     /// The settings in settings.txt behind the row.
     fn keys(&self) -> impl Iterator<Item = &'static str> {
-        let own = matches!(self.act, Act::Setting | Act::Bind(_)) && self.bundle.is_empty();
+        let own = (self.is_setting() || matches!(self.act, Act::Bind(_))) && self.bundle.is_empty();
         own.then_some(self.key).into_iter().chain(
             self.bundle
                 .first()
@@ -274,7 +320,7 @@ pub fn register_with(
                 // Its own row's, else what the default of the row for several sets.
                 let def = items
                     .iter()
-                    .find(|i| i.key == k && matches!(i.act, Act::Setting))
+                    .find(|i| i.key == k && i.is_setting())
                     .map(|i| i.default)
                     .or_else(|| {
                         let sets = it.bundle.iter().find(|b| b.0 == it.default)?.1;
@@ -388,7 +434,9 @@ pub fn row_value(h: &dyn Host, it: &Item) -> Option<String> {
                 .map_or_else(String::new, |b| b.0.into()),
         ),
         Act::Bind(_) => Some(value(h, it.key)),
-        Act::Setting => Some(held(h, it.key).map_or_else(|| value(h, it.key), |(v, _)| v.into())),
+        _ if it.is_setting() => {
+            Some(held(h, it.key).map_or_else(|| value(h, it.key), |(v, _)| v.into()))
+        }
         _ => Some(String::new()),
     }
 }
@@ -414,7 +462,8 @@ pub fn set_row(h: &dyn Host, it: &Item, v: &str) -> bool {
             set(it.key, v);
             return true;
         }
-        Act::Setting | Act::Bind(_) => {}
+        Act::Bind(_) => {}
+        _ if it.is_setting() => {}
         _ => return false,
     }
     if it.bundle.is_empty() {
@@ -449,6 +498,14 @@ pub fn set(h: &dyn Host, key: &str, v: &str) {
     {
         BINDINGS.fetch_add(1, Ordering::Release);
     }
+}
+
+/// Sets setting `key` and has it saved, from any thread: a question was answered, or what it was
+/// about has arrived.
+pub fn choose(key: &str, v: &str) {
+    set(&super::Own, key, v);
+    super::mark_dirty();
+    super::game_menu::touch();
 }
 
 /// Counts the changes to keys and buttons.
@@ -536,12 +593,8 @@ pub fn step(h: &dyn Host, it: &Item, dir: i32) -> bool {
 /// Whether row `it` is as the game comes. Something with no default counts as such.
 #[must_use]
 pub fn is_default(h: &dyn Host, it: &Item) -> bool {
-    match it.act {
-        Act::Setting | Act::Game { .. } | Act::Bind(_) => {
-            row_value(h, it).is_none_or(|v| same(&v, it.default)) || held(h, it.key).is_some()
-        }
-        _ => true,
-    }
+    let has = it.is_setting() || matches!(it.act, Act::Game { .. } | Act::Bind(_));
+    !has || row_value(h, it).is_none_or(|v| same(&v, it.default)) || held(h, it.key).is_some()
 }
 
 /// Whether row `it` waits for the game to start again.

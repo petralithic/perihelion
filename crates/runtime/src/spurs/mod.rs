@@ -15,9 +15,13 @@ pub mod job;
 pub mod job_chain;
 pub mod job_queue;
 pub mod jobs;
+pub(crate) mod policy;
 pub mod queue;
 pub(crate) mod sys;
 pub mod task;
+pub(crate) mod task_run;
+pub mod task_signal;
+pub mod task_syscall;
 pub mod taskset;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -53,17 +57,17 @@ pub const TASK_NULL: i32 = err(TASK | 0x11);
 pub const POLICY_BUSY: i32 = err(0x8041_080A);
 
 /// Locks `m`, through a poisoning: a panicked HLE call must not wedge every later one.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// True for the first `n` calls on `counter`: log the first few of something.
-fn first(counter: &AtomicU32, n: u32) -> bool {
+pub(crate) fn first(counter: &AtomicU32, n: u32) -> bool {
     counter.load(Ordering::Relaxed) < n && counter.fetch_add(1, Ordering::Relaxed) < n
 }
 
 /// Whether the environment variable `name` is set, read once per name.
-fn env_on(name: &'static str) -> bool {
+pub(crate) fn env_on(name: &'static str) -> bool {
     static SEEN: RwLock<Vec<(&'static str, bool)>> = RwLock::new(Vec::new());
     let find = |v: &[(&'static str, bool)]| {
         v.iter()

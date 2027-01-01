@@ -857,3 +857,59 @@ fn a_shadow_helper_uses_the_declared_texture() {
         assert!(s.contains(&format!("float depth = {name}")), "{s}");
     }
 }
+
+/// A walk over a program that arrives in pieces finds what the passes find one by one.
+#[test]
+fn one_walk_finds_what_each_pass_does() {
+    let seed = 1_469_598_103_934_665_603;
+    let mut r = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        (r >> 16) as u32
+    };
+    let (mut ended, mut with_constants) = (0, 0);
+    for round in 0..2000 {
+        let instrs = if round % 100 == 0 {
+            2100
+        } else {
+            1 + next() % 12
+        };
+        let mut p = Vec::new();
+        for i in 0..instrs {
+            // Constants in each of the sources, fetches, branches, and at times no END.
+            let last = u32::from(i + 1 == instrs && next() % 8 != 0);
+            p.push(next() & !END | last);
+            let constant = round % 100 == 0 || next() % 3 == 0;
+            for _ in 0..3 {
+                p.push(next() & !3 | if constant { CONST } else { INPUT });
+            }
+            if constant {
+                p.extend([next(), next(), 0x7FC0_0000, 1.5f32.to_bits()]);
+            }
+        }
+        let code = prog(&p);
+        let (mut walk, mut constants) = (Walk::new(seed), vec![]);
+        let step = 16 * (1 + next() as usize % 20);
+        let mut have = 0;
+        let end = loop {
+            have = (have + step).min(code.len());
+            let end = walk.on(&code[..have], |c| constants.push(c.map(sanitize)));
+            if end.is_some() || have == code.len() {
+                break end;
+            }
+        };
+        assert_eq!(end.unwrap_or(0) as u32, program_size(&code));
+        let Some(end) = end else { continue };
+        ended += 1;
+        let code = &code[..end];
+        assert_eq!(walk.sampled, texture_mask(code));
+        assert_eq!(walk.structure(), structural_hash(code, seed));
+        with_constants += u32::from(!constants.is_empty());
+        // None for one with too many, which the walk keeps as many of as there may be.
+        let all = super::constants(code).unwrap_or_else(|| constants.clone());
+        assert_eq!(constants, all);
+    }
+    assert!(ended > 1000 && with_constants > 500);
+}

@@ -257,6 +257,8 @@ mod sdl {
     pub const K_DOWN: i32 = SCANCODE | 81;
     pub const K_UP: i32 = SCANCODE | 82;
     pub const K_KP_ENTER: i32 = SCANCODE | 88;
+    /// Android's Back, the button and the gesture.
+    pub const K_AC_BACK: i32 = SCANCODE | 270;
     pub const K_TAB: i32 = 9;
     pub const K_RETURN: i32 = 13;
     pub const K_ESCAPE: i32 = 27;
@@ -309,7 +311,7 @@ pub fn event(e: &Event) -> bool {
                         b = enter;
                     }
                 }
-                sdl::K_ESCAPE | sdl::K_BACKSPACE => {
+                sdl::K_ESCAPE | sdl::K_BACKSPACE | sdl::K_AC_BACK => {
                     if e.repeat == 0 {
                         b = back;
                     }
@@ -510,9 +512,10 @@ pub fn layout(f: &Font, sw: f32, sh: f32, fps_on: bool, touch: bool) -> Vec<Op> 
     let bottom = px.mul_add(-0.8, sh);
     let line_h = lh * 1.05;
     let bar_h = lh * 2.6;
-    // On a touch screen the buttons are fingers' size.
+    // On a touch screen the buttons are a thumb's size: 48 of the 400 dp a phone held
+    // sideways is tall.
     let (btn_h, bw) = if touch {
-        (lh * 2.2, px * 7.5)
+        ((lh * 2.2).max(sw.min(sh) * 0.12), px * 7.5)
     } else {
         (lh * 1.4, px * 5.5)
     };
@@ -722,6 +725,12 @@ mod tests {
         assert!(!shown() && !asking());
         assert_eq!(answer(id), Some(NO));
         assert_eq!(answer(id), None);
+        close(id);
+
+        // Android's Back says No.
+        let id = open(0x11, "Again?", true);
+        assert!(event(&key(sdl::K_AC_BACK)));
+        assert_eq!(answer(id), Some(NO));
         close(id);
 
         // A click on OK, after a layout told the dialog where it is.

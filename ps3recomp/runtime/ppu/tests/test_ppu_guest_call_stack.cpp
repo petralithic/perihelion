@@ -9,7 +9,6 @@
 // callback that does the same; afterwards every frame must still hold what
 // its own callback wrote.
 //
-// Built by tools/test_ppu_guest_call_stack.py against the real ppu_loader.cpp.
 #include "ppu_recomp.h"
 #include <cstdio>
 #include <cstdlib>
@@ -22,15 +21,8 @@
 
 extern "C" {
 uint8_t* vm_base;
-uint32_t ppu_hle_inject_base = 0x20000000;
-int spu_coh_is_reserved(uint32_t) { return 0; }
-void spu_coh_notify_write(uint32_t) {}
-void spu_lockline_lock(void) { std::abort(); }
-void spu_lockline_unlock(void) { std::abort(); }
-void cellGcm_ref_on_poll(void) { std::abort(); }
 const func_entry function_table[1] = {{0, nullptr, nullptr}};   // no lifted program: registered by hand below
 const uint64_t function_table_count = 0;
-uint32_t ps3_hle_count(void) { return 0; }
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 uint64_t ppu_guest_call(uint32_t opd, uint64_t, uint64_t, uint64_t, uint64_t,
                         uint64_t, uint64_t, uint64_t, uint64_t);

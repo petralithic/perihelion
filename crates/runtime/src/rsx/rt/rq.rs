@@ -2,7 +2,7 @@
 //!
 //! Where the driver has ray query (NVIDIA RTX, AMD RDNA2 and later, Adreno 7xx/8xx and other
 //! Vulkan 1.2+ devices with the extensions), the device is created with it
-//! ([`ph_rt_vk_rq_create_device`]) and each frame's late trace runs on the GPU instead of the
+//! ([`create_device`]) and each frame's late trace runs on the GPU instead of the
 //! CPU: the frame's captured positions are copied into a buffer the acceleration structure
 //! builds read, its index list (the capture's, bounds-checked) goes into a mapped index buffer,
 //! a bottom-level structure is built from them (fast build, every frame, as the CPU tracer
@@ -115,7 +115,7 @@ pub fn missing_extensions(available: &[&CStr], api: u32) -> Vec<String> {
     out
 }
 
-/// The feature structures [`ph_rt_vk_rq_create_device`] chains itself. A create info that
+/// The feature structures [`create_device`] chains itself. A create info that
 /// already holds one of them (or `VkPhysicalDeviceVulkan12Features`, which may not sit beside
 /// the buffer-address one) is created as asked: chaining a second copy is invalid usage
 /// (VUID-VkDeviceCreateInfo-pNext-02830 and VUID-VkDeviceCreateInfo-sType-unique).
@@ -147,148 +147,121 @@ unsafe fn chain_holds(
 
 /// `PH_RT_NATIVE_CPU=1`: keep the CPU tracer even where ray query exists (a check).
 fn cpu_forced() -> bool {
-    std::env::var("PH_RT_NATIVE_CPU").is_ok_and(|v| v == "1")
+    super::setting("PH_RT_NATIVE_CPU").is_some_and(|v| v == "1")
 }
 
-/// Whether the device was created with ray query (by [`ph_rt_vk_rq_create_device`]).
+/// Whether the device was created with ray query (by [`create_device`]).
 static RQ_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The ash instance and entry from the backend's `vkGetInstanceProcAddr` and instance.
+/// The backend's `vkCreateDevice` on the native path: the device with ray query, its three extensions and features
+/// added to what `ci` asks for, where the GPU has them all, else exactly as asked.
 ///
 /// # Safety
-/// `gipa` is `vkGetInstanceProcAddr` and `instance` a live instance.
-unsafe fn load_instance(gipa: *mut c_void, instance: *mut c_void) -> ash::Instance {
+/// As `vkCreateDevice`'s: `phys` is `inst`'s, and `ci` valid for it.
+pub unsafe fn create_device(
+    inst: &ash::Instance,
+    phys: vk::PhysicalDevice,
+    ci: &vk::DeviceCreateInfo<'_>,
+) -> Result<ash::Device, vk::Result> {
+    RQ_DEVICE.store(false, std::sync::atomic::Ordering::Release);
     // SAFETY: the caller's contract.
-    let gipa: vk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute(gipa) };
-    // SAFETY: a valid vkGetInstanceProcAddr.
-    let entry = unsafe {
-        ash::Entry::from_static_fn(ash::StaticFn {
-            get_instance_proc_addr: gipa,
-        })
-    };
-    // SAFETY: a live instance from the same loader.
-    unsafe { ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(instance as u64)) }
+    if let Some(d) = unsafe { with_ray_query(inst, phys, ci) } {
+        RQ_DEVICE.store(true, std::sync::atomic::Ordering::Release);
+        eprintln!("[rt] native: device created with ray query");
+        return Ok(d);
+    }
+    // SAFETY: the caller's contract.
+    unsafe { crate::rsx::vulkan::outside::create_device(inst, phys, ci) }
 }
 
-/// Stands in for the backend's `vkCreateDevice` on the native path: creates the device with
-/// ray query (its three extensions and features added to the backend's request) where the
-/// physical device has them all, else exactly as asked. `create` is the backend's own
-/// `vkCreateDevice`.
+/// None, having said why when the GPU lacks something, when it can't be had.
 ///
 /// # Safety
-/// `gipa`/`instance` as [`load_instance`]; the rest as `vkCreateDevice`'s arguments.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ph_rt_vk_rq_create_device(
-    gipa: *mut c_void,
-    instance: *mut c_void,
+/// As [`create_device`]'s.
+unsafe fn with_ray_query(
+    inst: &ash::Instance,
     phys: vk::PhysicalDevice,
-    ci: *const vk::DeviceCreateInfo<'_>,
-    alloc: *const vk::AllocationCallbacks<'_>,
-    out: *mut vk::Device,
-    create: vk::PFN_vkCreateDevice,
-) -> vk::Result {
-    RQ_DEVICE.store(false, std::sync::atomic::Ordering::Release);
-    let plain = || {
-        // SAFETY: the backend's own call, unchanged.
-        unsafe { create(phys, ci, alloc, out) }
+    base: &vk::DeviceCreateInfo<'_>,
+) -> Option<ash::Device> {
+    if cpu_forced() {
+        return None;
+    }
+    // SAFETY: a live physical device of `inst`.
+    let props = unsafe { inst.get_physical_device_properties(phys) };
+    // SAFETY: as above.
+    let exts = unsafe { inst.enumerate_device_extension_properties(phys) }.ok()?;
+    let names: Vec<&CStr> = exts
+        .iter()
+        .filter_map(|e| e.extension_name_as_c_str().ok())
+        .collect();
+    let Some(need) = wanted_extensions(&names, props.api_version) else {
+        eprintln!(
+            "[rt] backend: Vulkan, CPU tracer (no ray query: {})",
+            missing_extensions(&names, props.api_version).join(", ")
+        );
+        return None;
     };
-    if gipa.is_null() || instance.is_null() || ci.is_null() || cpu_forced() {
-        return plain();
+    let mut asf = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+    let mut rqf = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+    let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut asf)
+        .push_next(&mut rqf)
+        .push_next(&mut bda);
+    // SAFETY: as above; Vulkan 1.2 has the call.
+    unsafe { inst.get_physical_device_features2(phys, &mut f2) };
+    let have = Features {
+        acceleration_structure: asf.acceleration_structure == vk::TRUE,
+        ray_query: rqf.ray_query == vk::TRUE,
+        buffer_device_address: bda.buffer_device_address == vk::TRUE,
+    };
+    if !have.all() {
+        eprintln!(
+            "[rt] backend: Vulkan, CPU tracer (no ray query: feature {} off)",
+            have.missing().join(", ")
+        );
+        return None;
     }
-    let tried = std::panic::catch_unwind(|| {
-        // SAFETY: the caller's contract.
-        let inst = unsafe { load_instance(gipa, instance) };
-        // SAFETY: a live physical device of `inst`.
-        let props = unsafe { inst.get_physical_device_properties(phys) };
-        // SAFETY: as above.
-        let exts = unsafe { inst.enumerate_device_extension_properties(phys) }.ok()?;
-        let names: Vec<&CStr> = exts
-            .iter()
-            .filter_map(|e| e.extension_name_as_c_str().ok())
-            .collect();
-        let Some(need) = wanted_extensions(&names, props.api_version) else {
-            eprintln!(
-                "[rt] backend: Vulkan, CPU tracer (no ray query: {})",
-                missing_extensions(&names, props.api_version).join(", ")
-            );
-            return None;
-        };
-        let mut asf = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
-        let mut rqf = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
-        let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default()
-            .push_next(&mut asf)
-            .push_next(&mut rqf)
-            .push_next(&mut bda);
-        // SAFETY: as above; Vulkan 1.2 has the call.
-        unsafe { inst.get_physical_device_features2(phys, &mut f2) };
-        let have = Features {
-            acceleration_structure: asf.acceleration_structure == vk::TRUE,
-            ray_query: rqf.ray_query == vk::TRUE,
-            buffer_device_address: bda.buffer_device_address == vk::TRUE,
-        };
-        if !have.all() {
-            eprintln!(
-                "[rt] backend: Vulkan, CPU tracer (no ray query: feature {} off)",
-                have.missing().join(", ")
-            );
-            return None;
-        }
-        // SAFETY: `ci` is the backend's valid create info.
-        let base = unsafe { &*ci };
-        // SAFETY: the create info's own chain.
-        if let Some(ty) = unsafe { chain_holds(base.p_next, &OWN_FEATURES) } {
-            eprintln!(
-                "[rt] backend: Vulkan, CPU tracer (the device's create info already holds {ty:?})"
-            );
-            return None;
-        }
-        let mut list: Vec<*const c_char> = if base.enabled_extension_count == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: the create info's own array of that length.
-            unsafe {
-                std::slice::from_raw_parts(
-                    base.pp_enabled_extension_names,
-                    base.enabled_extension_count as usize,
-                )
-            }
-            .to_vec()
-        };
-        for n in need {
-            // SAFETY: each listed name is a NUL-terminated string (the create info's contract).
-            if !list.iter().any(|&p| unsafe { CStr::from_ptr(p) } == n) {
-                list.push(n.as_ptr());
-            }
-        }
-        let mut asf = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
-            .acceleration_structure(true);
-        let mut rqf = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
-        let mut bda =
-            vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
-        // Ours ahead of the backend's own chain (checked above not to hold them).
-        bda.p_next = base.p_next.cast_mut();
-        rqf.p_next = (&raw mut bda).cast();
-        asf.p_next = (&raw mut rqf).cast();
-        let mut c2 = *base;
-        c2.p_next = (&raw const asf).cast();
-        c2.enabled_extension_count = u32::try_from(list.len()).ok()?;
-        c2.pp_enabled_extension_names = list.as_ptr();
-        // SAFETY: a valid create info: the backend's, with extensions the device has and
-        // features it reports.
-        let r = unsafe { create(phys, &raw const c2, alloc, out) };
-        Some(r)
-    })
-    .ok()
-    .flatten();
-    match tried {
-        Some(vk::Result::SUCCESS) => {
-            RQ_DEVICE.store(true, std::sync::atomic::Ordering::Release);
-            eprintln!("[rt] native: device created with ray query");
-            vk::Result::SUCCESS
-        }
-        _ => plain(),
+    // SAFETY: the create info's own chain.
+    if let Some(ty) = unsafe { chain_holds(base.p_next, &OWN_FEATURES) } {
+        eprintln!(
+            "[rt] backend: Vulkan, CPU tracer (the device's create info already holds {ty:?})"
+        );
+        return None;
     }
+    let mut list: Vec<*const c_char> = if base.enabled_extension_count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the create info's own array of that length.
+        unsafe {
+            std::slice::from_raw_parts(
+                base.pp_enabled_extension_names,
+                base.enabled_extension_count as usize,
+            )
+        }
+        .to_vec()
+    };
+    for n in need {
+        // SAFETY: each listed name is a NUL-terminated string (the create info's contract).
+        if !list.iter().any(|&p| unsafe { CStr::from_ptr(p) } == n) {
+            list.push(n.as_ptr());
+        }
+    }
+    let mut asf =
+        vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+    let mut rqf = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+    let mut bda =
+        vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
+    // Ours ahead of the backend's own chain (checked above not to hold them).
+    bda.p_next = base.p_next.cast_mut();
+    rqf.p_next = (&raw mut bda).cast();
+    asf.p_next = (&raw mut rqf).cast();
+    let mut c2 = *base;
+    c2.p_next = (&raw const asf).cast();
+    c2.enabled_extension_count = u32::try_from(list.len()).ok()?;
+    c2.pp_enabled_extension_names = list.as_ptr();
+    // SAFETY: a valid create info: the backend's, with extensions the device has and features it reports.
+    unsafe { crate::rsx::vulkan::outside::create_device(inst, phys, &c2) }.ok()
 }
 
 /// A buffer and its memory.
@@ -458,26 +431,20 @@ pub const fn gi_grid(w: u32, h: u32, rays_x4: u32) -> [u32; 2] {
     }
 }
 
-/// Starts the GPU tracer on the backend's device (created by [`ph_rt_vk_rq_create_device`]).
+/// Starts the GPU tracer on the backend's device (created by [`create_device`]).
 /// `None` when the device has no ray query or a step fails.
 ///
 /// # Safety
-/// `gipa`/`instance` as [`load_instance`]; `phys` and `device` live handles of that instance.
+/// They are live, `dev` one of `phys`, which is one of `inst`'s.
 pub unsafe fn start(
-    gipa: *mut c_void,
-    instance: *mut c_void,
-    phys: *mut c_void,
-    device: *mut c_void,
+    inst: &ash::Instance,
+    phys: vk::PhysicalDevice,
+    dev: &ash::Device,
 ) -> Option<Tracer> {
-    if !RQ_DEVICE.load(std::sync::atomic::Ordering::Acquire) || gipa.is_null() || device.is_null() {
+    if !RQ_DEVICE.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    // SAFETY: the caller's contract.
-    let inst = unsafe { load_instance(gipa, instance) };
-    let phys = vk::PhysicalDevice::from_raw(phys as u64);
-    // SAFETY: as above.
-    let dev = unsafe { ash::Device::load(inst.fp_v1_0(), vk::Device::from_raw(device as u64)) };
-    let asx = ash::khr::acceleration_structure::Device::new(&inst, &dev);
+    let asx = ash::khr::acceleration_structure::Device::new(inst, dev);
     // SAFETY: a live physical device.
     let mem = unsafe { inst.get_physical_device_memory_properties(phys) };
     let mut asp = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
@@ -491,7 +458,7 @@ pub unsafe fn start(
     let families = unsafe { inst.get_physical_device_queue_family_properties(phys) };
     let stamp_bits = timestamp_bits(&families, limits.timestamp_compute_and_graphics != 0);
     // SAFETY: the device's own objects, made and kept here.
-    let mut t = unsafe { Tracer::new(dev, asx, mem, scratch_align) }
+    let mut t = unsafe { Tracer::new(dev.clone(), asx, mem, scratch_align) }
         .inspect_err(|e| eprintln!("[rt] native: ray query unavailable ({e}); CPU tracer"))
         .ok()?;
     t.timer = timing::GpuTimer::new(&t.dev, limits.timestamp_period, stamp_bits);

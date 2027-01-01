@@ -8,6 +8,8 @@ struct Fake {
     base: u32,
     refuse: Cell<bool>,
     zeroed: RefCell<Vec<(u32, u32)>>,
+    /// What each megabyte holds, by its address; zeros if missing.
+    held: RefCell<BTreeMap<u32, u8>>,
 }
 
 impl Fake {
@@ -18,7 +20,11 @@ impl Fake {
             base: 0x4000_0000,
             refuse: Cell::new(false),
             zeroed: RefCell::new(Vec::new()),
+            held: RefCell::new(BTreeMap::new()),
         }
+    }
+    fn holds(&self, at: u32) -> u8 {
+        self.held.borrow().get(&at).copied().unwrap_or(0)
     }
 }
 
@@ -41,6 +47,17 @@ impl Space for Fake {
     }
     fn zero(&self, addr: u32, size: u32) {
         self.zeroed.borrow_mut().push((addr, size));
+        self.held
+            .borrow_mut()
+            .retain(|at, _| !(addr..addr + size).contains(at));
+    }
+    fn read(&self, addr: u32, size: u32) -> Vec<u8> {
+        let each = (addr..addr + size).step_by(MB as usize);
+        each.map(|at| self.holds(at)).collect()
+    }
+    fn write(&self, addr: u32, bytes: &[u8]) {
+        let each = (addr..).step_by(MB as usize).zip(bytes);
+        self.held.borrow_mut().extend(each.map(|(at, v)| (at, *v)));
     }
 }
 
@@ -104,6 +121,8 @@ fn everything_a_title_gets_keeps_clear_of_the_runtimes_windows() {
     assert_eq!(user(&mut m, &s, 1, 0x200), Ok(0x1100_0000));
     // 0x50000000 to 0x59000000 and 0x60000000 to 0x70000000 are the runtime's.
     assert_eq!(m.reserve(&s, 0x5000_0000, 0x1000_0000), Ok(0x7000_0000));
+    // Nothing fits above, so what was stepped over is looked at.
+    assert_eq!(m.reserve(&s, 0x1000_0000, 0x1000_0000), Ok(0x4000_0000));
     assert_eq!(m.reserve(&s, 0x1000_0000, 0x1000_0000), Err(ENOMEM));
     m = Memory::new();
     assert_eq!(m.reserve(&s, 0x1000_0000, M), Ok(0x4000_0000));
@@ -129,17 +148,35 @@ fn everything_a_title_gets_keeps_clear_of_the_executable() {
     assert_eq!(m.reserve(&s, 2 * M, M), Ok(0x4030_0000));
 }
 
+/// A new memory block of `mb` megabytes.
+fn block(m: &mut Memory, mb: u64) -> u32 {
+    m.create_shared(mb * M, FLAG_1M, DEFAULT_CONTAINER).unwrap()
+}
+
 #[test]
 fn blocks_are_mapped_inside_reservations_only() {
     let (s, mut m) = (Fake::new(), Memory::new());
-    assert_eq!(m.map(&s, 0, MB), Err(EINVAL));
+    let ids = [1, 1, 1, 2, 1].map(|mb| block(&mut m, mb));
+    assert_eq!(m.search_and_map(&s, 0, ids[0]), Err(EINVAL));
     let a = m.reserve(&s, M, M).unwrap();
-    assert_eq!(m.map(&s, 0x1000_0000, MB), Err(EINVAL));
-    assert_eq!(m.map(&s, a, MB), Ok(a));
-    assert_eq!(m.map(&s, a, MB), Err(ENOMEM));
+    assert_eq!(m.search_and_map(&s, 0x1000_0000, ids[0]), Err(EINVAL));
+    assert_eq!(m.search_and_map(&s, a, ids[0]), Ok(a));
+    assert_eq!(m.search_and_map(&s, a, ids[1]), Err(ENOMEM));
     let b = m.reserve(&s, 4 * M, M).unwrap();
-    assert_eq!(m.map(&s, b + 2 * MB, MB + 1), Ok(b + 2 * MB));
-    assert_eq!(m.map(&s, b, MB), Err(ENOMEM));
+    assert_eq!(m.search_and_map(&s, b + MB, ids[3]), Ok(b + MB));
+    // Around what is mapped, not only after it.
+    assert_eq!(m.search_and_map(&s, b, ids[1]), Ok(b));
+    assert_eq!(m.search_and_map(&s, b, ids[2]), Ok(b + 3 * MB));
+    assert_eq!(m.search_and_map(&s, b, ids[4]), Err(ENOMEM));
+
+    // At an address.
+    let c = m.reserve(&s, 2 * M, M).unwrap();
+    assert_eq!(m.map(&s, ids[4], c + PAGE_64K), Err(EALIGN));
+    assert_eq!(m.map(&s, ids[4], c + 2 * MB), Err(EINVAL));
+    assert_eq!(m.map(&s, ids[4], b), Err(EBUSY));
+    assert_eq!(m.map(&s, ids[4], c), Ok(()));
+    assert_eq!(m.map(&s, ids[4], c + MB), Err(EBUSY), "one place at a time");
+    assert_eq!(m.map(&s, 5, c + MB), Err(ESRCH));
 }
 
 /// "Anywhere" looked in the first reservation only, so once that was full nothing fitted.
@@ -148,9 +185,82 @@ fn a_full_reservation_does_not_hide_the_next() {
     let (s, mut m) = (Fake::new(), Memory::new());
     let a = m.reserve(&s, M, M).unwrap();
     let b = m.reserve(&s, M, M).unwrap();
-    assert_eq!(m.map(&s, 0, MB), Ok(a));
-    assert_eq!(m.map(&s, 0, MB), Ok(b));
-    assert_eq!(m.map(&s, 0, MB), Err(ENOMEM));
+    let ids = [1; 3].map(|mb| block(&mut m, mb));
+    assert_eq!(m.search_and_map(&s, 0, ids[0]), Ok(a));
+    assert_eq!(m.search_and_map(&s, 0, ids[1]), Ok(b));
+    assert_eq!(m.search_and_map(&s, 0, ids[2]), Err(ENOMEM));
+}
+
+#[test]
+fn a_block_takes_its_contents_along() {
+    let (s, mut m) = (Fake::new(), Memory::new());
+    let a = m.reserve(&s, 4 * M, M).unwrap();
+    let (x, y) = (block(&mut m, 2), block(&mut m, 1));
+    m.map(&s, x, a).unwrap();
+    s.write(a, &[1, 2]);
+    assert_eq!((m.unmap(a + MB), m.unmap(a)), (Err(EINVAL), Ok(x)));
+    assert_eq!(m.unmap(a), Err(EINVAL));
+    // Back where it was, one further on, then after another block took part of its place.
+    m.map(&s, x, a).unwrap();
+    assert_eq!((s.holds(a), s.holds(a + MB)), (1, 2));
+    m.unmap(a).unwrap();
+    m.map(&s, x, a + MB).unwrap();
+    assert_eq!((s.holds(a + MB), s.holds(a + 2 * MB)), (1, 2));
+    m.unmap(a + MB).unwrap();
+    m.map(&s, y, a + 2 * MB).unwrap();
+    assert_eq!(s.holds(a + 2 * MB), 0, "a new block is zeros");
+    m.map(&s, x, a).unwrap();
+    assert_eq!((s.holds(a), s.holds(a + MB)), (1, 2));
+}
+
+#[test]
+fn blocks_and_reservations_are_given_back() {
+    let (s, mut m) = (Fake::new(), Memory::new());
+    let all = 0x1000_0000;
+    let a = m.reserve(&s, all, M).unwrap();
+    let id = m.create_container(2 * MB).unwrap();
+    let x = m.create_shared(2 * M, FLAG_1M, id).unwrap();
+    assert_eq!(m.create_shared(M, FLAG_1M, id), Err(ENOMEM));
+    m.map(&s, x, a).unwrap();
+    assert_eq!(
+        (m.destroy_shared(x), m.unreserve(a)),
+        (Err(EBUSY), Err(EBUSY))
+    );
+    m.unmap(a).unwrap();
+    assert_eq!(m.destroy_container(id), Err(EBUSY));
+    assert_eq!(
+        (m.destroy_shared(x), m.destroy_shared(x)),
+        (Ok(()), Err(ESRCH))
+    );
+    assert_eq!((m.destroy_container(id), m.used), (Ok(()), 0));
+    assert_eq!((m.unreserve(a + MB), m.unreserve(a)), (Err(EINVAL), Ok(())));
+    // Upwards first, and only then what was given back.
+    assert_eq!(m.reserve(&s, all, M), Ok(0x7000_0000));
+    assert_eq!(m.reserve(&s, 0x4000_0000, M), Ok(0x8000_0000));
+    assert_eq!(m.reserve(&s, all, M), Ok(a));
+}
+
+/// The C kept the sizes of the first 256 blocks only; later ones read as empty.
+#[test]
+fn memory_blocks_are_whole_pages_and_there_can_be_many() {
+    let mut m = Memory::new();
+    let mut new = |size, flags| m.create_shared(size, flags, DEFAULT_CONTAINER);
+    for (size, flags, want) in [
+        (0, 0, EALIGN),
+        (0x1_0000, 0, EALIGN),
+        (0x1_0001, FLAG_64K, EALIGN),
+        (M, 0x600, EINVAL),
+        (1 << 32, 0, ENOMEM),
+    ] {
+        assert_eq!(new(size, flags), Err(want), "{size:#X} {flags:#X}");
+    }
+    let mut last = 0;
+    for _ in 0..300 {
+        let id = new(0x1_0000, FLAG_64K).unwrap();
+        assert!(id > last);
+        last = id;
+    }
+    assert_eq!(m.shared[&last].size, 0x1_0000);
 }
 
 #[test]
@@ -199,4 +309,74 @@ fn small_blocks_can_fill_all_of_user_memory() {
     }
     assert_eq!(user(&mut m, &s, 1, 0x200), Err(ENOMEM));
     assert_eq!(m.container_size(DEFAULT_CONTAINER), Ok((USER_TOTAL, 0)));
+}
+
+#[test]
+fn virtual_memory_has_its_own_window_and_counts_what_backs_it() {
+    let (s, mut m) = (Fake::new(), Memory::new());
+    let map = |m: &mut Memory, mb: u64| m.vm_map(&s, mb * M, M, DEFAULT_CONTAINER);
+    let (a, b) = (map(&mut m, 32).unwrap(), map(&mut m, 64).unwrap());
+    assert_eq!((a, b), (0x6000_0000, 0x6200_0000));
+    assert_eq!(map(&mut m, 33), Err(EINVAL));
+    assert_eq!(map(&mut m, 256), Err(ENOMEM));
+    assert!(m.vm_holds(b, 64 << 20) && !m.vm_holds(b, (64 << 20) + 1));
+    assert!(!m.vm_holds(0x5FFF_FFFF, 1));
+
+    assert_eq!(m.vm_back(a, M, false), Ok(()));
+    assert_eq!(m.used, 3 * MB);
+    assert_eq!(m.vm_back(a, 3 * M, true), Err(EINVAL));
+    assert_eq!(m.vm_back(a, 300 * M, false), Err(ENOMEM));
+    assert_eq!(m.vm_unmap(a), Ok(()));
+    assert_eq!((m.vm_unmap(a), m.used), (Err(EINVAL), MB));
+    // The first gap that is large enough.
+    assert_eq!(map(&mut m, 64), Ok(0x6600_0000));
+    assert_eq!(map(&mut m, 32), Ok(a));
+
+    let id = m.create_container(M as u32).unwrap();
+    assert_eq!(m.vm_map(&s, 32 * M, 2 * M, id), Err(ENOMEM));
+    let c = m.vm_map(&s, 32 * M, M, id).unwrap();
+    assert_eq!(m.destroy_container(id), Err(EBUSY));
+    assert_eq!(m.vm_unmap(c), Ok(()));
+    assert_eq!(m.destroy_container(id), Ok(()));
+}
+
+#[test]
+fn the_fixed_reservation_is_there_once_and_moves_no_other() {
+    let (s, mut m) = (Fake::new(), Memory::new());
+    let a = m.reserve(&s, 16 * M, M).unwrap();
+    assert_eq!(m.reserve_fixed(&s), Ok(()));
+    assert_eq!(m.reserve_fixed(&s), Err(EEXIST));
+    assert_eq!(m.reserve(&s, M, M), Ok(a + 16 * MB));
+    let id = block(&mut m, 1);
+    assert_eq!(m.map(&s, id, FIXED.end - MB), Ok(()));
+    assert_eq!(m.unreserve(FIXED.start), Err(EBUSY));
+    m.unmap(FIXED.end - MB).unwrap();
+    assert_eq!(m.unreserve(FIXED.start), Ok(()));
+    // Another reservation in it.
+    while m.reserve(&s, 256 * M, M).is_ok() {}
+    assert_eq!(m.reserve_fixed(&s), Err(EEXIST));
+}
+
+#[test]
+fn faults_are_told_of_once_a_reservation() {
+    let (s, mut m) = (Fake::new(), Memory::new());
+    assert_eq!(m.tell_of_faults(0x4000_0000), Err(EINVAL));
+    let a = m.reserve(&s, 16 * M, M).unwrap();
+    assert_eq!(m.tell_of_faults(a + MB), Err(EINVAL));
+    assert_eq!(m.tell_of_faults(a), Ok(()));
+    assert_eq!(m.tell_of_faults(a), Err(EBUSY));
+    m.unreserve(a).unwrap();
+    assert_eq!(m.tell_of_faults(a), Err(EINVAL));
+}
+
+#[test]
+fn access_rights_are_of_a_mapped_block() {
+    let (s, mut m) = (Fake::new(), Memory::new());
+    let a = m.reserve(&s, 4 * M, M).unwrap();
+    assert_eq!(m.change_access(a, ACCESS[0]), Err(EINVAL));
+    let id = block(&mut m, 2);
+    m.map(&s, id, a).unwrap();
+    assert_eq!(ACCESS.map(|f| m.change_access(a, f)), [Ok(()); 2]);
+    assert_eq!(m.change_access(a, 0), Err(EINVAL));
+    assert_eq!(m.change_access(a + MB, ACCESS[0]), Err(EINVAL));
 }

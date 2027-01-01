@@ -111,6 +111,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "astc-blocks"
+version = "0.1.0"
+dependencies = [
+ "bcdec_rs",
+ "texture2ddecoder",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1183,6 +1191,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-metal-fx"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2db6f3a9d3b07481d9e5884f592aff6fd3f99e155423d1d1af3977e77a90ea0e"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+]
+
+[[package]]
 name = "objc2-quartz-core"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1289,10 +1308,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "perihelion-check"
+version = "0.1.0"
 
 [[package]]
 name = "perihelion-compiler"
@@ -1327,7 +1356,6 @@ dependencies = [
 name = "perihelion-dma-replay"
 version = "0.1.0"
 dependencies = [
- "cc",
  "libc",
  "perihelion-runtime",
 ]
@@ -1427,28 +1455,61 @@ dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
  "ash",
+ "astc-blocks",
  "bcdec_rs",
  "block2 0.6.2",
  "flate2",
  "getrandom",
  "gif",
  "libc",
+ "libloading",
  "loom",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
+ "objc2-metal-fx",
  "owned_ttf_parser",
  "perihelion-fast-libc",
  "perihelion-photo",
  "perihelion-rt",
  "perihelion-rt-vk",
  "png",
+ "rustc-hash",
  "sha1_smol",
+ "upscale-link",
  "windows",
  "windows-sys 0.61.2",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "perihelion-upscale-fsr"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "libloading",
+ "upscale-common",
+ "upscale-link",
+]
+
+[[package]]
+name = "perihelion-upscale-probe"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "upscale-link",
+]
+
+[[package]]
+name = "perihelion-upscale-xess"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "libloading",
+ "upscale-common",
+ "upscale-link",
 ]
 
 [[package]]
@@ -1902,6 +1963,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "texture2ddecoder"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "427ae8ec7f2f0fdd3146b77cfa44bea880caf066f7e55398a8467afe2645c832"
+dependencies = [
+ "paste",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2086,6 +2156,18 @@ name = "unicode-segmentation"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "upscale-common"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "upscale-link",
+]
+
+[[package]]
+name = "upscale-link"
+version = "0.1.0"
 
 [[package]]
 name = "valuable"

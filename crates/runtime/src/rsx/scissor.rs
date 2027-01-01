@@ -21,6 +21,8 @@ pub struct Scissor {
     /// Whether the game has written each register.
     pub horizontal_written: bool,
     pub vertical_written: bool,
+    /// `SET_WINDOW_OFFSET`, x and y in pixels.
+    pub offset: [i16; 2],
     /// Samples per pixel along x and y (antialiasing).
     pub aa_x: u32,
     pub aa_y: u32,
@@ -30,65 +32,36 @@ pub struct Scissor {
 /// grid. A zero width or height means nothing is drawn: a written-empty scissor, or one wholly
 /// outside the target.
 #[must_use]
-pub const fn rect(s: Scissor, width: u32, height: u32) -> [u32; 4] {
-    let x = (s.horizontal & 0xFFFF).wrapping_mul(s.aa_x);
-    let sw = (s.horizontal >> 16).wrapping_mul(s.aa_x);
-    let y = (s.vertical & 0xFFFF).wrapping_mul(s.aa_y);
-    let sh = (s.vertical >> 16).wrapping_mul(s.aa_y);
+pub fn rect(s: Scissor, width: u32, height: u32) -> [u32; 4] {
+    let (sw, sh) = (s.horizontal >> 16, s.vertical >> 16);
     if (sw == 0 && s.horizontal_written) || (sh == 0 && s.vertical_written) {
         return [0, 0, 0, 0];
     }
     if sw == 0 || sh == 0 {
         return [0, 0, width, height];
     }
-    let right = if x.wrapping_add(sw) < width {
-        x.wrapping_add(sw)
-    } else {
-        width
-    };
-    let bottom = if y.wrapping_add(sh) < height {
-        y.wrapping_add(sh)
-    } else {
-        height
-    };
-    [x, y, right.saturating_sub(x), bottom.saturating_sub(y)]
+    let [dx, dy] = s.offset;
+    let (x, w) = side(s.horizontal, dx, s.aa_x, width);
+    let (y, h) = side(s.vertical, dy, s.aa_y, height);
+    [x, y, w, h]
 }
 
-pub mod ffi {
-    //! The C side (`rsx_draw_engine.c`). Nothing here panics.
-    use super::{Scissor, rect};
-
-    /// `void ph_eng_scissor_rect(uint32_t hr, uint32_t vr, int hr_written, int vr_written,
-    /// uint32_t aa_x, uint32_t aa_y, uint32_t w, uint32_t h, uint32_t out[4])`.
-    ///
-    /// # Safety
-    /// `out` is null or points to 4 writable `u32`s.
-    #[unsafe(no_mangle)]
-    #[allow(clippy::too_many_arguments, reason = "mirrors the C call")]
-    pub const unsafe extern "C" fn ph_eng_scissor_rect(
-        hr: u32,
-        vr: u32,
-        hr_written: i32,
-        vr_written: i32,
-        aa_x: u32,
-        aa_y: u32,
-        w: u32,
-        h: u32,
-        out: *mut [u32; 4],
-    ) {
-        let s = Scissor {
-            horizontal: hr,
-            vertical: vr,
-            horizontal_written: hr_written != 0,
-            vertical_written: vr_written != 0,
-            aa_x,
-            aa_y,
-        };
-        // SAFETY: the caller's contract.
-        if let Some(out) = unsafe { out.as_mut() } {
-            *out = rect(s, w, h);
-        }
-    }
+/// One register's range within `limit` samples: where it starts and its length.
+///
+/// It counts from the window's corner, `offset` pixels into the surface. That is read off Quest for
+/// Booty, not known of the RSX: it draws a 704-row picture under a scissor of 704 rows into a window
+/// at row 8, and from the surface's corner the scissor would cut the last 8. The reset value is no
+/// scissor, wherever the window is.
+fn side(reg: u32, offset: i16, aa: u32, limit: u32) -> (u32, u32) {
+    let (at, len, aa) = (i64::from(reg & 0xFFFF), i64::from(reg >> 16), i64::from(aa));
+    let offset = if at == 0 && len >= 4096 {
+        0
+    } else {
+        i64::from(offset)
+    };
+    let from = ((at + offset) * aa).max(0);
+    let to = ((at + offset + len) * aa).min(i64::from(limit));
+    (from as u32, (to - from).max(0) as u32)
 }
 
 #[cfg(test)]
@@ -132,6 +105,7 @@ mod tests {
             vertical: v,
             horizontal_written: hw,
             vertical_written: vw,
+            offset: [0, 0],
             aa_x: aa.0,
             aa_y: aa.1,
         }
@@ -187,6 +161,25 @@ mod tests {
             rect(s(reg(0, 640), 0, true, false, (1, 1)), 1280, 720),
             [0, 0, 1280, 720]
         );
+    }
+
+    #[test]
+    fn counts_from_the_window() {
+        let at = |h, v, offset| {
+            let s = Scissor {
+                offset,
+                ..s(h, v, true, true, (2, 1))
+            };
+            rect(s, 2560, 720)
+        };
+        // Quest for Booty's glow, and the scene before it, which the target cuts.
+        assert_eq!(at(reg(0, 1280), reg(0, 704), [0, 8]), [0, 8, 2560, 704]);
+        assert_eq!(at(reg(0, 1280), reg(0, 720), [0, 8]), [0, 8, 2560, 712]);
+        // Past the near edge, and wholly outside.
+        assert_eq!(at(reg(0, 640), reg(10, 20), [-40, -20]), [0, 0, 1200, 10]);
+        assert_eq!(at(reg(0, 640), reg(0, 20), [0, -20])[3], 0);
+        // The reset value narrows nothing.
+        assert_eq!(at(reg(0, 4096), reg(0, 4096), [16, 8]), [0, 0, 2560, 720]);
     }
 
     #[test]

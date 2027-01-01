@@ -7,8 +7,8 @@
 //!   menu row a game adds with [`open`]);
 //! - the game's main thread says each frame whether photo mode may be open ([`allow`]) and reads
 //!   what to do to the world ([`scene`]), and its camera hook takes the free camera ([`view`]);
-//! - the render thread asks for the post pass's constants ([`rsx_photo_frame`]), draws the panel
-//!   ([`draw`]) and hands back a picture's pixels ([`rsx_photo_picture`]), which a thread of
+//! - the render thread asks for the post pass's constants ([`post`]), draws the panel
+//!   ([`draw`]) and hands back a picture's pixels ([`picture`]), which a thread of
 //!   their own compresses and writes ([`save`]).
 //!
 //! A game that never calls [`allow`] has no photo mode. Closed, each per-frame call is one
@@ -18,9 +18,8 @@ pub mod draw;
 pub mod input;
 pub mod save;
 
-use std::ffi::{CString, c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use perihelion_photo::Basis;
@@ -241,7 +240,7 @@ pub fn view(game: &Basis, fov: f32) -> Option<(Basis, f32)> {
 // ---------------------------------------------------------------------------------------------
 // The renderer's side
 
-/// What the post pass draws with (`rsx_photo_post`): [`constants`], and the picture to read
+/// What the post pass draws with: [`constants`], and the picture to read
 /// back when `capture` is 1, relative to the picture's rectangle.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -289,53 +288,25 @@ fn frame(w: u32, h: u32) -> Option<Post> {
     })
 }
 
-/// `int rsx_photo_frame(uint32_t w, uint32_t h, rsx_photo_post* out)`: once per composed frame;
-/// 1 when the photo pass draws it, with `out` filled.
-///
-/// # Safety
-/// `out` is null or a writable [`Post`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_photo_frame(w: u32, h: u32, out: *mut Post) -> c_int {
+/// What the photo pass draws a composed frame with; `None` when it doesn't. Once a frame: the first
+/// call is what lets photo mode open.
+pub(crate) fn post(w: u32, h: u32) -> Option<Post> {
     if !RENDERER.load(Ordering::Relaxed) {
         RENDERER.store(true, Ordering::Relaxed); // read first: the line stays shared
     }
-    let Some(p) = frame(w, h) else { return 0 };
-    if out.is_null() {
-        return 0;
-    }
-    // SAFETY: as the caller promises.
-    unsafe { out.write(p) };
-    1
+    frame(w, h)
 }
 
-/// `const char* rsx_photo_hlsl(void)`: the post pass's fragment shader.
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_photo_hlsl() -> *const c_char {
-    static S: OnceLock<CString> = OnceLock::new();
-    S.get_or_init(|| CString::new(perihelion_photo::POST_HLSL).unwrap_or_default())
-        .as_ptr()
-}
-
-/// `void rsx_photo_picture(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch)`: the
-/// pixels a frame with `capture` read back, top row first. Copied before it returns.
-///
-/// # Safety
-/// `rgba` is null or `h` rows of `w` RGBA8 pixels, `pitch` bytes apart.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_photo_picture(rgba: *const u8, w: u32, h: u32, pitch: u32) {
-    let row = w as usize * 4;
-    let pitch = pitch as usize;
-    if rgba.is_null() || w == 0 || h == 0 || pitch < row {
+/// The pixels of a frame with `capture`, `w` x `h` of RGBA8, top row first. `None`: they could not be
+/// had.
+pub(crate) fn picture(rgba: Option<&[u8]>, w: u32, h: u32) {
+    let size = w as usize * h as usize * 4;
+    let Some(rgba) = rgba.filter(|p| size != 0 && p.len() >= size) else {
         note("The picture couldn't be read back".into());
         return;
-    }
-    // SAFETY: as the caller promises; the last row needs only its own pixels.
-    let all = unsafe { std::slice::from_raw_parts(rgba, pitch * (h as usize - 1) + row) };
-    let rgb: Vec<u8> = all
-        .chunks(pitch)
-        .flat_map(|r| r[..row].as_chunks::<4>().0)
-        .flat_map(|&[r, g, b, _]| [r, g, b])
-        .collect();
+    };
+    let px = rgba[..size].as_chunks::<4>().0;
+    let rgb: Vec<u8> = px.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
     let spawned = std::thread::Builder::new()
         .name("photo-save".into())
         .spawn(move || match save::picture(&rgb, w, h) {

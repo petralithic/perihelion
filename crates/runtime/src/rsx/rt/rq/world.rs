@@ -279,7 +279,9 @@ impl WorldVk {
             // No refits (see the module docs).
             plan.set_refit_frames(0);
             plan.set_static_only(env_is("PH_RT_WORLD_STATIC", "1"));
-            plan.set_shared(!std::env::var("PH_RT_WORLD_SHARED").is_ok_and(|v| v == "0"));
+            plan.set_shared(
+                !crate::rsx::rt::setting("PH_RT_WORLD_SHARED").is_some_and(|v| v == "0"),
+            );
             Ok(Self {
                 plan,
                 layout,

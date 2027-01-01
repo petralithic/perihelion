@@ -217,7 +217,7 @@ pub fn pump() {
     }
 }
 
-/// `void ppu_gcm_pump(void)`: at every HLE call and timer sleep (`ppu_loader.cpp`).
+/// `void ppu_gcm_pump(void)`: at every HLE call and timer sleep (`ppu/hle`).
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn ppu_gcm_pump() {

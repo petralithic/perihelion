@@ -17,7 +17,6 @@ use perihelion_dma_replay::{Filter, Guest, Replay};
 
 #[allow(clippy::too_many_lines)]
 fn main() {
-    std::hint::black_box(perihelion_dma_replay::keep());
     let dir = std::env::var_os("DMA_REPLAY_DIR").map_or_else(
         || std::env::temp_dir().join("perihelion-dma-rec"),
         PathBuf::from,
@@ -67,6 +66,7 @@ fn main() {
     for (name, filter) in [
         ("all", Filter::All),
         ("plain", Filter::Plain),
+        ("direct", Filter::Direct),
         ("list", Filter::List),
         ("atomic", Filter::Atomic),
     ] {
@@ -88,8 +88,8 @@ fn main() {
                 c.and(r.check(&guest))
             });
         // A subset leaves out commands its status reads count on, so only the whole stream
-        // checks reads.
-        let reads = filter == Filter::All;
+        // checks reads, and the direct path, whose wait is one with its read.
+        let reads = matches!(filter, Filter::All | Filter::Direct);
         failed |= c.differ != 0 || (reads && c.reads_differ != 0);
         let mut net = Vec::with_capacity(rounds);
         let mut setup = Vec::with_capacity(rounds);

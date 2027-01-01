@@ -1,5 +1,5 @@
-//! Offsets for the Vulkan backend's suballocated memory (`rsx_vulkan_backend.c`): the
-//! persistent geometry heap (`vk_geo_*`) and the image memory pool (`vk_pool_*`).
+//! Offsets for the Vulkan backend's suballocated memory: the persistent geometry heap
+//! (`super::vulkan::geometry`) and the image memory pool (`super::vulkan::memory`).
 //!
 //! Both carve blocks out of chunks of one size each (a buffer or a `VkDeviceMemory` per
 //! chunk), added as the data grows; a block lives in one chunk. This hands out the blocks:
@@ -135,86 +135,6 @@ impl BlockHeap {
         let largest = self.by_size.last().map_or(0, |&(len, _)| len);
         (self.by_off.values().sum(), largest)
     }
-}
-
-/// `f` on `heap`, or `none` when it is null.
-///
-/// # Safety
-/// `heap` is null or comes from [`rsx_block_heap_new`] and is not dropped.
-unsafe fn with<R>(heap: *mut BlockHeap, none: R, f: impl FnOnce(&mut BlockHeap) -> R) -> R {
-    // SAFETY: the caller's contract.
-    unsafe { heap.as_mut() }.map_or(none, f)
-}
-
-/// A heap of `chunk_bytes` chunks in units of `unit` bytes (a power of two dividing
-/// `chunk_bytes`), none backed yet.
-#[unsafe(no_mangle)]
-pub extern "C" fn rsx_block_heap_new(chunk_bytes: u64, unit: u64) -> *mut BlockHeap {
-    if chunk_bytes == 0 || !unit.is_power_of_two() || !chunk_bytes.is_multiple_of(unit) {
-        return std::ptr::null_mut();
-    }
-    Box::into_raw(Box::new(BlockHeap::new(chunk_bytes, unit)))
-}
-
-/// Frees `heap` (null: nothing).
-///
-/// # Safety
-/// `heap` comes from [`rsx_block_heap_new`] and is not used afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_block_heap_drop(heap: *mut BlockHeap) {
-    if !heap.is_null() {
-        // SAFETY: the caller's contract: made by Box::into_raw, dropped once.
-        drop(unsafe { Box::from_raw(heap) });
-    }
-}
-
-/// Chunk `index` of `heap` is backed now.
-///
-/// # Safety
-/// `heap` comes from [`rsx_block_heap_new`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_block_heap_add_chunk(heap: *mut BlockHeap, index: u64) {
-    unsafe { with(heap, (), |h| h.add_chunk(index)) }
-}
-
-/// Chunk `index` of `heap`, if nothing in it is in use, is taken out: 1, else 0.
-///
-/// # Safety
-/// `heap` comes from [`rsx_block_heap_new`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_block_heap_remove_chunk(heap: *mut BlockHeap, index: u64) -> i32 {
-    unsafe { with(heap, 0, |h| h.remove_chunk(index).into()) }
-}
-
-/// The offset of a block of `bytes` aligned to `align` (a power of two, or 0), or -1 when
-/// no free range holds it.
-///
-/// # Safety
-/// `heap` comes from [`rsx_block_heap_new`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_block_heap_alloc(heap: *mut BlockHeap, bytes: u64, align: u64) -> i64 {
-    if align != 0 && !align.is_power_of_two() {
-        return -1;
-    }
-    unsafe { with(heap, None, |h| h.alloc(bytes, align)) }.map_or(-1, |o| o as i64)
-}
-
-/// Frees the block at `off`; returns the bytes it took, 0 if no block starts there.
-///
-/// # Safety
-/// `heap` comes from [`rsx_block_heap_new`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_block_heap_free(heap: *mut BlockHeap, off: u64) -> u64 {
-    unsafe { with(heap, 0, |h| h.free(off)) }
-}
-
-/// The bytes a block of `bytes` takes in `heap`.
-///
-/// # Safety
-/// `heap` comes from [`rsx_block_heap_new`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsx_block_heap_block_bytes(heap: *const BlockHeap, bytes: u64) -> u64 {
-    unsafe { with(heap.cast_mut(), 0, |h| h.block_bytes(bytes)) }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # SPU differential test: RPCS3's SPU interpreter as an oracle (local only)
 
-`tests/spu_diff.rs` compares our SPU interpreter (`runtime/spu/spu_interp.c`) and the C our SPU
+`tests/spu_diff.rs` compares our SPU interpreter (`crates/runtime/src/spu/interp`) and the C our SPU
 lifter writes with RPCS3's own SPU interpreter, one instruction at a time. It is ignored by
 default and needs a local RPCS3 checkout with the `3rdparty/asmjit/asmjit` submodule:
 

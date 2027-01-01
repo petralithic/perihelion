@@ -811,7 +811,7 @@ SPU__SF_V3(spu__fma_s,  spu__fma_any(x, y, z, 0, 0))
 SPU__SF_V3(spu__fms_s,  spu__fma_any(x, y, z, 0, 0x80000000u))
 SPU__SF_V3(spu__fnms_s, spu__fma_any(x, y, z, 0x80000000u, 0))
 /* aph: SPU_FLOAT_RZ on x86 -- the arm64 form below (spu__nv_rz, spu__rz_fa/fm/fma) with
- * MXCSR in place of FPCR. spu_run_with_halt (runtime/spu/spu_channels.c) runs SPU code with
+ * MXCSR in place of FPCR. spu_run_with_halt (spu::run) runs SPU code with
  * MXCSR at round toward zero with FTZ and DAZ, so a host single-precision op truncates like the
  * SPU, reads an SPU zero (biased exponent 0, any fraction) as a zero and flushes a result below
  * 2^-126 to a zero: one native op per vector, then the range check and the +0 rule. Without it
@@ -823,10 +823,9 @@ SPU__SF_V3(spu__fnms_s, spu__fma_any(x, y, z, 0x80000000u, 0))
  *    check. A zero product plus an addend is the addend, exactly, for the same reason.
  *  - Any zero result is made +0 (the only zero the SPU produces): with FTZ that is -0 alone.
  *  - A lane whose result is not below FLT_MAX in magnitude (an extended-range operand, Inf or
- *    NaN here, or a result at or above the single range) is redone by the per-lane path. Its fma
- *    takes the integer form directly: spu__fma_fast calls fma(), a software routine on a build
- *    without -mfma, which need not truncate under this MXCSR.
- * The mode reaches the helpers as a per-thread flag that spu_float_mode_enter / _leave set with
+ *    NaN here, or a result at or above the single range) is redone by spu__xr_*_fix, four lanes
+ *    at a time, with the exponents as integers.
+ * The mode reaches the helpers as a per-thread flag that spu::float_mode sets with
  * MXCSR: stmxcsr goes through memory, so the compiler cannot hoist it the way it hoists the
  * arm64 mrs, and on a Zen core one per op cost most of what the fast form saves. The flag is
  * defined here (selectany / weak) so a test that includes this header alone still links; it
@@ -847,6 +846,11 @@ __attribute__((selectany)) __thread int spu_xr_rz_g = 0;
 #else
 __attribute__((weak)) __thread int spu_xr_rz_g = 0;
 #endif
+/* spu::float_mode sets the flag through this; a static library that no program links it from
+ * needs no definition of it. */
+extern void (*g_spu_float_flag)(int);
+static void spu__xr_set(int on) { spu_xr_rz_g = on; }
+__attribute__((constructor)) static void spu__xr_register(void) { g_spu_float_flag = spu__xr_set; }
 SPU__XR_INLINE int spu__xr_on(void) { return __builtin_expect(spu_xr_rz_g, 1); }
 SPU__XR_INLINE __m128i spu__xr_ld(u128 a) { return _mm_loadu_si128((const __m128i*)a._u32); }
 SPU__XR_INLINE u128 spu__xr_st(__m128i v) { u128 r; _mm_storeu_si128((__m128i*)r._u32, v); return r; }
@@ -859,34 +863,69 @@ SPU__XR_INLINE __m128i spu__xr_inrange(__m128i s) {
     return _mm_cmpgt_epi32(_mm_set1_epi32(0x7F7FFFFF), _mm_and_si128(s, _mm_set1_epi32(0x7FFFFFFF)));
 }
 SPU__XR_INLINE int spu__xr_all4(__m128i m) { return _mm_movemask_ps(_mm_castsi128_ps(m)) == 0xF; }
-/* The lanes of r not marked in ok, redone one by one. Vectors in and out, not u128, as the
- * arm64 fix-ups: a u128 returned by a call goes through memory on Win64, and merging it with
- * the fast result would put every fast result through the stack too. */
-#define SPU__XR_LANES(v, m) uint32_t m[4]; _mm_storeu_si128((__m128i*)m, v)
-SPU__XR_SLOW __m128i spu__xr_fa_fix(__m128i r, __m128i ok, __m128i a, __m128i b, uint32_t negb) {
-    const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
-    SPU__XR_LANES(r, rr); SPU__XR_LANES(a, aa); SPU__XR_LANES(b, bb);
-    for (int i = 0; i < 4; i++) if (!(m >> i & 1)) rr[i] = spu__fa_any(aa[i], bb[i] ^ negb);
-    return _mm_loadu_si128((const __m128i*)rr);
+/* The lanes of r not marked in ok, redone exactly and all at once. A lane comes here because an
+ * operand is extended range (Inf or NaN on the host, 2^128 and up on the SPU) or because the
+ * result is at or above FLT_MAX. Exponents are handled as integers, so the host op only ever
+ * sees ordinary singles; it truncates (round toward zero is on whenever these run), and the
+ * scale is a power of two, so its 24 bits are the SPU's. Vectors in and out, not u128, as the
+ * arm64 fix-ups: a u128 returned by a call goes through memory on Win64. The operands come with
+ * their signs applied: passed as a word on the stack, a sign was read back by SSE as a 16-byte
+ * vector, a store-forwarding stall of 8 ns. */
+SPU__XR_INLINE __m128i spu__xr_c(int v) { return _mm_set1_epi32(v); }
+SPU__XR_INLINE __m128i spu__xr_be(__m128i v) { return _mm_and_si128(_mm_srli_epi32(v, 23), spu__xr_c(0xFF)); }
+/* s * 2^scale as an SPU single: saturated above Smax, +0 for a zero or below Smin */
+SPU__XR_INLINE __m128i spu__xr_pack(__m128i s, __m128i scale) {
+    const __m128i bs = spu__xr_be(s), be = _mm_add_epi32(bs, scale);
+    const __m128i big = _mm_cmpgt_epi32(be, spu__xr_c(255));
+    const __m128i none = _mm_or_si128(_mm_cmpgt_epi32(spu__xr_c(1), be), _mm_cmpeq_epi32(bs, _mm_setzero_si128()));
+    const __m128i v = _mm_or_si128(_mm_and_si128(s, spu__xr_c((int)0x807FFFFFu)), _mm_slli_epi32(be, 23));
+    const __m128i sat = _mm_or_si128(s, spu__xr_c(0x7FFFFFFF));
+    return _mm_andnot_si128(none, _mm_blendv_epi8(v, sat, big));
 }
+/* v with its exponent field replaced: +-1.m * 2^(be - 127) */
+SPU__XR_INLINE __m128i spu__xr_with(__m128i v, __m128i be) {
+    return _mm_or_si128(_mm_and_si128(v, spu__xr_c((int)0x807FFFFFu)), _mm_slli_epi32(be, 23));
+}
+/* A quarter of each operand, summed: below 2^128 whatever they are. An operand below 2^-124 stays
+ * as it is: next to a sum of this size it only says which side of it the exact value lies. */
+SPU__XR_SLOW __m128i spu__xr_fa_fix(__m128i r, __m128i ok, __m128i a, __m128i y) {
+    const __m128i m = spu__xr_c(0x7FFFFFFF);
+    const __m128i lim = spu__xr_c(0x017FFFFF), two = spu__xr_c(0x01000000);
+    const __m128i qa = _mm_sub_epi32(a, _mm_and_si128(_mm_cmpgt_epi32(_mm_and_si128(a, m), lim), two));
+    const __m128i qb = _mm_sub_epi32(y, _mm_and_si128(_mm_cmpgt_epi32(_mm_and_si128(y, m), lim), two));
+    const __m128i s = _mm_castps_si128(_mm_add_ps(_mm_castsi128_ps(qa), _mm_castsi128_ps(qb)));
+    return _mm_blendv_epi8(spu__xr_pack(s, spu__xr_c(2)), r, ok);
+}
+/* The product of the significands, in [1, 4), with the exponents added beside it. */
 SPU__XR_SLOW __m128i spu__xr_fm_fix(__m128i r, __m128i ok, __m128i a, __m128i b) {
-    const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
-    SPU__XR_LANES(r, rr); SPU__XR_LANES(a, aa); SPU__XR_LANES(b, bb);
-    for (int i = 0; i < 4; i++) if (!(m >> i & 1)) rr[i] = spu__fm_any(aa[i], bb[i]);
-    return _mm_loadu_si128((const __m128i*)rr);
+    const __m128i one = spu__xr_c(127), ba = spu__xr_be(a), bb = spu__xr_be(b), z = _mm_setzero_si128();
+    const __m128i zero = _mm_or_si128(_mm_cmpeq_epi32(ba, z), _mm_cmpeq_epi32(bb, z));
+    const __m128i s = _mm_castps_si128(_mm_mul_ps(_mm_castsi128_ps(spu__xr_with(a, one)), _mm_castsi128_ps(spu__xr_with(b, one))));
+    const __m128i v = spu__xr_pack(s, _mm_sub_epi32(_mm_add_epi32(ba, bb), spu__xr_c(254)));
+    return _mm_blendv_epi8(_mm_andnot_si128(zero, v), r, ok);
 }
-SPU__XR_SLOW __m128i spu__xr_fma_fix(__m128i r, __m128i ok, __m128i a, __m128i b, __m128i c, uint32_t negp, uint32_t negc) {
-    const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
-    SPU__XR_LANES(r, rr); SPU__XR_LANES(a, aa); SPU__XR_LANES(b, bb); SPU__XR_LANES(c, cc);
-    for (int i = 0; i < 4; i++) if (!(m >> i & 1)) rr[i] = spu__fma_lane(aa[i], bb[i], cc[i], negp, negc);
-    return _mm_loadu_si128((const __m128i*)rr);
+SPU__XR_INLINE __m128i spu__xr_fma_op(__m128 x, __m128 yf, __m128 zf);
+/* The same for the fused forms, with the addend scaled to the product. Exponents more than 60
+ * apart are brought to 60: the smaller term is then far below the last bit of the larger (which
+ * has at most 48), and only its sign counts. A zero term is given an exponent below any other. */
+SPU__XR_SLOW __m128i spu__xr_fma_fix(__m128i r, __m128i ok, __m128i x, __m128i b, __m128i z) {
+    const __m128i one = spu__xr_c(127), none = spu__xr_c(-1000), far = spu__xr_c(60), nil = _mm_setzero_si128();
+    const __m128i bx = spu__xr_be(x), by = spu__xr_be(b), bz = spu__xr_be(z);
+    const __m128i zp = _mm_or_si128(_mm_cmpeq_epi32(bx, nil), _mm_cmpeq_epi32(by, nil)), zz = _mm_cmpeq_epi32(bz, nil);
+    const __m128i ep = _mm_blendv_epi8(_mm_sub_epi32(_mm_add_epi32(bx, by), spu__xr_c(254)), none, zp);
+    const __m128i ez = _mm_blendv_epi8(_mm_sub_epi32(bz, one), none, zz);
+    const __m128i d = _mm_max_epi32(_mm_min_epi32(_mm_sub_epi32(ez, ep), far), spu__xr_c(-60));
+    const __m128i s = spu__xr_fma_op(_mm_castsi128_ps(_mm_andnot_si128(zp, spu__xr_with(x, one))),
+                                     _mm_castsi128_ps(spu__xr_with(b, one)),
+                                     _mm_castsi128_ps(_mm_andnot_si128(zz, spu__xr_with(z, _mm_add_epi32(d, one)))));
+    return _mm_blendv_epi8(spu__xr_pack(s, _mm_max_epi32(ep, _mm_sub_epi32(ez, far))), r, ok);
 }
 SPU__XR_INLINE __m128i spu__xr_fa(__m128i x, __m128i yb, uint32_t negb) {
     const __m128i y = _mm_xor_si128(yb, _mm_set1_epi32((int)negb));
     const __m128i s = _mm_castps_si128(_mm_add_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y)));
     const __m128i ok = spu__xr_inrange(s);
     __m128i r = spu__xr_pz(s);
-    if (__builtin_expect(!spu__xr_all4(ok), 0)) r = spu__xr_fa_fix(r, ok, x, yb, negb);
+    if (__builtin_expect(!spu__xr_all4(ok), 0)) r = spu__xr_fa_fix(r, ok, x, y);
     return r;
 }
 SPU__XR_INLINE __m128i spu__xr_fm(__m128i x, __m128i y) {
@@ -900,20 +939,23 @@ SPU__XR_INLINE __m128i spu__xr_fm(__m128i x, __m128i y) {
  * in double, the add truncates at 53 bits and the narrowing at 24, which is the truncation of
  * the exact sum (truncation toward zero composes); DAZ and FTZ apply to the double ops and the
  * narrowing as well. */
-SPU__XR_INLINE __m128i spu__xr_fma(__m128i xa, __m128i y, __m128i zc, uint32_t negp, uint32_t negc) {
-    const __m128 x = _mm_castsi128_ps(_mm_xor_si128(xa, _mm_set1_epi32((int)negp)));
-    const __m128 yf = _mm_castsi128_ps(y), zf = _mm_castsi128_ps(_mm_xor_si128(zc, _mm_set1_epi32((int)negc)));
+SPU__XR_INLINE __m128i spu__xr_fma_op(__m128 x, __m128 yf, __m128 zf) {
 #if defined(__FMA__)
-    const __m128i s = _mm_castps_si128(_mm_fmadd_ps(x, yf, zf));
+    return _mm_castps_si128(_mm_fmadd_ps(x, yf, zf));
 #else
     const __m128d lo = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(yf)), _mm_cvtps_pd(zf));
     const __m128d hi = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(yf, yf))),
                                   _mm_cvtps_pd(_mm_movehl_ps(zf, zf)));
-    const __m128i s = _mm_castps_si128(_mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi)));
+    return _mm_castps_si128(_mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi)));
 #endif
+}
+SPU__XR_INLINE __m128i spu__xr_fma(__m128i xa, __m128i y, __m128i zc, uint32_t negp, uint32_t negc) {
+    const __m128 x = _mm_castsi128_ps(_mm_xor_si128(xa, _mm_set1_epi32((int)negp)));
+    const __m128 yf = _mm_castsi128_ps(y), zf = _mm_castsi128_ps(_mm_xor_si128(zc, _mm_set1_epi32((int)negc)));
+    const __m128i s = spu__xr_fma_op(x, yf, zf);
     const __m128i ok = spu__xr_inrange(s);
     __m128i r = spu__xr_pz(s);
-    if (__builtin_expect(!spu__xr_all4(ok), 0)) r = spu__xr_fma_fix(r, ok, xa, y, zc, negp, negc);
+    if (__builtin_expect(!spu__xr_all4(ok), 0)) r = spu__xr_fma_fix(r, ok, _mm_castps_si128(x), y, _mm_castps_si128(zf));
     return r;
 }
 /* The entry points of a block below (X = x8 or x4): the fast form inline, the block's exact form
@@ -1095,20 +1137,71 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
     return spu__nv_u128(r);
 }
 /* SPU_FLOAT_RZ: SPU code may run with FPCR at round toward zero with
- * flush-to-zero (spu_float_mode_enter, runtime/spu/spu_channels.c). The host's own single-precision
+ * flush-to-zero (spu::float_mode). The host's own single-precision
  * ops then truncate like the SPU and read and write a denormal as zero, so what is left of the
  * exact forms above is the range check and the +0 rule: one native op per vector, about three
  * times the throughput. The mode is read with mrs, which costs about a quarter of a nanosecond and,
  * being a plain asm with no memory effects, is hoisted and shared by the compiler; it changes only
  * in spu_run_with_halt, outside generated code. */
 #define SPU_FPCR_RZFZ 0x01C00000ull   /* FZ (bit 24), RMode = 0b11 round toward zero (bits 22-23) */
+/* The lanes of r not marked in ok, redone exactly and all at once, for the ops below. A lane comes
+ * here because an operand is extended range (Inf or NaN on the host, 2^128 and up on the SPU) or
+ * because the result is at or above FLT_MAX. Exponents are handled as integers, so the host op only
+ * ever sees ordinary singles; it truncates, and the scale is a power of two, so its 24 bits are the
+ * SPU's. The operands come with their signs applied. x86 has the same as spu__xr_*_fix. */
+SPU__NV_INLINE uint32x4_t spu__rz_c(uint32_t v) { return vdupq_n_u32(v); }
+SPU__NV_INLINE int32x4_t spu__rz_be(uint32x4_t v) { return vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(v, 23), spu__rz_c(0xFF))); }
+/* v with its exponent field replaced: +-1.m * 2^(be - 127) */
+SPU__NV_INLINE uint32x4_t spu__rz_with(uint32x4_t v, int32x4_t be) {
+    return vbslq_u32(spu__rz_c(0x807FFFFFu), v, vshlq_n_u32(vreinterpretq_u32_s32(be), 23));
+}
+/* s * 2^scale as an SPU single: saturated above Smax, +0 for a zero or below Smin */
+SPU__NV_INLINE uint32x4_t spu__rz_pack(uint32x4_t s, int32x4_t scale) {
+    const int32x4_t bs = spu__rz_be(s), be = vaddq_s32(bs, scale);
+    const uint32x4_t none = vorrq_u32(vcltq_s32(be, vdupq_n_s32(1)), vceqzq_s32(bs));
+    const uint32x4_t v = vbslq_u32(vcgtq_s32(be, vdupq_n_s32(255)), vorrq_u32(s, spu__rz_c(0x7FFFFFFFu)), spu__rz_with(s, be));
+    return vbicq_u32(v, none);
+}
+/* A quarter of each operand, summed: below 2^128 whatever they are. An operand below 2^-124 stays
+ * as it is: next to a sum of this size it only says which side of it the exact value lies. */
+SPU__NV_SLOW uint32x4_t spu__rz_fa_fix(uint32x4_t r, uint32x4_t ok, uint32x4_t a, uint32x4_t y) {
+    if (spu__ff_enabled()) spu__ff_tally(0, ok, a, y, y, 0, 0);
+    const uint32x4_t m = spu__rz_c(0x7FFFFFFFu), lim = spu__rz_c(0x017FFFFFu), two = spu__rz_c(0x01000000u);
+    const uint32x4_t qa = vsubq_u32(a, vandq_u32(vcgtq_u32(vandq_u32(a, m), lim), two));
+    const uint32x4_t qb = vsubq_u32(y, vandq_u32(vcgtq_u32(vandq_u32(y, m), lim), two));
+    const uint32x4_t s = spu__nv_u(vaddq_f32(spu__nv_f(qa), spu__nv_f(qb)));
+    return vbslq_u32(ok, r, spu__rz_pack(s, vdupq_n_s32(2)));
+}
+/* The product of the significands, in [1, 4), with the exponents added beside it. A lane with a
+ * zero factor is ok already. */
+SPU__NV_SLOW uint32x4_t spu__rz_fm_fix(uint32x4_t r, uint32x4_t ok, uint32x4_t a, uint32x4_t b) {
+    if (spu__ff_enabled()) spu__ff_tally(1, ok, a, b, b, 0, 0);
+    const int32x4_t one = vdupq_n_s32(127);
+    const uint32x4_t s = spu__nv_u(vmulq_f32(spu__nv_f(spu__rz_with(a, one)), spu__nv_f(spu__rz_with(b, one))));
+    return vbslq_u32(ok, r, spu__rz_pack(s, vsubq_s32(vaddq_s32(spu__rz_be(a), spu__rz_be(b)), vdupq_n_s32(254))));
+}
+/* The same for the fused forms, with the addend scaled to the product. Exponents more than 60 apart
+ * are brought to 60: the smaller term is then far below the last bit of the larger (which has at most
+ * 48), and only its sign counts. A zero addend is given an exponent below any other; a lane with a
+ * zero product is ok already. */
+SPU__NV_SLOW uint32x4_t spu__rz_fma_fix(uint32x4_t r, uint32x4_t ok, uint32x4_t x, uint32x4_t b, uint32x4_t z) {
+    if (spu__ff_enabled()) spu__ff_tally(2, ok, x, b, z, 0, 0);
+    const int32x4_t one = vdupq_n_s32(127), far = vdupq_n_s32(60), bz = spu__rz_be(z);
+    const uint32x4_t zz = vceqzq_s32(bz);
+    const int32x4_t ep = vsubq_s32(vaddq_s32(spu__rz_be(x), spu__rz_be(b)), vdupq_n_s32(254));
+    const int32x4_t ez = vbslq_s32(zz, vdupq_n_s32(-1000), vsubq_s32(bz, one));
+    const int32x4_t d = vmaxq_s32(vminq_s32(vsubq_s32(ez, ep), far), vdupq_n_s32(-60));
+    const uint32x4_t s = spu__nv_u(vfmaq_f32(spu__nv_f(vbicq_u32(spu__rz_with(z, vaddq_s32(d, one)), zz)),
+                                             spu__nv_f(spu__rz_with(x, one)), spu__nv_f(spu__rz_with(b, one))));
+    return vbslq_u32(ok, r, spu__rz_pack(s, vmaxq_s32(ep, vsubq_s32(ez, far))));
+}
 SPU__NV_INLINE int spu__nv_rz(void) { uint64_t v; __asm__("mrs %0, fpcr" : "=r"(v)); return v == SPU_FPCR_RZFZ; }
 SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
     const uint32x4_t x = vld1q_u32(a._u32), yb = vld1q_u32(b._u32), y = veorq_u32(yb, vdupq_n_u32(negb));
     const float32x4_t s = vaddq_f32(spu__nv_f(x), spu__nv_f(y));
     const uint32x4_t ok = spu__nv_inrange(s);
     uint32x4_t r = spu__nv_flush(spu__nv_u(s));
-    if (!spu__nv_all4(ok)) r = spu__fa_fix(r, ok, x, yb, negb);
+    if (!spu__nv_all4(ok)) r = spu__rz_fa_fix(r, ok, x, y);
     return spu__nv_u128(r);
 }
 SPU__NV_INLINE u128 spu__rz_fm(u128 a, u128 b) {
@@ -1117,7 +1210,7 @@ SPU__NV_INLINE u128 spu__rz_fm(u128 a, u128 b) {
     const float32x4_t s = vmulq_f32(spu__nv_f(x), spu__nv_f(y));
     const uint32x4_t ok = vorrq_u32(spu__nv_inrange(s), zp);
     uint32x4_t r = vbicq_u32(spu__nv_flush(spu__nv_u(s)), zp);
-    if (!spu__nv_all4(ok)) r = spu__fm_fix(r, ok, x, y);
+    if (!spu__nv_all4(ok)) r = spu__rz_fm_fix(r, ok, x, y);
     return spu__nv_u128(r);
 }
 SPU__NV_INLINE u128 spu__rz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
@@ -1128,7 +1221,7 @@ SPU__NV_INLINE u128 spu__rz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     const float32x4_t s = vfmaq_f32(spu__nv_f(zi), spu__nv_f(x), spu__nv_f(y));
     const uint32x4_t ok = vorrq_u32(spu__nv_inrange(s), zp);
     uint32x4_t r = vbslq_u32(zp, zi, spu__nv_flush(spu__nv_u(s)));
-    if (!spu__nv_all4(ok)) r = spu__fma_fix(r, ok, xa, y, zc, negp, negc);
+    if (!spu__nv_all4(ok)) r = spu__rz_fma_fix(r, ok, x, y, zi);
     return spu__nv_u128(r);
 }
 SPU__NV_INLINE u128 spu_fa(u128 a, u128 b) { return spu__nv_rz() ? spu__rz_fa(a, b, 0) : spu__nv_fa(a, b, 0); }
@@ -3212,7 +3305,7 @@ SPU__AI uint32x4_t spu__gb_v(uint32x4_t A)
 #define spu_gb(a) spu__FW(spu__gb_v(spu__W(a)))
 /* 128-bit local-store access, as spu_ls_read128/write128 (spu_context.h) take
  * it with the diagnostics compiled out */
-#if !SPU_LS_DIAG && SPU_LS_FAST && !defined(SPU_LS_SCALAR) && !SPU_LS_FILL_GUARD
+#if !SPU_LS_DIAG && SPU_LS_FAST && !defined(SPU_LS_SCALAR)
 #define spu_ls_read128(ctx, lsa) \
     spu__FB(vrev32q_u8(vld1q_u8(&SPU_LS_BASE(ctx)[(uint32_t)(lsa) & (SPU_LS_MASK & ~0xFu)])))
 #define spu_ls_write128(ctx, lsa, val) \
@@ -3236,7 +3329,7 @@ SPU__AI uint8x16_t spu__shufb_st_v(uint8x16_t A, uint8x16_t raw, uint8x16_t C) {
         r = vbslq_u8(m80, vbslq_u8(mE0, vdupq_n_u8(0x80), mC0), r);
     }
     return r; }
-#if !SPU_LS_DIAG && SPU_LS_FAST && !defined(SPU_LS_SCALAR) && !SPU_LS_FILL_GUARD && !defined(SPU_SHUFB_SWAP)
+#if !SPU_LS_DIAG && SPU_LS_FAST && !defined(SPU_LS_SCALAR) && !defined(SPU_SHUFB_SWAP)
 #define spu_ls_write128_shufb(ctx, lsa, a, c) ({     uint8_t* const _spu_p = &SPU_LS_BASE(ctx)[(uint32_t)(lsa) & (SPU_LS_MASK & ~0xFu)];     vst1q_u8(_spu_p, spu__shufb_st_v(spu__B(a), vld1q_u8(_spu_p), spu__B(c))); })
 #endif
 #endif

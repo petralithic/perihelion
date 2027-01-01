@@ -212,6 +212,37 @@ mod host {
         (n > 0).then(|| i64::from(n))
     }
 
+    pub fn fast_cores() -> usize {
+        #[cfg(target_vendor = "apple")]
+        {
+            let (mut n, mut len) = (0i32, size_of::<i32>());
+            // SAFETY: an integer of our own and its size.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    c"hw.perflevel0.physicalcpu".as_ptr(),
+                    (&raw mut n).cast(),
+                    &raw mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            // An Intel Mac has one level and no such name.
+            if rc == 0 {
+                return usize::try_from(n).unwrap_or(0);
+            }
+        }
+        // A phone's cores are of two or three kinds, and few of them fast.
+        if cfg!(target_os = "android") {
+            return 0;
+        }
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        if cfg!(target_arch = "x86_64") {
+            threads / 2
+        } else {
+            threads
+        }
+    }
+
     pub const fn short_spins() -> bool {
         false
     }
@@ -336,6 +367,15 @@ mod host {
 
     pub fn few_cpus() -> bool {
         waits().sleep
+    }
+
+    pub fn fast_cores() -> usize {
+        let t = topology();
+        if t.sets.is_empty() {
+            t.threads / 2
+        } else {
+            t.fast_cores()
+        }
     }
 
     pub fn short_spins() -> bool {
@@ -542,6 +582,13 @@ pub fn few_cpus() -> bool {
     host::few_cpus()
 }
 
+/// The physical cores this process may use, only the fast ones where they differ; 0 when it
+/// can't be told which are fast.
+#[must_use]
+pub fn fast_cores() -> usize {
+    host::fast_cores()
+}
+
 pub mod ffi {
     //! The names the C runtime, the engine and the game glue call.
     use std::ffi::c_int;
@@ -552,7 +599,7 @@ pub mod ffi {
         c_int::from(super::few_cpus())
     }
 
-    /// `int aph_short_spins(void)`: the SPU idle wait's short form (`spu_channels.c`), for a
+    /// `int aph_short_spins(void)`: the SPU idle wait's short form (`spu::lost`), for a
     /// hybrid CPU or by setting; a small one-class CPU keeps the long one there.
     #[unsafe(no_mangle)]
     pub extern "C" fn aph_short_spins() -> c_int {

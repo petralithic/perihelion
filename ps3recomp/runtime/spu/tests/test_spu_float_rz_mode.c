@@ -4,14 +4,13 @@
  * floating point must keep round to nearest with denormals. Without SPU_FLOAT_RZ=1 FPCR is never
  * touched. arm64 only. */
 #include "../spu_helpers.h"
-#include "../spu_interp.h"
+#include "spu_interp.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 uint8_t* vm_base;
-uint32_t ppu_vm_size;
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 extern void spu_halt(spu_context*);
 
@@ -72,12 +71,9 @@ int main(void) { puts("SKIP: SPU_FLOAT_RZ is arm64 only"); return 0; }
 /* Link-only boundaries outside this CPU-only fixture. Fail if any is reached. */
 void ppu_resv_break_store(uint64_t ea) { (void)ea; abort(); }
 void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; abort(); }
-unsigned long long ps3_ms_now(void) { abort(); }
 uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi;
 int g_resv_store_active;
-uint32_t g_barrier_sync_watch;
 uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
-void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
 void ydkj_wake_all_event_flags(void) { abort(); }
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d) {
     (void)c; (void)a; (void)b; (void)d; abort();
